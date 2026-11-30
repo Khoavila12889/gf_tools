@@ -1998,6 +1998,16 @@ struct ExecPlan {
     rebuild_kept: String,
     /// Token dùng một lần nhận qua quét QR Zalo Relay (nếu có, v0.7.29).
     paired_once_token: String,
+    /// Đường vào sau cài (v0.7.30): chỉ có nghĩa khi mode_clean —
+    /// wizard đã tính sẵn RDP có được phép hay không (bản đích hỗ
+    /// trợ RDP host + tài khoản admin có mật khẩu).
+    reentry_enabled: bool,
+    reentry_rdp: bool,
+    /// Auth key Tailscale thô từ ô nhập (rỗng = bỏ qua Tailscale).
+    /// Chỉ sống trong RAM của tiến trình wizard và file staging
+    /// riêng `reentry.key` — TUYỆT ĐỐI không ghi vào stage.json,
+    /// log hay báo cáo (xem module `qsu_common::reentry`).
+    reentry_ts_key: String,
 }
 
 fn set_exec_progress(shared: &SharedRef, sender: &nwg::NoticeSender, pct: u32, label: &str) {
@@ -3464,6 +3474,9 @@ fn exec_clean(
         staging_folder: settings.staging_folder.clone(),
         notify_relay_url,
         notify_once_token,
+        reentry_enabled: plan.reentry_enabled,
+        reentry_rdp: plan.reentry_rdp,
+        reentry_tailscale: plan.reentry_enabled && !plan.reentry_ts_key.is_empty(),
     };
     let mut stage_json = cfg.to_json();
     if let Json::Obj(ref mut m) = stage_json {
@@ -3488,6 +3501,37 @@ fn exec_clean(
     if let Err(e) = std::fs::write(stage_dir.join("stage.json"), json::stringify(&stage_json)) {
         fail(format!("không ghi được stage.json: {}", e));
         return;
+    }
+
+    // --- Đường vào sau cài (v0.7.30): auth key Tailscale (nếu
+    // có) ghi vào FILE RIÊNG reentry.key trong staging — tuyệt
+    // đối không vào stage.json/log/báo cáo. Engine đọc file
+    // này khi áp image, nhúng key vào Reentry.cmd của Windows
+    // mới rồi xoá file (ghi đè rỗng trước khi xoá).
+    if plan.reentry_enabled {
+        log.line(&format!(
+            "[Cơ chế] Đường vào sau cài (v0.7.30): RDP {}; Tailscale {}. Reentry.cmd chứa key (nếu có) sẽ tự xoá sau khi chạy trên Windows mới; trạng thái ghi vào {} trên ổ Data.",
+            if plan.reentry_rdp {
+                "sẽ bật ở cuối setup (giữ NLA)"
+            } else {
+                "bỏ qua (bản Home hoặc mật khẩu admin trống)"
+            },
+            if plan.reentry_ts_key.is_empty() {
+                "bỏ qua (không có auth key)"
+            } else {
+                "join bằng auth key (key đi qua file riêng reentry.key, không vào stage.json/log)"
+            },
+            qsu_common::reentry::REPORT_FILE_NAME
+        ));
+        if !plan.reentry_ts_key.is_empty() {
+            if let Err(e) = std::fs::write(
+                stage_dir.join(qsu_common::reentry::KEY_FILE_NAME),
+                plan.reentry_ts_key.as_bytes(),
+            ) {
+                fail(format!("không ghi được file auth key Tailscale vào staging: {}", e));
+                return;
+            }
+        }
     }
 
     // Nguồn đã copy xong — gỡ mount ISO cho sạch
@@ -3626,9 +3670,9 @@ NẾU WINPE KHÔNG LÊN ĐƯỢC
 /// cùng đĩa cho đường preserve, module WinPE tự mount ISO /
 /// trình duyệt file tích hợp / chống kẹt nút, và dọn cờ đổi
 /// mật khẩu trong autounattend của v0.7.19; các mục sau v0.7.19
-/// xem file markdown — mới nhất là thông báo trạng thái cài
-/// đặt qua Telegram / Zalo relay của v0.7.27, mục 19). Bản sao
-/// dạng markdown: docs/co_che_v0.7.27.md.
+/// xem file markdown — mới nhất là đường vào sau cài
+/// (Remote Desktop + Tailscale) của v0.7.30, mục 22). Bản sao
+/// dạng markdown: docs/co_che_v0.7.30.md.
 const TAI_LIEU_TEXT: &str = r#"TÀI LIỆU CƠ CHẾ — CÀI MỚI QUA WINPE (cơ chế của bản build hiện tại)
 
 Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài mới từ xa (qua WinPE)". Quá trình gồm hai giai đoạn: chuẩn bị (staging) chạy trong Windows hiện tại bằng wizard này, và cài thật chạy trong WinPE bằng engine WinPEInstall.exe.
@@ -3758,7 +3802,16 @@ Từ v0.7.27 wizard có thêm tab "Thông báo": kỹ thuật viên bật thông
   + Nút "QR Liên kết / Nạp từ ĐT" và "Nhận cấu hình QR": hỗ trợ cài trên PC khách từ xa mà không cần gõ tay hay lưu Token/Secret dài hạn xuống đĩa máy khách — quét QR liên kết phiên với Relay từ điện thoại rồi bấm "Nhận cấu hình QR" để nạp cấu hình (hoặc once_token dùng một lần) vào RAM cho riêng ca cài hiện tại.
 - Hậu cài tự động mở sẵn cửa sổ UltraViewer & báo tin khi lên Desktop (hồ sơ STANDARD):
   + PostInstall.ps1 ưu tiên dùng bộ cài offline hợp lệ (nếu đã có sẵn trong ProgramData\QSU\Installers hoặc ProgramData\QSU\custom) trước khi tải từ Internet.
-  + Ngay sau khi cài xong UltraViewer, script tự khởi động dịch vụ UltraViewService và bật cửa sổ UltraViewer_Desktop.exe lên màn hình Desktop để sẵn sàng nhận kết nối từ xa, sau đó gửi thông báo hoàn tất hậu cài qua cả Telegram lẫn Zalo Relay (bằng once_token trong RelayNotify.json; hoàn toàn không gửi mật khẩu hay thông tin nhạy cảm)."#;
+  + Ngay sau khi cài xong UltraViewer, script tự khởi động dịch vụ UltraViewService và bật cửa sổ UltraViewer_Desktop.exe lên màn hình Desktop để sẵn sàng nhận kết nối từ xa, sau đó gửi thông báo hoàn tất hậu cài qua cả Telegram lẫn Zalo Relay (bằng once_token trong RelayNotify.json; hoàn toàn không gửi mật khẩu hay thông tin nhạy cảm).
+
+22. ĐƯỜNG VÀO SAU CÀI: REMOTE DESKTOP + TAILSCALE (v0.7.30)
+
+- Bối cảnh: ca cài từ xa mà kỹ thuật viên không có mặt cạnh máy — Windows mới cài xong mà không có sẵn đường vào thì phải chờ người tại chỗ đăng nhập lần đầu. Từ v0.7.30, tab "Tuỳ chọn cài đặt" có mục 5 "ĐƯỜNG VÀO SAU CÀI (CHỈ KHI CÀI MỚI)" với ô tick bật cơ chế (mặc định BẬT; trạng thái bật/tắt được ghi nhớ trong settings.json qua khoá defaultReentryEnabled — auth key KHÔNG bao giờ được lưu) và ô nhập auth key Tailscale (che ký tự). Mục này chỉ hiện khi chọn Cài mới; cài đè giữ nguyên Windows đang chạy nên không áp dụng.
+- Điều kiện RDP được tính ngay ở wizard và nói rõ trước khi bắt đầu: bản Windows đích thuộc họ Home (Edition "Core*" hoặc tên chứa "Home") không làm RDP host được nên bỏ qua RDP; tài khoản admin để trống mật khẩu thì RDP không đăng nhập qua mạng được nên cũng bỏ qua RDP — cả hai trường hợp đều cảnh báo ngay trên giao diện và nhắc lại trong hộp xác nhận cuối (Tailscale vẫn áp dụng nếu có auth key). Auth key chứa ký tự ngoài chữ/số và các dấu - _ . : bị chặn ngay ở wizard.
+- Luồng dữ liệu và kỷ luật bí mật: stage.json chỉ mang ba cờ reentryEnabled / reentryRdp / reentryTailscale. Auth key KHÔNG vào stage.json, KHÔNG vào log, KHÔNG vào báo cáo — wizard ghi key vào file riêng reentry.key trong thư mục staging; engine trong WinPE đọc file đó, nhúng key duy nhất vào script Reentry.cmd rồi xoá file staging (ghi đè rỗng trước khi xoá, cùng cách xử lý file Wi-Fi XML chứa mật khẩu).
+- Engine (áp dụng cho cả hồ sơ STANDARD lẫn CORE): sinh Reentry.cmd vào ProgramData\QSU của Windows mới (ACL chỉ SYSTEM + Administrators) và nối một dòng call vào Windows\Setup\Scripts\SetupComplete.cmd — cùng bề mặt hợp nhất với khối khôi phục Wi-Fi và SetupComplete tối thiểu của hồ sơ CORE, không thay thế chúng. Lỗi ở bước này chỉ ghi cảnh báo vào log, không làm hỏng ca cài.
+- Reentry.cmd chạy một lần ở cuối giai đoạn setup (tài khoản SYSTEM): bật Remote Desktop (fDenyTSConnections = 0, GIỮ NGUYÊN NLA UserAuthentication = 1, dịch vụ TermService đặt tự khởi động, mở nhóm tường lửa Remote Desktop bằng tên rule chuẩn RemoteDesktop*) khi cờ RDP bật; cài Tailscale im lặng từ bộ cài *tailscale*.msi/.exe trong ProgramData\QSU\custom (nếu có) rồi chạy tailscale up --authkey <key> --hostname <tên máy wizard đặt> --unattended, thử lại tối đa 10 lần chờ mạng; ghi hai dòng trạng thái "RDP: ..." và "Tailscale: ..." vào ReentryReport.txt trong thư mục log trên ổ Data (tìm ổ bằng marker .qsu_data_drive) và một bản trong ProgramData\QSU; cuối cùng TỰ XOÁ chính nó (script chứa auth key) dù các bước thành công hay thất bại. Mọi lệnh trong script đều nuốt output — auth key không xuất hiện trong bất kỳ log hay báo cáo nào.
+- Giới hạn: không có bộ cài Tailscale trong thư mục custom thì bước Tailscale bỏ qua (báo cáo ghi rõ); auth key hết hạn hoặc máy chưa có mạng thì join tailnet thất bại, báo cáo ghi rõ, quá trình cài vẫn hoàn tất bình thường. Cơ chế này không đụng vào cơ chế hậu cài UltraViewer/Chrome/7-Zip hiện có và không thu thập hay gửi bất kỳ thông tin đăng nhập nào của người dùng cuối."#;
 
 // ---------------------------------------------------------------------------
 // Trạng thái giao diện (luồng UI) + dựng cửa sổ
@@ -4015,6 +4068,14 @@ struct App {
     lbl_serial_fb: nwg::Label,
     btn_tweaks: nwg::Button,
     btn_core: nwg::Button,
+    /// Mục "Đường vào sau cài" (v0.7.30) trên tab Tuỳ chọn: nhãn
+    /// mục, ô tick bật cơ chế, nhãn + ô auth key Tailscale (che
+    /// ký tự) và nhãn cảnh báo theo ngữ cảnh.
+    lbl_reentry_sec: nwg::Label,
+    chk_reentry: nwg::CheckBox,
+    lbl_reentry_key: nwg::Label,
+    inp_ts_key: nwg::TextInput,
+    lbl_reentry_warn: nwg::Label,
     btn_start: nwg::Button,
     btn_close: nwg::Button,
     /// Tab "Thông báo" (v0.7.27): ô bật thông báo, hai nhóm cấu
@@ -4049,7 +4110,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // --- Cửa sổ ---
     let mut window = Default::default();
     nwg::Window::builder()
-        .size((1036, 748))
+        .size((1036, 812))
         .position((120, 30))
         .title("Cài Đặt Windows Tự Động — Utility Rebuild")
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
@@ -4115,7 +4176,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut tabs)
         .expect("tabs");
     tabs.set_position(16, 60);
-    tabs.set_size(988, 523);
+    tabs.set_size(988, 587);
     let mut tab_src = Default::default();
     nwg::Tab::builder().text("Nguồn cài đặt").parent(&tabs).build(&mut tab_src).expect("tab");
     let mut tab_opt = Default::default();
@@ -4135,8 +4196,8 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // (qua hàm xử lý WM_SIZE nội bộ của TabsContainer — SetWindowPos
     // gửi WM_SIZE đồng bộ) rồi đo client của trang: đó là mốc thiết
     // kế cho hai sân tab trong bảng bố cục.
-    tabs.set_size(989, 523);
-    tabs.set_size(988, 523);
+    tabs.set_size(989, 587);
+    tabs.set_size(988, 587);
     let (page_w, page_h) = {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
@@ -4165,7 +4226,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut txt_guide)
         .expect("textbox");
     txt_guide.set_position(8, 6);
-    txt_guide.set_size(961, 466);
+    txt_guide.set_size(961, 530);
     set_edit_style(txt_guide.handle.hwnd(), ES_READONLY);
 
     let docs_text = TAI_LIEU_TEXT.replace('\n', "\r\n");
@@ -4178,7 +4239,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut txt_docs)
         .expect("textbox");
     txt_docs.set_position(8, 6);
-    txt_docs.set_size(961, 466);
+    txt_docs.set_size(961, 530);
     set_edit_style(txt_docs.handle.hwnd(), ES_READONLY);
 
     // --- Tab 5 "Thông báo" (v0.7.27): cấu hình thông báo trạng
@@ -4473,35 +4534,61 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // nút tweaks: trạng thái nằm ở Model, nhãn nút phản ánh BẬT/TẮT.
     let mut btn_core = Default::default();
     nwg::Button::builder().text("Ảnh rút gọn (Tiny11 Core): TẮT").font(Some(font_button)).parent(&tab_opt).build(&mut btn_core).expect("btn");
-    btn_core.set_position(8, 452);
+    btn_core.set_position(340, 414);
     btn_core.set_size(320, 32);
-    let lbl_stage_info = add_label!(&tab_opt, "", font_small, (340, 418), (629, 22));
+    let lbl_stage_info = add_label!(&tab_opt, "", font_small, (672, 418), (297, 22));
+
+    // Mục 5 — Đường vào sau cài (v0.7.30), chỉ hiện khi Cài mới:
+    // ô tick bật cơ chế + ô auth key Tailscale (che ký tự, KHÔNG
+    // lưu settings, KHÔNG vào stage.json/log) + nhãn cảnh báo
+    // theo ngữ cảnh (bản Home / mật khẩu trống / thiếu key).
+    let lbl_reentry_sec = add_label!(
+        &tab_opt,
+        "5 — ĐƯỜNG VÀO SAU CÀI (CHỈ KHI CÀI MỚI)",
+        font_section, (8, 452), (560, 24)
+    );
+    let mut chk_reentry = Default::default();
+    nwg::CheckBox::builder()
+        .text("Bật đường vào sau cài (RDP + Tailscale)")
+        .font(Some(font_normal))
+        .parent(&tab_opt)
+        .build(&mut chk_reentry)
+        .expect("chk");
+    chk_reentry.set_position(8, 480);
+    chk_reentry.set_size(330, 24);
+    let lbl_reentry_key = add_label!(&tab_opt, "Auth key Tailscale:", font_normal, (346, 482), (150, 22));
+    let mut inp_ts_key = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_opt).build(&mut inp_ts_key).expect("input");
+    inp_ts_key.set_position(500, 480);
+    inp_ts_key.set_size(469, 24);
+    set_edit_style(inp_ts_key.handle.hwnd(), ES_PASSWORD);
+    let lbl_reentry_warn = add_label!(&tab_opt, "", font_small, (8, 508), (961, 32));
 
     // --- Tiến trình + log + nút hành động (sân chính, GHIM dưới
     // khung tab — luôn nhìn thấy và bấm được ở cả hai tab) ---
     let mut bar_exec = Default::default();
     nwg::ProgressBar::builder().parent(&window).build(&mut bar_exec).expect("bar");
-    bar_exec.set_position(16, 593);
+    bar_exec.set_position(16, 657);
     bar_exec.set_size(640, 16);
     bar_exec.set_range(0..101);
     bar_exec.set_pos(0);
-    let lbl_exec = add_label!(&window, "", font_small, (668, 591), (336, 22));
+    let lbl_exec = add_label!(&window, "", font_small, (668, 655), (336, 22));
 
     let mut txt_log = Default::default();
     nwg::TextBox::builder().font(Some(font_small)).parent(&window).build(&mut txt_log).expect("log");
-    txt_log.set_position(16, 617);
+    txt_log.set_position(16, 681);
     txt_log.set_size(640, 80);
     set_edit_style(txt_log.handle.hwnd(), ES_READONLY);
 
     let mut btn_start = Default::default();
     nwg::Button::builder().text("TIẾN HÀNH CÀI ĐẶT").font(Some(font_button)).parent(&window).build(&mut btn_start).expect("btn");
-    btn_start.set_position(668, 617);
+    btn_start.set_position(668, 681);
     btn_start.set_size(336, 44);
     btn_start.set_enabled(false);
 
     let mut btn_close = Default::default();
     nwg::Button::builder().text("Đóng").font(Some(font_button)).parent(&window).build(&mut btn_close).expect("btn");
-    btn_close.set_position(668, 667);
+    btn_close.set_position(668, 731);
     btn_close.set_size(336, 32);
 
     let mut notice = Default::default();
@@ -4593,6 +4680,11 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     lay!(btn_tweaks, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(btn_core, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(lbl_stage_info, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(lbl_reentry_sec, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(chk_reentry, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(lbl_reentry_key, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_ts_key, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(lbl_reentry_warn, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
     // Sân tab 3 — "Hướng dẫn" (v0.7.12): ô text duy nhất của trang,
     // nở theo cả hai chiều; chỉ số flex FLEX_TABS ở đây nghĩa là
     // "phần tử co giãn duy nhất của sân này" (xem hằng GROUP_TAB3).
@@ -4643,6 +4735,10 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // v0.7.24: nút Core khởi tạo từ settings (defaultCoreProfile)
     // và tự lưu lại mỗi lần bật/tắt — xem persist_core_default.
     let core_default = settings.default_core_profile;
+    // v0.7.30: ô tick "Đường vào sau cài" khởi tạo từ settings
+    // (defaultReentryEnabled, mặc định BẬT) và tự lưu lại mỗi
+    // lần bật/tắt — auth key KHÔNG được lưu (nhập lại mỗi ca).
+    let reentry_default = settings.default_reentry_enabled;
     // v0.7.27: giá trị tab "Thông báo" khởi tạo từ settings —
     // điền vào các ô sau khi App dựng xong (như nhãn nút Core).
     let notify_init = (
@@ -4672,6 +4768,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         txt_log,
         btn_rescan, btn_browse, btn_fetch, btn_download,
         btn_mode_inplace, btn_mode_clean, btn_tweaks, btn_core, btn_start, btn_close,
+        lbl_reentry_sec, chk_reentry, lbl_reentry_key, inp_ts_key, lbl_reentry_warn,
         btn_part_preserve, btn_part_wipe, btn_part_rebuild,
         lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, inp_disk_serial,
         lbl_disk_id, lbl_serial_fb,
@@ -4725,6 +4822,12 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     app.inp_tg_chat.set_text(&notify_init.2);
     app.inp_zalo_url.set_text(&notify_init.3);
     app.inp_zalo_secret.set_text(&notify_init.4);
+    // v0.7.30: trạng thái ban đầu của ô tick đường vào sau cài.
+    app.chk_reentry.set_check_state(if reentry_default {
+        nwg::CheckBoxState::Checked
+    } else {
+        nwg::CheckBoxState::Unchecked
+    });
     finish_build(window, app)
 }
 
@@ -4749,6 +4852,7 @@ fn finish_build(window: nwg::Window, app: Rc<App>) -> (nwg::Window, Rc<App>) {
     }
     // Khối chọn chế độ phân vùng + đĩa đích chỉ hiện ở chế độ Cài mới
     update_part_ui(&app);
+    update_reentry_warn(&app);
     // v0.7.9: chặn kích thước tối thiểu khi người dùng kéo giãn cửa
     // sổ, và chạy bố cục thích ứng lần đầu (cửa sổ đã được
     // `adapt_window_frame` đặt kích thước/vị trí trong build_ui;
@@ -5173,6 +5277,14 @@ fn update_part_ui(app: &Rc<App>) {
     set_ctrl_visible(&app.btn_part_preserve.handle, clean);
     set_ctrl_visible(&app.btn_part_wipe.handle, clean);
     set_ctrl_visible(&app.btn_part_rebuild.handle, clean);
+    // Mục "Đường vào sau cài" (v0.7.30) chỉ dành cho Cài mới:
+    // cài đè giữ nguyên Windows đang chạy nên không có giai
+    // đoạn setup để gắn Reentry.cmd.
+    set_ctrl_visible(&app.lbl_reentry_sec.handle, clean);
+    set_ctrl_visible(&app.chk_reentry.handle, clean);
+    set_ctrl_visible(&app.lbl_reentry_key.handle, clean);
+    set_ctrl_visible(&app.inp_ts_key.handle, clean);
+    set_ctrl_visible(&app.lbl_reentry_warn.handle, clean);
     let show_disk = clean && mode != PartMode::Preserve;
     set_ctrl_visible(&app.lbl_disk_cap.handle, show_disk);
     set_ctrl_visible(&app.cmb_disk.handle, show_disk);
@@ -5198,6 +5310,55 @@ fn update_part_ui(app: &Rc<App>) {
             PartMode::Preserve => {}
         }
     }
+}
+
+/// Bản Windows đích có làm RDP host được không (v0.7.30):
+/// họ Home (Edition của DISM là "Core*", tên hiển thị chứa
+/// "Home") không có Remote Desktop host; Pro / Enterprise /
+/// Education thì có. Dùng cho mục "Đường vào sau cài".
+fn edition_supports_rdp(e: &EditionInfo) -> bool {
+    let hay = format!("{} {}", e.name, e.edition).to_lowercase();
+    !hay.contains("home") && !hay.contains("core")
+}
+
+/// Cảnh báo trực tiếp của mục "Đường vào sau cài" (v0.7.30)
+/// trên tab Tuỳ chọn: tính lại từ trạng thái hiện tại của ô
+/// tick, bản Windows đang chọn và hai ô mật khẩu/key. Đây chỉ
+/// là cảnh báo hiển thị — quyết định cuối (cờ trong
+/// stage.json) được tính lại trong `on_start_inner` từ cùng
+/// các dữ kiện này.
+fn update_reentry_warn(app: &Rc<App>) {
+    let (clean, ed_home) = {
+        let m = app.model.borrow();
+        let ed = app
+            .lst_ed
+            .selection()
+            .and_then(|i| m.editions.get(i))
+            .map(|e| !edition_supports_rdp(e));
+        (m.mode_clean, ed)
+    };
+    if !clean {
+        app.lbl_reentry_warn.set_text("");
+        return;
+    }
+    if app.chk_reentry.check_state() != nwg::CheckBoxState::Checked {
+        app.lbl_reentry_warn.set_text("Đang TẮT: Windows mới cài xong sẽ không tự mở đường vào — ca cài từ xa phải có người cạnh máy để đăng nhập lần đầu.");
+        return;
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if ed_home == Some(true) {
+        notes.push("Bản Windows đang chọn thuộc họ Home — không làm RDP host được, sẽ BỎ QUA RDP (Tailscale vẫn áp dụng nếu có auth key).".to_string());
+    }
+    if app.inp_pw1.text().is_empty() {
+        notes.push("Tài khoản admin đang TRỐNG mật khẩu — RDP sẽ không đăng nhập qua mạng được. Hãy đặt mật khẩu ở mục tài khoản phía trên, hoặc dựa vào Tailscale.".to_string());
+    }
+    if app.inp_ts_key.text().trim().is_empty() {
+        notes.push("Chưa nhập auth key Tailscale — chỉ bật RDP, máy sẽ không tự vào tailnet.".to_string());
+    }
+    if notes.is_empty() {
+        notes.push("Sẵn sàng: cài xong vào lại máy bằng Remote Desktop (tài khoản admin ở trên) hoặc qua Tailscale theo tên máy đã đặt.".to_string());
+    }
+    app.lbl_reentry_warn.set_text(&notes.join(" "));
 }
 
 /// Đĩa vật lý đang chọn trong cmb_disk (theo thứ tự preflight.disks).
@@ -6675,6 +6836,17 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 };
                 app.btn_core
                     .set_text(if on { "Ảnh rút gọn (Tiny11 Core): BẬT" } else { "Ảnh rút gọn (Tiny11 Core): TẮT" });
+            } else if handle == app.chk_reentry.handle {
+                // v0.7.30: ghi nhớ trạng thái ô tick vào
+                // settings.json (CHỈ trạng thái bật/tắt — auth
+                // key không bao giờ được lưu) + tính lại cảnh báo.
+                let on = app.chk_reentry.check_state() == nwg::CheckBoxState::Checked;
+                {
+                    let mut m = app.model.borrow_mut();
+                    m.settings.default_reentry_enabled = on;
+                    let _ = qsu_common::settings::persist_reentry_default(&m.exe_dir, on);
+                }
+                update_reentry_warn(app);
             } else if handle == app.btn_start.handle {
                 on_start(app);
             } else if handle == app.btn_tg_fetch.handle {
@@ -6713,6 +6885,7 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 }
             } else if handle == app.lst_ed.handle {
                 update_ed_info(app);
+                update_reentry_warn(app);
             }
         }
         nwg::Event::OnTextInput => {
@@ -6720,6 +6893,10 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
             // (v0.7.17) — xem `update_serial_feedback`.
             if handle == app.inp_disk_serial.handle {
                 update_serial_feedback(app);
+            } else if handle == app.inp_pw1.handle || handle == app.inp_ts_key.handle {
+                // v0.7.30: cảnh báo đường vào sau cài phụ thuộc
+                // mật khẩu admin + auth key theo từng ký tự gõ.
+                update_reentry_warn(app);
             }
         }
         nwg::Event::OnComboBoxClosed => {
@@ -6764,6 +6941,7 @@ fn set_mode(app: &Rc<App>, clean: bool) {
         "○ Cài mới từ xa (qua WinPE)"
     });
     update_part_ui(app);
+    update_reentry_warn(app);
 }
 
 /// Chọn chế độ phân vùng khi cài mới: giữ nguyên (mặc định),
@@ -7228,6 +7406,30 @@ fn on_start_inner(app: &Rc<App>) {
             // Cài đè không có ổ Data: log/báo cáo để cạnh wizard
             data_letter = Some(pf.os_letter);
         }
+        // --- Đường vào sau cài (v0.7.30): chỉ cài mới ---
+        // Đọc ô tick + auth key, tính sẵn quyền RDP từ bản
+        // Windows đã chọn và mật khẩu admin. Key sai định dạng
+        // (chứa ký tự điều khiển của cmd) thì chặn ngay tại
+        // đây — không để engine phải bỏ qua lặng lẽ trong WinPE.
+        let reentry_enabled = m.mode_clean
+            && app.chk_reentry.check_state() == nwg::CheckBoxState::Checked;
+        let reentry_ts_key = if reentry_enabled {
+            app.inp_ts_key.text().trim().to_string()
+        } else {
+            String::new()
+        };
+        if reentry_enabled
+            && !reentry_ts_key.is_empty()
+            && !qsu_common::reentry::valid_auth_key(&reentry_ts_key)
+        {
+            error_box(
+                "Cài Đặt Windows",
+                "Auth key Tailscale chứa ký tự không hợp lệ (chỉ chấp nhận chữ/số và các dấu - _ . : như định dạng tskey-...). Hãy dán lại auth key, hoặc xoá trống ô key nếu không dùng Tailscale.",
+            );
+            return;
+        }
+        let reentry_rdp =
+            reentry_enabled && edition_supports_rdp(&edition) && !pw1.is_empty();
         let data_letter = data_letter.unwrap();
         ExecPlan {
             mode_clean: m.mode_clean,
@@ -7262,6 +7464,9 @@ fn on_start_inner(app: &Rc<App>) {
             rebuild_parts,
             rebuild_kept,
             paired_once_token: m.paired_once_token.clone(),
+            reentry_enabled,
+            reentry_rdp,
+            reentry_ts_key,
         }
     };
 
@@ -7341,8 +7546,31 @@ fn on_start_inner(app: &Rc<App>) {
             }
         )
     };
+    // Dòng trạng thái "Đường vào sau cài" (v0.7.30) cho hộp
+    // xác nhận — chỉ cài mới; nói rõ từng bước BẬT / BỎ QUA
+    // kèm lý do bỏ qua để kỹ thuật viên quyết định trước khi
+    // máy reboot vào WinPE.
+    let reentry_note = if !plan.mode_clean {
+        String::new()
+    } else if !plan.reentry_enabled {
+        "\nĐường vào sau cài: TẮT — Windows mới sẽ không tự mở RDP/Tailscale; ca cài từ xa phải có người cạnh máy.".to_string()
+    } else {
+        let rdp_part = if plan.reentry_rdp {
+            "RDP: BẬT (vào lại bằng Remote Desktop với tài khoản admin đã đặt)"
+        } else if !edition_supports_rdp(&plan.edition) {
+            "RDP: BỎ QUA (bản Windows đích thuộc họ Home — không có RDP host)"
+        } else {
+            "RDP: BỎ QUA (mật khẩu admin đang trống — RDP không đăng nhập qua mạng được)"
+        };
+        let ts_part = if plan.reentry_ts_key.is_empty() {
+            "Tailscale: BỎ QUA (không có auth key)".to_string()
+        } else {
+            format!("Tailscale: tự join tailnet với tên máy {}", plan.computer_name)
+        };
+        format!("\nĐường vào sau cài: {}. {}.", rdp_part, ts_part)
+    };
     let summary = if plan.mode_clean {
-        format!("{}\n\nSau đăng nhập Windows mới: tự cài UltraViewer, Chrome và 7-Zip (cần Internet).", summary)
+        format!("{}{}\n\nSau đăng nhập Windows mới: tự cài UltraViewer, Chrome và 7-Zip (cần Internet).", summary, reentry_note)
     } else { summary };
     if !confirm_box("Xác nhận cài đặt", &summary) {
         return;

@@ -18,6 +18,11 @@
 //! PHẢI secret dài hạn: secret dài hạn của relay và Bot Token
 //! Telegram chỉ nằm trong settings.json cạnh wizard, TUYỆT ĐỐI
 //! không vào stage.json.
+//!
+//! Cơ chế "Đường vào sau cài" (v0.7.30) giữ cùng kỷ luật:
+//! stage.json chỉ mang CỜ bật/tắt (`reentry_*`), auth key
+//! Tailscale đi qua file riêng `reentry.key` trong thư mục
+//! staging (engine đọc một lần rồi xoá) — xem module `reentry`.
 
 use std::path::Path;
 
@@ -132,6 +137,22 @@ pub struct StageConfig {
     /// stage.json cũ đều rỗng hai trường này).
     pub notify_relay_url: String,
     pub notify_once_token: String,
+    /// Đường vào sau cài (v0.7.30): bật cơ chế Reentry.cmd
+    /// (RDP + Tailscale) mà engine sinh vào Windows mới — xem
+    /// module `reentry`. Chỉ có ý nghĩa với cài mới; stage.json
+    /// cũ không có các khoá này → false = tắt, hành vi cũ.
+    pub reentry_enabled: bool,
+    /// Engine được phép bật Remote Desktop trong Reentry.cmd.
+    /// Wizard chỉ đặt true khi bản Windows đích hỗ trợ RDP
+    /// host (không phải họ Home) VÀ tài khoản admin có mật
+    /// khẩu — mật khẩu không liên quan tới trường này (đi
+    /// đường unattend như cũ, không vào stage.json theo luật
+    /// ghi ở đầu file).
+    pub reentry_rdp: bool,
+    /// Có auth key Tailscale đi kèm: key nằm trong file riêng
+    /// `reentry.key` ở thư mục staging, engine đọc xong là
+    /// xoá — KHÔNG nằm trong stage.json này.
+    pub reentry_tailscale: bool,
 }
 
 impl StageConfig {
@@ -169,6 +190,9 @@ impl StageConfig {
             ("stagingFolder", json::s(&self.staging_folder)),
             ("notifyRelayUrl", json::s(&self.notify_relay_url)),
             ("notifyOnceToken", json::s(&self.notify_once_token)),
+            ("reentryEnabled", json::b(self.reentry_enabled)),
+            ("reentryRdp", json::b(self.reentry_rdp)),
+            ("reentryTailscale", json::b(self.reentry_tailscale)),
         ])
     }
 
@@ -218,6 +242,11 @@ impl StageConfig {
             // này → rỗng = engine không gửi tin kết thúc.
             notify_relay_url: v.str_or("notifyRelayUrl", ""),
             notify_once_token: v.str_or("notifyOnceToken", ""),
+            // stage.json cũ (trước v0.7.30) không có ba khoá
+            // này → false = cơ chế đường vào sau cài tắt.
+            reentry_enabled: v.bool_or("reentryEnabled", false),
+            reentry_rdp: v.bool_or("reentryRdp", false),
+            reentry_tailscale: v.bool_or("reentryTailscale", false),
         }
     }
 

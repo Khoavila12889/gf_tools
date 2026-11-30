@@ -13,6 +13,7 @@ pub mod log;
 pub mod notify;
 pub mod post_install;
 pub mod qr;
+pub mod reentry;
 pub mod settings;
 pub mod sha256;
 pub mod stage;

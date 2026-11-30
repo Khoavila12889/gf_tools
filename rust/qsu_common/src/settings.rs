@@ -116,6 +116,12 @@ pub struct Settings {
     /// test v0.7.21/v0.7.22 đã chạy nhầm hồ sơ STANDARD vì nút
     /// mặc định TẮT và không được bật trong ca chạy.
     pub default_core_profile: bool,
+    /// Mặc định của tuỳ chọn "Đường vào sau cài" (v0.7.30):
+    /// wizard khởi tạo ô tick từ khoá này và TỰ GHI LẠI mỗi
+    /// khi kỹ thuật viên bật/tắt ô (xem `persist_reentry_default`).
+    /// CHỈ lưu trạng thái bật/tắt — auth key Tailscale KHÔNG
+    /// bao giờ được lưu vào settings (nhập lại mỗi ca cài).
+    pub default_reentry_enabled: bool,
     /// Mật khẩu unattended của UltraViewer đặt sẵn trong settings (wizard
     /// có ô nhập riêng, giá trị wizard nhập thắng). Không ghi log.
     pub ultraviewer_password: String,
@@ -154,6 +160,7 @@ impl Default for Settings {
             storage_drivers_path: String::new(),
             default_apply_tweaks: false,
             default_core_profile: false,
+            default_reentry_enabled: true,
             ultraviewer_password: String::new(),
             notify_enabled: false,
             telegram_bot_token: String::new(),
@@ -220,6 +227,7 @@ impl Settings {
         st.storage_drivers_path = root.str_or("storageDriversPath", &st.storage_drivers_path);
         st.default_apply_tweaks = root.bool_or("defaultApplyTweaks", st.default_apply_tweaks);
         st.default_core_profile = root.bool_or("defaultCoreProfile", st.default_core_profile);
+        st.default_reentry_enabled = root.bool_or("defaultReentryEnabled", st.default_reentry_enabled);
         st.ultraviewer_password = root.str_or("ultraviewerPassword", "");
         st.notify_enabled = root.bool_or("notifyEnabled", st.notify_enabled);
         st.telegram_bot_token = root.str_or("telegramBotToken", "");
@@ -382,6 +390,23 @@ pub fn persist_notify_keys(
         &text,
         "zaloRelaySecret",
         &json::stringify(&json::s(zalo_relay_secret)),
+    );
+    std::fs::write(&path, text)
+}
+
+/// Ghi lại khoá `defaultReentryEnabled` (v0.7.30) vào
+/// settings.json cạnh file exe của wizard — wizard gọi mỗi
+/// khi kỹ thuật viên bật/tắt ô "Đường vào sau cài" để lần
+/// mở sau giữ nguyên lựa chọn. Chỉ sửa đúng khoá này (dùng
+/// chung `set_json_key`); auth key Tailscale không đi qua
+/// hàm này và không bao giờ nằm trong settings.
+pub fn persist_reentry_default(exe_dir: &Path, on: bool) -> std::io::Result<()> {
+    let path = exe_dir.join("settings.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = set_json_key(
+        &text,
+        "defaultReentryEnabled",
+        if on { "true" } else { "false" },
     );
     std::fs::write(&path, text)
 }

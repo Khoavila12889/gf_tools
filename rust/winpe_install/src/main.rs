@@ -216,7 +216,7 @@ fn main() {
     // diện, không ảnh hưởng luồng cài đặt hay dòng console.
     let ui = ProgressUi::start();
     ui.set_phase("Đang khởi động engine cài đặt", 0);
-    progress::mirror_line("=== QSU WinPEInstall v0.7.29 — engine cài đặt trong WinPE ===");
+    progress::mirror_line("=== QSU WinPEInstall v0.7.30 — engine cài đặt trong WinPE ===");
     let code = run(&ui);
     if code == 0 {
         std::process::exit(0);
@@ -806,6 +806,78 @@ fn run(ui: &ProgressUi) -> i32 {
             )),
             Err(e) => log.line(&format!("CẢNH BÁO: copy thư mục custom thất bại: {}", e)),
         }
+    }
+    // --- Đường vào sau cài (v0.7.30 — áp dụng cho cả CORE và STANDARD) ---
+    // Wizard bật cờ trong stage.json; auth key Tailscale (nếu có) nằm ở
+    // file riêng reentry.key trong staging — đọc TẠI ĐÂY, nhúng duy nhất
+    // vào Reentry.cmd của Windows mới rồi XOÁ file staging (ghi đè rỗng
+    // trước khi xoá). Key KHÔNG bao giờ vào log/báo cáo/stage.json; mọi
+    // lỗi ở bước này chỉ cảnh báo, không làm hỏng ca cài.
+    let reentry_key_path = stage_dir.join(qsu_common::reentry::KEY_FILE_NAME);
+    if cfg.reentry_enabled {
+        let mut ts_key: Option<String> = None;
+        if cfg.reentry_tailscale {
+            match std::fs::read_to_string(&reentry_key_path) {
+                Ok(raw) => {
+                    let k = raw.trim().to_string();
+                    if qsu_common::reentry::valid_auth_key(&k) {
+                        ts_key = Some(k);
+                    } else {
+                        log.line("[Cơ chế] CẢNH BÁO (v0.7.30): auth key Tailscale trong staging không hợp lệ (rỗng hoặc chứa ký tự lạ) — bỏ qua bước Tailscale, vẫn tiếp tục cài.");
+                    }
+                }
+                Err(_) => {
+                    log.line("[Cơ chế] CẢNH BÁO (v0.7.30): stage.json báo có auth key nhưng không đọc được file reentry.key trong staging — bỏ qua bước Tailscale, vẫn tiếp tục cài.");
+                }
+            }
+        }
+        if reentry_key_path.exists() {
+            let _ = std::fs::write(&reentry_key_path, b"");
+            let _ = std::fs::remove_file(&reentry_key_path);
+        }
+        let script = qsu_common::reentry::build_script(
+            cfg.reentry_rdp,
+            ts_key.as_deref(),
+            &cfg.computer_name,
+            &cfg.logs_folder,
+        );
+        match qsu_common::reentry::write_script_to_windows(&log, Path::new(&os_root), &script) {
+            Ok(_) => {
+                let call_line = format!(
+                    "call \"%ProgramData%\\QSU\\{}\"",
+                    qsu_common::reentry::SCRIPT_FILE_NAME
+                );
+                match qsu_common::wifi::append_setup_complete_lines(
+                    Path::new(&os_root),
+                    &[call_line],
+                ) {
+                    Ok(()) => log.line(&format!(
+                        "[Cơ chế] Đường vào sau cài (v0.7.30): Reentry.cmd sẽ chạy ở cuối setup — RDP: {}; Tailscale: {}. Script tự xoá sau khi chạy; trạng thái ghi vào {} trên ổ Data.",
+                        if cfg.reentry_rdp { "bật" } else { "bỏ qua" },
+                        if ts_key.is_some() {
+                            "join bằng auth key"
+                        } else {
+                            "bỏ qua"
+                        },
+                        qsu_common::reentry::REPORT_FILE_NAME
+                    )),
+                    Err(e) => log.line(&format!(
+                        "[Cơ chế] CẢNH BÁO (v0.7.30): nối Reentry.cmd vào SetupComplete.cmd lỗi: {} — Windows mới sẽ không tự bật RDP/Tailscale; cài đặt vẫn tiếp tục.",
+                        e
+                    )),
+                }
+            }
+            Err(e) => log.line(&format!(
+                "[Cơ chế] CẢNH BÁO (v0.7.30): ghi Reentry.cmd vào Windows mới lỗi: {} — bỏ qua đường vào sau cài; cài đặt vẫn tiếp tục.",
+                e
+            )),
+        }
+    } else if reentry_key_path.exists() {
+        // Phòng thủ: cơ chế đang tắt mà vẫn còn file key sót trong
+        // staging -> xoá ngay, không để key nằm lại trên đĩa.
+        let _ = std::fs::write(&reentry_key_path, b"");
+        let _ = std::fs::remove_file(&reentry_key_path);
+        log.line("[Cơ chế] Đường vào sau cài (v0.7.30) đang TẮT — đã xoá file auth key sót trong staging.");
     }
     // Agent hậu cài là TUỲ CHỌN: bản rebuild không kèm agent (xem
     // rust/post_install/README.md). Chỉ khi người dùng tự đặt
