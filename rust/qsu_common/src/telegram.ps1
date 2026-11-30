@@ -1,4 +1,4 @@
-# Loaded by PostInstall.ps1. The token exists only in a protected local config.
+﻿# Loaded by PostInstall.ps1. The token exists only in a protected local config.
 function Send-SetupNotification($Results) {
     $configFile=Join-Path $script:Root 'Telegram.json'
     if(!(Test-Path -LiteralPath $configFile)){Write-SetupLog 'Telegram not configured';return $true}
@@ -51,4 +51,32 @@ function Send-SetupNotification($Results) {
     }
     $event | ConvertTo-Json | Set-Content -LiteralPath $outbox -Encoding UTF8
     return $event.status -ne 'pending'
+}
+
+function Send-RelaySetupNotification($Results) {
+    $relayFile=Join-Path $script:Root 'RelayNotify.json'
+    if(!(Test-Path -LiteralPath $relayFile -PathType Leaf)){return $true}
+    try {
+        $cfg=Get-Content -LiteralPath $relayFile -Raw | ConvertFrom-Json
+        $base=([string]$cfg.relay_url).Trim().TrimEnd('/')
+        $tok=([string]$cfg.once_token).Trim()
+        if(!$base -or !$tok){Remove-Item -LiteralPath $relayFile -Force -ErrorAction SilentlyContinue;return $true}
+        $allOk=@($Results | Where-Object {$_.status -ne 'installed'}).Count -eq 0
+        $phase=if($allOk){'ĐÃ LÊN DESKTOP & CÀI XONG ULTRAVIEWER'}else{'ĐÃ LÊN DESKTOP (MỘT SỐ ỨNG DỤNG LỖI)'}
+        $os=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+        $lines=@($phase,('Máy: '+$env:COMPUTERNAME),('Build: '+$os.CurrentBuild))
+        foreach($id in @('UltraViewer','Chrome','7-Zip')) {
+            $row=@($Results | Where-Object {$_.app -eq $id})
+            $st=if($row.Count -eq 1 -and $row[0].status -eq 'installed'){'Đã cài (sẵn sàng)'}else{'Lỗi - xem PostInstall.log'}
+            $lines+=($id+': '+$st)
+        }
+        $body=@{token=$tok;text=($lines -join "`n")} | ConvertTo-Json -Compress
+        $resp=Invoke-RestMethod -Uri ($base+'/notify-once') -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 15 -ErrorAction Stop
+        Remove-Item -LiteralPath $relayFile -Force -ErrorAction SilentlyContinue
+        Write-SetupLog 'Relay post-install notification delivered'
+        return $true
+    } catch {
+        Write-SetupLog 'Relay post-install notification pending/skipped'
+        return $false
+    }
 }

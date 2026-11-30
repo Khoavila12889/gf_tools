@@ -39,6 +39,44 @@ pub fn copy_host_telegram_config(destination: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Ghi `RelayNotify.json` (chỉ chứa `relay_url` và `once_token` dùng một lần,
+/// tuyệt đối không chứa secret dài hạn) vào `<os_root>\ProgramData\QSU` để
+/// `PostInstall.ps1` gửi tin thứ 3 ("ĐÃ LÊN DESKTOP & CÀI XONG ULTRAVIEWER")
+/// ngay sau khi cài và mở xong UltraViewer (v0.7.29).
+pub fn write_relay_notify_config(
+    destination: &Path,
+    relay_url: &str,
+    once_token: &str,
+) -> std::io::Result<bool> {
+    let url = relay_url.trim();
+    let tok = once_token.trim();
+    if url.is_empty() || tok.is_empty() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(destination)?;
+    let target = destination.join("RelayNotify.json");
+    if !target.exists() {
+        std::fs::write(&target, b"")?;
+    }
+    let path = target.to_string_lossy();
+    let _ = crate::cmd::run_capture(
+        "icacls.exe",
+        &[
+            &path,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+        ],
+    );
+    let body = crate::json::stringify(&crate::json::obj(vec![
+        ("relay_url", crate::json::s(url)),
+        ("once_token", crate::json::s(tok)),
+    ]));
+    std::fs::write(target, body)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

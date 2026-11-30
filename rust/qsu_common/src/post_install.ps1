@@ -1,4 +1,4 @@
-param([switch]$LibraryOnly)
+﻿param([switch]$LibraryOnly)
 $ErrorActionPreference = 'Stop'
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Telegram.ps1')){. (Join-Path $PSScriptRoot 'Telegram.ps1')}
 # The source checkout uses a lowercase filename; staged Windows files use PascalCase.
@@ -56,15 +56,32 @@ function Install-App($App) {
     }
     $target=Join-Path $script:Cache $App.File
     $part=Join-Path $script:Cache ('download-'+$App.File)
+    # Ưu tiên bộ cài offline đã có sẵn trong Installers hoặc thư mục custom (v0.7.29)
+    $customCandidate=if($script:Root){Join-Path (Join-Path $script:Root 'custom') $App.File}else{$null}
+    $reuseReady=$false
+    foreach($cand in @($target,$customCandidate)) {
+        if($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            try {
+                Assert-Installer $App $cand
+                if($cand -ne $target){Copy-Item -LiteralPath $cand -Destination $target -Force}
+                Write-SetupLog "$($App.Id): using verified offline installer at $cand"
+                $reuseReady=$true;break
+            } catch {
+                Write-SetupLog "$($App.Id): offline file at $cand rejected ($($_.Exception.Message)), falling back to download"
+            }
+        }
+    }
     $lastError=''
-    for($attempt=1;$attempt -le 3;$attempt++) {
-        try {
-            Write-SetupLog "$($App.Id): downloading attempt $attempt"
-            Invoke-WebRequest -UseBasicParsing -Uri $App.Url -OutFile $part -TimeoutSec 180
-            Assert-Installer $App $part
-            Move-Item -LiteralPath $part -Destination $target -Force
-            $lastError='';break
-        } catch { $lastError=$_.Exception.Message;Write-SetupLog "$($App.Id): $lastError";if($attempt -lt 3){Start-Sleep -Seconds 20} }
+    if(!$reuseReady) {
+        for($attempt=1;$attempt -le 3;$attempt++) {
+            try {
+                Write-SetupLog "$($App.Id): downloading attempt $attempt"
+                Invoke-WebRequest -UseBasicParsing -Uri $App.Url -OutFile $part -TimeoutSec 180
+                Assert-Installer $App $part
+                Move-Item -LiteralPath $part -Destination $target -Force
+                $lastError='';break
+            } catch { $lastError=$_.Exception.Message;Write-SetupLog "$($App.Id): $lastError";if($attempt -lt 3){Start-Sleep -Seconds 20} }
+        }
     }
     if($lastError){throw $lastError}
     $arguments=$App.Args
@@ -79,6 +96,47 @@ function Install-App($App) {
     if($code -notin @(0,3010)){throw "Installer exit code $code"}
     if(!(Find-InstalledApp $App)){throw 'Installer returned success but application executable is missing'}
     Write-SetupLog "$($App.Id): installed, exit code $code"
+}
+function Restore-StagedWifiProfiles {
+    $wifiDir=Join-Path $script:Root 'WifiProfiles'
+    if(!(Test-Path -LiteralPath $wifiDir -PathType Container)){return}
+    try {
+        Start-Service -Name 'wlansvc' -ErrorAction SilentlyContinue
+        $xmls=@(Get-ChildItem -LiteralPath $wifiDir -Filter '*.xml' -File -ErrorAction SilentlyContinue)
+        $ok=0
+        foreach($x in $xmls) {
+            $out=& netsh.exe wlan add profile ('filename='+$x.FullName) 'user=all' 2>&1
+            if($LASTEXITCODE -eq 0){$ok++}
+        }
+        $activeFile=Join-Path $wifiDir 'active_ssid.txt'
+        if(Test-Path -LiteralPath $activeFile -PathType Leaf) {
+            $ssid=(Get-Content -LiteralPath $activeFile -Raw -ErrorAction SilentlyContinue).Trim()
+            if($ssid){$null=& netsh.exe wlan connect ('name='+$ssid) 2>&1}
+        }
+        Write-SetupLog "Wi-Fi post-check: imported $ok/$($xmls.Count) remaining profile(s) and cleaned up XML files"
+    } catch {
+        Write-SetupLog "Wi-Fi post-check warning: $($_.Exception.Message)"
+    } finally {
+        # Luôn xoá sạch file XML chứa mật khẩu Wi-Fi ngay sau khi nạp
+        Get-ChildItem -LiteralPath $wifiDir -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            try {Set-Content -LiteralPath $_.FullName -Value '' -NoNewline -ErrorAction SilentlyContinue}catch{}
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $wifiDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+function Start-UltraViewerDesktop {
+    try {
+        Start-Service -Name 'UltraViewService' -ErrorAction SilentlyContinue
+        $uv=(Get-AppCatalogue) | Where-Object {$_.Id -eq 'UltraViewer'} | Select-Object -First 1
+        $exe=if($uv){Find-InstalledApp $uv}else{$null}
+        if($exe -and !(Get-Process -Name 'UltraViewer_Desktop','UltraViewer' -ErrorAction SilentlyContinue)) {
+            Start-Process -FilePath $exe -ErrorAction SilentlyContinue | Out-Null
+            Write-SetupLog "Started UltraViewer desktop window ($exe)"
+        }
+    } catch {
+        Write-SetupLog "Could not auto-start UltraViewer UI: $($_.Exception.Message)"
+    }
 }
 function Install-AppBatch {
     $results=@()
@@ -102,6 +160,7 @@ function Invoke-PostInstall {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
         Write-SetupLog 'Starting automatic application setup: UltraViewer, Chrome, 7-Zip'
+        Restore-StagedWifiProfiles
         # FirstLogonCommands is elevated. Retry under this same admin account,
         # only while logged on, every five minutes for one hour and at next logon.
         # A persistent attempt cap prevents an indefinitely repeating task.
@@ -129,15 +188,20 @@ function Invoke-PostInstall {
         } catch {Write-SetupLog "Could not register retry task: $($_.Exception.Message)"}
         [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
         $results=@(Install-AppBatch)
+        Start-UltraViewerDesktop
         $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root 'PostInstall-status.json') -Encoding UTF8
         if(@($results | Where-Object {$_.status -eq 'failed'}).Count -eq 0) {
             $notified=$false
             try {$notified=Send-SetupNotification $results}catch{Write-SetupLog 'Telegram worker failed; application setup remains complete'}
+            try {if(Get-Command Send-RelaySetupNotification -ErrorAction SilentlyContinue){$null=Send-RelaySetupNotification $results}}catch{Write-SetupLog 'Relay notification worker failed'}
             if($notified){Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue}
             Write-SetupLog 'All three applications installed. No forced restart.'
         } else {
             Write-SetupLog 'Some applications failed; retry pending. Other completed installations are preserved.'
-            if($attempt -ge 11){try {$null=Send-SetupNotification $results}catch{Write-SetupLog 'Telegram final failure notification pending'}}
+            if($attempt -ge 11){
+                try {$null=Send-SetupNotification $results}catch{Write-SetupLog 'Telegram final failure notification pending'}
+                try {if(Get-Command Send-RelaySetupNotification -ErrorAction SilentlyContinue){$null=Send-RelaySetupNotification $results}}catch{}
+            }
         }
     } finally {if($owns){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }

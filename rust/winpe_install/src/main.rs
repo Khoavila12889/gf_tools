@@ -216,7 +216,7 @@ fn main() {
     // diện, không ảnh hưởng luồng cài đặt hay dòng console.
     let ui = ProgressUi::start();
     ui.set_phase("Đang khởi động engine cài đặt", 0);
-    progress::mirror_line("=== QSU WinPEInstall v0.7.28 — engine cài đặt trong WinPE ===");
+    progress::mirror_line("=== QSU WinPEInstall v0.7.29 — engine cài đặt trong WinPE ===");
     let code = run(&ui);
     if code == 0 {
         std::process::exit(0);
@@ -764,7 +764,30 @@ fn run(ui: &ProgressUi) -> i32 {
                 log.line(&format!("LỖI: Không chép được cấu hình Telegram: {}", e));
                 return 12;
             }
+            if let Err(e) = qsu_common::post_install::write_relay_notify_config(
+                &notify_dir,
+                &cfg.notify_relay_url,
+                &cfg.notify_once_token,
+            ) {
+                log.line(&format!("CẢNH BÁO: Không ghi được cấu hình Relay hậu cài: {}", e));
+            }
             log.line("Đã copy autounattend.xml vào Windows\\Panther.");
+        }
+    }
+    // --- Khôi phục mạng Wi-Fi cũ (v0.7.29 — áp dụng cho cả CORE và STANDARD) ---
+    let staged_wifi = qsu_common::wifi::stage_to_offline_windows(&log, &stage_dir, Path::new(&os_root));
+    if staged_wifi > 0 {
+        let wifi_cmd = qsu_common::wifi::setup_complete_wifi_commands(core_profile);
+        if let Err(e) = qsu_common::wifi::append_setup_complete_lines(Path::new(&os_root), &[wifi_cmd]) {
+            log.line(&format!(
+                "CẢNH BÁO: Không gắn được lệnh khôi phục Wi-Fi vào SetupComplete.cmd: {}",
+                e
+            ));
+        } else {
+            log.line(&format!(
+                "[Cơ chế] Ghi nhớ mạng cũ (v0.7.29): đã gắn lệnh tự động nạp {} hồ sơ Wi-Fi + tự xoá file XML vào Windows\\Setup\\Scripts\\SetupComplete.cmd.",
+                staged_wifi
+            ));
         }
     }
     let qsu_dir = Path::new(&os_root).join("ProgramData").join("QSU");

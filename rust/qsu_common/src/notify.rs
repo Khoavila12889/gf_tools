@@ -26,6 +26,34 @@ use crate::log;
 /// cảnh báo ở nơi gọi, không chặn bước nào).
 pub const TIMEOUT_MS: u32 = 8_000;
 
+/// URL mở tài liệu README & Hướng dẫn đầy đủ khi quét mã QR trên điện thoại (v0.7.29).
+pub const README_QR_URL: &str = "https://github.com/Khoavila12889/gf_tools#readme";
+
+/// Username mặc định của bot Telegram khi kỹ thuật viên chưa điền Bot Token riêng.
+pub const DEFAULT_TELEGRAM_BOT_USERNAME: &str = "gfwin_bot";
+
+/// Sinh mã phiên ngắn (dạng `QSU-XXXX`) để ghép trong mã QR liên kết
+/// Telegram (`/start QSU-XXXX`) hoặc Zalo Relay (`/pair?code=QSU-XXXX`).
+pub fn generate_pair_code() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x7F3A_9C1B);
+    let pid = std::process::id() as u64;
+    let mixed = nanos
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(pid ^ (nanos >> 17));
+    const CHARS: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut s = String::from("QSU_");
+    let mut v = mixed;
+    for _ in 0..6 {
+        let idx = (v as usize) % CHARS.len();
+        s.push(CHARS[idx] as char);
+        v >>= 5;
+    }
+    s
+}
+
 /// Lọc một giá trị bí mật khỏi chuỗi lỗi (đường Telegram nhúng
 /// Bot Token trong URL nên lỗi tầng HTTP có thể mang theo nó).
 fn sanitize(err: String, secret: &str) -> String {
@@ -123,10 +151,91 @@ pub fn telegram_send(bot_token: &str, chat_id: &str, text: &str) -> Result<(), S
     Ok(())
 }
 
-/// Lấy Chat ID từ getUpdates: kỹ thuật viên nhắn trước 1 tin bất
-/// kỳ cho bot của mình, hàm này đọc tin gần nhất và trả
-/// (chat_id, tên người gửi / tên nhóm).
-pub fn telegram_fetch_chat_id(bot_token: &str) -> Result<(String, String), String> {
+/// Lấy `@username` của bot Telegram qua endpoint `getMe` (dùng để tạo
+/// link QR `https://t.me/<username>?start=<pair_code>`). Nếu `bot_token`
+/// đang để trống, trả về bot mặc định `DEFAULT_TELEGRAM_BOT_USERNAME`.
+pub fn telegram_get_bot_username(bot_token: &str) -> Result<String, String> {
+    let token = bot_token.trim();
+    if token.is_empty() {
+        return Ok(DEFAULT_TELEGRAM_BOT_USERNAME.to_string());
+    }
+    let url = format!("https://api.telegram.org/bot{}/getMe", token);
+    let bytes = http::get_bytes(&url).map_err(|e| sanitize(e, token))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let root = json::parse(&text)
+        .map_err(|e| format!("phản hồi Telegram không phải JSON hợp lệ: {}", e))?;
+    let uname = root
+        .get("result")
+        .and_then(|r| r.get("username"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('@')
+        .to_string();
+    if uname.is_empty() {
+        Err("không đọc được username của bot từ Telegram getMe".to_string())
+    } else {
+        Ok(uname)
+    }
+}
+
+fn extract_chat_from_update(item: &Json) -> Option<(String, String, String)> {
+    let msg = item
+        .get("message")
+        .or_else(|| item.get("edited_message"))
+        .or_else(|| item.get("channel_post"))?;
+    let chat = msg.get("chat")?;
+    let id = chat
+        .get("id")
+        .and_then(|v| v.as_f64())
+        .map(|n| (n as i64).to_string())?;
+    let text = msg.str_or("text", "");
+    let from_name = msg.get("from").and_then(|f| {
+        let first = f.str_or("first_name", "");
+        let last = f.str_or("last_name", "");
+        let full = format!("{} {}", first, last).trim().to_string();
+        if !full.is_empty() {
+            Some(full)
+        } else {
+            let u = f.str_or("username", "");
+            if u.is_empty() {
+                None
+            } else {
+                Some(format!("@{}", u))
+            }
+        }
+    });
+    let name = from_name
+        .or_else(|| {
+            let t = chat.str_or("title", "");
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        })
+        .or_else(|| {
+            let f = chat.str_or("first_name", "");
+            if f.is_empty() {
+                None
+            } else {
+                Some(f)
+            }
+        })
+        .unwrap_or_else(|| "(không rõ tên)".to_string());
+    Some((id, name, text))
+}
+
+/// Lấy Chat ID từ `getUpdates` với ưu tiên khớp `pair_code` (v0.7.29):
+/// - Nếu truyền `pair_code` (khi kỹ thuật viên quét mã QR `t.me/<bot>?start=<pair_code>`
+///   và bấm Start trên Telegram), hàm tìm tin nhắn có chứa `pair_code` trước
+///   và trả `Ok((chat_id, name, true))`.
+/// - Nếu chưa có tin nào mang `pair_code`, hàm fallback lấy tin nhắn gần
+///   nhất gửi cho bot và trả `Ok((chat_id, name, false))`.
+pub fn telegram_fetch_chat_id_with_code(
+    bot_token: &str,
+    pair_code: Option<&str>,
+) -> Result<(String, String, bool), String> {
     let token = bot_token.trim();
     if token.is_empty() {
         return Err("thiếu Bot Token Telegram".to_string());
@@ -140,62 +249,30 @@ pub fn telegram_fetch_chat_id(bot_token: &str) -> Result<(String, String), Strin
         .get("result")
         .and_then(|r| r.as_arr())
         .ok_or_else(|| "phản hồi Telegram thiếu mảng result".to_string())?;
-    // Duyệt từ cuối về đầu: ưu tiên tin nhắn gần nhất.
-    for item in results.iter().rev() {
-        let msg = item
-            .get("message")
-            .or_else(|| item.get("edited_message"))
-            .or_else(|| item.get("channel_post"));
-        let msg = match msg {
-            Some(m) => m,
-            None => continue,
-        };
-        let chat = match msg.get("chat") {
-            Some(c) => c,
-            None => continue,
-        };
-        let id = match chat.get("id").and_then(|v| v.as_f64()) {
-            Some(n) => (n as i64).to_string(),
-            None => continue,
-        };
-        // Tên hiển thị: ưu tiên người gửi (first/last name,
-        // fallback username), rồi tới tiêu đề nhóm / tên chat.
-        let from_name = msg.get("from").and_then(|f| {
-            let first = f.str_or("first_name", "");
-            let last = f.str_or("last_name", "");
-            let full = format!("{} {}", first, last).trim().to_string();
-            if !full.is_empty() {
-                Some(full)
-            } else {
-                let u = f.str_or("username", "");
-                if u.is_empty() {
-                    None
-                } else {
-                    Some(format!("@{}", u))
+    let code_norm = pair_code.map(|c| c.trim().to_ascii_uppercase()).unwrap_or_default();
+    if !code_norm.is_empty() {
+        for item in results.iter().rev() {
+            if let Some((id, name, msg_text)) = extract_chat_from_update(item) {
+                if msg_text.to_ascii_uppercase().contains(&code_norm) {
+                    return Ok((id, name, true));
                 }
             }
-        });
-        let name = from_name
-            .or_else(|| {
-                let t = chat.str_or("title", "");
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
-            })
-            .or_else(|| {
-                let f = chat.str_or("first_name", "");
-                if f.is_empty() {
-                    None
-                } else {
-                    Some(f)
-                }
-            })
-            .unwrap_or_else(|| "(không rõ tên)".to_string());
-        return Ok((id, name));
+        }
     }
-    Err("chưa thấy tin nhắn nào gửi cho bot — hãy mở Telegram, nhắn 1 tin bất kỳ cho bot của bạn rồi bấm lại.".to_string())
+    for item in results.iter().rev() {
+        if let Some((id, name, _)) = extract_chat_from_update(item) {
+            return Ok((id, name, false));
+        }
+    }
+    Err("chưa thấy tin nhắn nào gửi cho bot — hãy quét mã QR Telegram (hoặc nhắn 1 tin bất kỳ cho bot) rồi bấm lại.".to_string())
+}
+
+/// Lấy Chat ID từ getUpdates: kỹ thuật viên nhắn trước 1 tin bất
+/// kỳ cho bot của mình, hàm này đọc tin gần nhất và trả
+/// (chat_id, tên người gửi / tên nhóm).
+pub fn telegram_fetch_chat_id(bot_token: &str) -> Result<(String, String), String> {
+    let (id, name, _) = telegram_fetch_chat_id_with_code(bot_token, None)?;
+    Ok((id, name))
 }
 
 fn relay_base(relay_url: &str) -> String {
@@ -296,4 +373,60 @@ pub fn relay_send_once(relay_url: &str, token: &str, text: &str) -> Result<(), S
         ]),
     )?;
     Ok(())
+}
+
+/// Dữ liệu cấu hình nhận được từ điện thoại qua phiên quét QR trên Relay (v0.7.29).
+#[derive(Clone, Debug, Default)]
+pub struct RelayPairedConfig {
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub zalo_relay_secret: String,
+    pub once_token: String,
+}
+
+/// Tạo URL hiển thị trong mã QR cho Zalo / Relay Pairing & Bắn cấu hình từ điện thoại.
+pub fn relay_pair_qr_url(relay_url: &str, pair_code: &str, machine: &str) -> String {
+    let base = relay_base(relay_url);
+    let m: String = machine
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let m_arg = if m.is_empty() { "PC" } else { &m };
+    if base.is_empty() {
+        format!("https://zalo.me/?qsu_pair={}&machine={}", pair_code, m_arg)
+    } else {
+        format!("{}/pair?code={}&machine={}", base, pair_code, m_arg)
+    }
+}
+
+/// Kiểm tra phiên quét QR trên Relay (`POST {relay}/pair-poll`) để nạp
+/// nhanh cấu hình (Telegram Token / Chat ID / Relay Secret / Once Token)
+/// từ điện thoại của kỹ thuật viên vào Wizard trên máy khách từ xa.
+pub fn relay_poll_paired_config(
+    relay_url: &str,
+    pair_code: &str,
+) -> Result<RelayPairedConfig, String> {
+    if pair_code.trim().is_empty() {
+        return Err("chưa có mã phiên QR".to_string());
+    }
+    let resp = relay_post(
+        relay_url,
+        "/pair-poll",
+        json::obj(vec![("code", json::s(pair_code.trim()))]),
+    )?;
+    let cfg = RelayPairedConfig {
+        telegram_bot_token: resp.str_or("telegramBotToken", ""),
+        telegram_chat_id: resp.str_or("telegramChatId", ""),
+        zalo_relay_secret: resp.str_or("zaloRelaySecret", ""),
+        once_token: resp.str_or("onceToken", ""),
+    };
+    if cfg.telegram_bot_token.is_empty()
+        && cfg.telegram_chat_id.is_empty()
+        && cfg.zalo_relay_secret.is_empty()
+        && cfg.once_token.is_empty()
+    {
+        return Err("phiên QR chưa được xác nhận trên điện thoại — hãy quét mã QR trên điện thoại và gửi cấu hình rồi bấm lại.".to_string());
+    }
+    Ok(cfg)
 }

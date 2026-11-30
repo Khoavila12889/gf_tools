@@ -14,7 +14,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = if extract_only {
         PathBuf::from(&args[2])
     } else {
-        env::temp_dir().join(format!("UtilityRebuild-232f4db-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()))
+        env::temp_dir().join(format!("UtilityRebuild-v0.7.29-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()))
     };
     // A fresh directory prevents overwriting an existing payload or following its files.
     fs::create_dir(&root)?;
@@ -22,6 +22,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let path = root.join(name);
         fs::create_dir_all(path.parent().ok_or("Invalid payload path")?)?;
         fs::write(path, bytes)?;
+    }
+    // Nếu có settings.json đặt cạnh file UtilityRebuild.exe gốc, chép vào
+    // modules\settings.json trong thư mục chạy tạm để wizard đọc được.
+    if !extract_only {
+        if let Ok(exe) = env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let host_settings = exe_dir.join("settings.json");
+                if host_settings.is_file() {
+                    let _ = fs::copy(&host_settings, root.join("modules").join("settings.json"));
+                }
+            }
+        }
     }
     if !extract_only {
         Command::new(root.join("launcher.exe")).current_dir(&root).spawn()?.wait()?;

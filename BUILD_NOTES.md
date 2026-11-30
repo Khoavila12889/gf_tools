@@ -1752,6 +1752,21 @@ từng cửa sổ nằm ở `docs/chuan_giao_dien.md`.
   (ví dụ ca cài theo phân vùng của v0.7.19) để chắc chắn
   hành vi không đổi.
 
+## v0.7.29 (2026-11-30) — Tự động ghi nhớ mạng Wi-Fi cũ + Quét mã QR liên kết Telegram/Zalo/README + Hậu cài tự bật UltraViewer — BRANCH final
+
+- **Phần A — Tự động ghi nhớ & khôi phục mạng Wi-Fi cũ (`qsu_common::wifi`):**
+  - Lúc staging (`CaiDatWinTuDong`): đọc danh sách hồ sơ Wi-Fi từ `C:\ProgramData\Microsoft\Wlansvc\Profiles\Interfaces` (dự phòng `netsh wlan show profiles`), xuất toàn bộ hồ sơ ra `staging\WifiProfiles\*.xml` (`key=clear`) và dò mạng Wi-Fi đang kết nối (active SSID, đối chiếu không phụ thuộc ngôn ngữ) ghi vào `active_ssid.txt`. Mật khẩu Wi-Fi không bao giờ ghi vào log hay `stage.json`.
+  - Trong WinPE (`WinPEInstall.exe`, banner → v0.7.29): chuyển `WifiProfiles` vào `ProgramData\QSU\WifiProfiles` của Windows mới, khoá ACL bằng `icacls.exe` chỉ cho `SYSTEM` và `Administrators`, đồng thời ghi đè rỗng + xoá ngay bản tạm trong `QSU-Stage` trên ổ Data.
+  - Khôi phục tự động (cả `CORE` lẫn `STANDARD`): gắn khối lệnh vào `Windows\Setup\Scripts\SetupComplete.cmd` để khởi động `wlansvc`, nạp từng file `.xml` bằng `netsh wlan add profile user=all`, kết nối lại `active_ssid.txt` và xoá sạch các file XML chứa mật khẩu ngay sau khi nạp. Ở hồ sơ `STANDARD`, `PostInstall.ps1` có thêm bước `Restore-StagedWifiProfiles` nạp vét (phòng card Wi-Fi nhận driver muộn) và xoá sạch 100% thư mục `WifiProfiles` trong khối `finally`.
+- **Phần B — Bộ tạo & hiển thị mã QR thuần Rust + Win32 GDI (`qsu_common::qr` & `qsu_common::notify`):**
+  - Mã hoá QR Code chuẩn ISO/IEC 18004 (Byte mode, ECC Level L, Version 1–10) thuần Rust 100%, vẽ trực tiếp bằng Win32 GDI trên cửa sổ popup chuẩn `qsu_common::ui`.
+  - Tab "Thông báo" của wizard thêm 4 nút: **"QR Đọc README"** (mở QR dẫn tới README/hướng dẫn trên GitHub), **"Hiện QR Telegram"** (gọi `getMe` lấy `@username`, sinh mã phiên `QSU_xxxxxx` và hiện QR `https://t.me/<bot>?start=<mã_phiên>`; nút "Lấy Chat ID" ưu tiên khớp tin nhắn mang mã phiên này), **"QR Liên kết / Nạp từ ĐT"** và **"Nhận cấu hình QR"** (nhận cấu hình hoặc `once_token` từ điện thoại vào RAM cho ca cài trên PC khách từ xa mà không cần lưu `settings.json` lên máy khách).
+- **Phần C — Hậu cài tự động mở UltraViewer & thông báo hoàn tất (`post_install.ps1`, `telegram.ps1`, `post_install.rs`):**
+  - `Install-App` kiểm tra và tái sử dụng bộ cài offline hợp lệ (đã xác thực chữ ký số / SHA-256) trong `ProgramData\QSU\Installers` hoặc `ProgramData\QSU\custom` trước khi tải mạng.
+  - Thêm `Start-UltraViewerDesktop`: sau khi cài xong UltraViewer, đảm bảo dịch vụ `UltraViewService` chạy và tự bật cửa sổ `UltraViewer_Desktop.exe` trên Desktop để sẵn sàng kết nối từ xa.
+  - Thêm `write_relay_notify_config` + `Send-RelaySetupNotification`: ghi `RelayNotify.json` (chỉ chứa `relay_url` + `once_token` dùng một lần) để `PostInstall.ps1` gửi thông báo thứ 3 ("ĐÃ LÊN DESKTOP & CÀI XONG ULTRAVIEWER") qua Zalo Relay ngay khi hoàn tất hậu cài.
+- **Tài liệu:** `docs/co_che_v0.7.29.md` (mục 21 mới), `TAI_LIEU_TEXT` đồng bộ từng chữ, `README_FULL.md` bảng phiên bản, `README.md` phiên bản hiện tại.
+
 ## v0.7.28 (2026-11-26) — Tiền kiểm EFI cho đường preserve + làm lại bố cục cửa sổ module WinPE — BRANCH final
 
 - **Bối cảnh:** ca thực địa 2026-11-26 — anh cài bằng module Cài Đặt Win = WinPE trên WinPE USB (Anhdv) vào phân vùng C: có sẵn của đĩa GPT Toshiba 465.8 GB (chỉ 1 phân vùng thường, KHÔNG có phân vùng EFI System): apply image xong mới thất bại ở bước bcdboot với lỗi của `finalize_boot` "không tìm thấy phân vùng EFI System (GUID loại C12A7328-…) trên đĩa 0". Cùng lúc anh nhận xét giao diện module "không rõ ràng": cửa sổ 1060×940 tràn mép phải màn hình PE, các trường Thông tin (Tên máy, tài khoản, mật khẩu) xếp lệch, không nhãn rõ, nút rải rác — yêu cầu fix UI lại, bố cục chuẩn đẹp.
