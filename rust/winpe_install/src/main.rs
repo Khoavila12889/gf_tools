@@ -893,6 +893,22 @@ fn run(ui: &ProgressUi) -> i32 {
                         e
                     )),
                 }
+                // Lính canh tự chữa (v0.7.33): chỉ khi có auth
+                // key. Lỗi ở bước này chỉ cảnh báo — ca cài
+                // không hỏng, máy vẫn join ở cuối setup.
+                if let Some(k) = ts_key.as_deref() {
+                    if let Err(e) = qsu_common::reentry::write_guard_to_windows(
+                        &log,
+                        Path::new(&os_root),
+                        k,
+                        &cfg.computer_name,
+                    ) {
+                        log.line(&format!(
+                            "[Cơ chế] CẢNH BÁO (v0.7.33): ghi lính canh Tailscale lỗi: {} — máy vẫn join tailnet ở cuối setup nhưng sẽ không tự hồi nếu Tailscale rớt; cài đặt vẫn tiếp tục.",
+                            e
+                        ));
+                    }
+                }
             }
             Err(e) => log.line(&format!(
                 "[Cơ chế] CẢNH BÁO (v0.7.30): ghi Reentry.cmd vào Windows mới lỗi: {} — bỏ qua đường vào sau cài; cài đặt vẫn tiếp tục.",

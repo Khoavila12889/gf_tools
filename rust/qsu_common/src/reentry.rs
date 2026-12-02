@@ -46,6 +46,18 @@ pub const SCRIPT_FILE_NAME: &str = "Reentry.cmd";
 /// trong ProgramData\QSU của Windows mới).
 pub const REPORT_FILE_NAME: &str = "ReentryReport.txt";
 
+/// Lính canh Tailscale (v0.7.33): script chạy bằng scheduled task
+/// (SYSTEM, mỗi 5 phút + lúc khởi động) trên Windows mới — thấy
+/// Tailscale rớt khỏi tailnet thì tự join lại. Script KHÔNG chứa
+/// key; key nằm riêng ở `GUARD_KEY_FILE_NAME` (ACL SYSTEM +
+/// Administrators) để cơ chế tự chữa còn hoạt động sau khi
+/// Reentry.cmd đã tự xoá.
+pub const GUARD_FILE_NAME: &str = "TailscaleGuard.cmd";
+pub const GUARD_KEY_FILE_NAME: &str = "tskey.dat";
+pub const GUARD_LOG_FILE_NAME: &str = "TailscaleGuard.log";
+pub const GUARD_TASK_EVERY: &str = "QSU-TailscaleGuard";
+pub const GUARD_TASK_BOOT: &str = "QSU-TailscaleGuard-Boot";
+
 /// Auth key Tailscale hợp lệ để nhúng an toàn vào script
 /// batch: không rỗng, tối đa 512 ký tự, chỉ gồm chữ/số và
 /// `-_.:` (định dạng tskey-auth-... / tskey-client-...).
@@ -149,7 +161,7 @@ pub fn build_script(
         l.push("  for /l %%I in (1,1,10) do (".to_string());
         l.push("    if not defined TS_OK (".to_string());
         l.push(format!(
-            "      \"%TS_EXE%\" up --authkey {} --hostname %QSU_HOST% --unattended >nul 2>&1 && set \"TS_OK=1\"",
+            "      \"%TS_EXE%\" up --authkey {} --hostname %QSU_HOST% --unattended >nul 2>&1 && \"%TS_EXE%\" ip -4 >nul 2>&1 && set \"TS_OK=1\"",
             key
         ));
         l.push("      if not defined TS_OK ping -n 11 127.0.0.1 >nul 2>&1".to_string());
@@ -159,6 +171,24 @@ pub fn build_script(
         l.push(") else (".to_string());
         l.push("  set \"TS_STATUS=bo qua - khong tim thay bo cai Tailscale trong ProgramData\\QSU\\custom\"".to_string());
         l.push(")".to_string());
+        // Lính canh tự chữa (v0.7.33): đăng ký 2 scheduled task
+        // SYSTEM chạy TailscaleGuard.cmd (engine đã ghi sẵn vào
+        // ProgramData\QSU cùng file key tskey.dat) — mỗi 5 phút
+        // và lúc khởi động. Đăng ký BẤT KỂ join ở trên thành công
+        // hay thất bại: join thất bại chính là lúc cần lính canh
+        // thử lại. Thực địa 2026-12-02: máy join xong ~7 phút thì
+        // backend văng về "Please log in" và nằm offline cho tới
+        // khi có người chạy lại Reentry.cmd bằng tay — từ bản này
+        // máy tự hồi, người ở máy client không phải làm gì.
+        l.push("rem --- 2b. Dang ky linh canh Tailscale tu chua (v0.7.33) ---".to_string());
+        l.push(format!(
+            "schtasks /Create /TN \"{}\" /SC MINUTE /MO 5 /RU SYSTEM /RL HIGHEST /TR \"\\\"%ProgramData%\\QSU\\{}\\\"\" /F >nul 2>&1",
+            GUARD_TASK_EVERY, GUARD_FILE_NAME
+        ));
+        l.push(format!(
+            "schtasks /Create /TN \"{}\" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"\\\"%ProgramData%\\QSU\\{}\\\"\" /F >nul 2>&1",
+            GUARD_TASK_BOOT, GUARD_FILE_NAME
+        ));
     }
     l.push("rem --- 3. Bao cao trang thai: mot ban trong ProgramData\\QSU, mot ban tren o Data ---".to_string());
     l.push(format!(
@@ -228,6 +258,96 @@ pub fn write_script_to_windows(
     Ok(path)
 }
 
+/// Sinh nội dung `TailscaleGuard.cmd` — lính canh tự chữa
+/// (v0.7.33). Script KHÔNG chứa auth key: key đọc lúc chạy từ
+/// `tskey.dat` cạnh nó. Kiểm tra rẻ trước (dịch vụ + `ip -4`);
+/// máy đang trong tailnet thì thoát im lặng, không ghi log.
+pub fn build_guard_script(hostname: &str) -> String {
+    let host = sanitize_hostname(hostname);
+    let mut l: Vec<String> = Vec::new();
+    l.push("@echo off".to_string());
+    l.push("rem QSU - Linh canh Tailscale (v0.7.33). Scheduled task (SYSTEM) chay".to_string());
+    l.push("rem moi 5 phut + luc khoi dong: thay Tailscale rot khoi tailnet thi tu".to_string());
+    l.push("rem join lai bang auth key trong tskey.dat (ACL SYSTEM + Administrators).".to_string());
+    l.push("rem Script khong chua key; chi ghi log khi phai xu ly hoac canh bao.".to_string());
+    l.push("setlocal EnableExtensions".to_string());
+    l.push("set \"TS_EXE=%ProgramFiles%\\Tailscale\\tailscale.exe\"".to_string());
+    l.push("if not exist \"%TS_EXE%\" exit /b 0".to_string());
+    l.push("set \"KEY_FILE=%ProgramData%\\QSU\\tskey.dat\"".to_string());
+    l.push("set \"LOG_FILE=%ProgramData%\\QSU\\TailscaleGuard.log\"".to_string());
+    l.push("sc query Tailscale | find /i \"RUNNING\" >nul 2>&1".to_string());
+    l.push("if errorlevel 1 net start Tailscale >nul 2>&1".to_string());
+    l.push("\"%TS_EXE%\" ip -4 >nul 2>&1".to_string());
+    l.push("if not errorlevel 1 exit /b 0".to_string());
+    l.push("if not exist \"%KEY_FILE%\" (".to_string());
+    l.push("  call :log \"CANH BAO: khong thay tskey.dat - khong tu join lai duoc\"".to_string());
+    l.push("  exit /b 0".to_string());
+    l.push(")".to_string());
+    l.push("set /p TS_KEY=<\"%KEY_FILE%\"".to_string());
+    l.push("if not defined TS_KEY (".to_string());
+    l.push("  call :log \"CANH BAO: tskey.dat rong - khong tu join lai duoc\"".to_string());
+    l.push("  exit /b 0".to_string());
+    l.push(")".to_string());
+    l.push(format!(
+        "\"%TS_EXE%\" up --authkey %TS_KEY% --hostname {} --unattended >nul 2>&1",
+        host
+    ));
+    l.push("set \"TS_KEY=\"".to_string());
+    l.push("\"%TS_EXE%\" ip -4 >nul 2>&1".to_string());
+    l.push("if errorlevel 1 (".to_string());
+    l.push("  call :log \"join lai THAT BAI - se thu lai o luot canh sau\"".to_string());
+    l.push(") else (".to_string());
+    l.push(format!(
+        "  call :log \"da tu join lai tailnet voi ten may {}\"",
+        host
+    ));
+    l.push(")".to_string());
+    l.push("exit /b 0".to_string());
+    l.push(":log".to_string());
+    l.push("if exist \"%LOG_FILE%\" for %%F in (\"%LOG_FILE%\") do if %%~zF GTR 262144 move /y \"%LOG_FILE%\" \"%LOG_FILE%.old\" >nul 2>&1".to_string());
+    l.push("echo %DATE% %TIME% - %~1>>\"%LOG_FILE%\"".to_string());
+    l.push("exit /b 0".to_string());
+    let mut s = l.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// Ghi `TailscaleGuard.cmd` + `tskey.dat` vào
+/// `<os_root>\ProgramData\QSU` của Windows mới (offline, từ
+/// WinPE) và siết ACL cả hai file chỉ còn SYSTEM +
+/// Administrators. Khác kỷ luật v0.7.30 (key chỉ sống trong
+/// Reentry.cmd rồi tự xoá): từ v0.7.33 key ĐƯỢC GIỮ LẠI trên
+/// máy trong tskey.dat để lính canh tự chữa khi Tailscale
+/// rớt — đánh đổi có chủ đích theo yêu cầu "máy client tự
+/// hồi, người dùng không thạo không phải làm gì" (thực địa
+/// 2026-12-02). Reentry.cmd vẫn tự xoá như cũ; hai scheduled
+/// task do Reentry.cmd đăng ký khi chạy ở cuối setup.
+pub fn write_guard_to_windows(
+    log: &Arc<Logger>,
+    os_root: &Path,
+    key: &str,
+    hostname: &str,
+) -> std::io::Result<PathBuf> {
+    let dir = os_root.join("ProgramData").join("QSU");
+    std::fs::create_dir_all(&dir)?;
+    let guard_path = dir.join(GUARD_FILE_NAME);
+    std::fs::write(&guard_path, build_guard_script(hostname))?;
+    let key_path = dir.join(GUARD_KEY_FILE_NAME);
+    std::fs::write(&key_path, key)?;
+    for p in [&guard_path, &key_path] {
+        let ps = format!(
+            "$ErrorActionPreference='SilentlyContinue'; $p='{}'; icacls $p /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' | Out-Null",
+            p.display().to_string().replace('\'', "''")
+        );
+        let _ = crate::cmd::run_capture(
+            "powershell",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps],
+        );
+    }
+    log.line("[Cơ chế] Lính canh Tailscale (v0.7.33): đã ghi TailscaleGuard.cmd + tskey.dat vào ProgramData\\QSU của Windows mới (ACL chỉ SYSTEM + Administrators) — máy sẽ tự join lại tailnet nếu Tailscale rớt, không cần người tại chỗ.");
+    Ok(guard_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +382,32 @@ mod tests {
         assert!(s.contains("del /f /q \"%~f0\""));
         assert!(s.contains(REPORT_FILE_NAME));
         assert!(s.contains(".qsu_data_drive"));
+    }
+
+    #[test]
+    fn guard_script_self_heals_without_embedding_key() {
+        let g = build_guard_script("DESKTOP-ABC");
+        assert!(g.contains("ip -4"));
+        assert!(g.contains("--authkey %TS_KEY%"));
+        assert!(g.contains(GUARD_KEY_FILE_NAME));
+        assert!(g.contains(GUARD_LOG_FILE_NAME));
+        assert!(g.contains("DESKTOP-ABC"));
+        // Script canh không bao giờ chứa một auth key cụ thể.
+        assert!(!g.contains("tskey-auth-"));
+    }
+
+    #[test]
+    fn script_registers_guard_only_with_key() {
+        let s = build_script(true, Some("tskey-auth-TESTKEY123"), "DESKTOP-ABC", "QSU-Logs");
+        assert!(s.contains("schtasks /Create"));
+        assert!(s.contains(GUARD_TASK_EVERY));
+        assert!(s.contains(GUARD_TASK_BOOT));
+        assert!(s.contains(GUARD_FILE_NAME));
+        // Join phải được xác minh bằng IP tailnet thật, không chỉ
+        // dựa vào exit code của `tailscale up` (v0.7.33).
+        assert!(s.contains("ip -4"));
+        let s2 = build_script(true, None, "DESKTOP-ABC", "QSU-Logs");
+        assert!(!s2.contains("schtasks /Create"));
     }
 
     #[test]
