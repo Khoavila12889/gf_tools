@@ -7,10 +7,11 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.30** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.33** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
-[BUILD_NOTES.md](BUILD_NOTES.md) và tài liệu kiểm thử đầy đủ trong
-[docs/README_FULL.md](docs/README_FULL.md).
+[BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
+trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
+liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md).
 
 ## Trạng thái
 
@@ -25,6 +26,21 @@ các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
   đến gốc (entry boot do bcdboot dựng theo BCD-Template đã bị sửa trong
   ảnh) và sửa ở v0.7.25 bằng bước chuẩn hoá entry boot; kiểm chứng thực
   địa thành công ngày 2026-11-20.
+- **Đường vào sau cài đã kiểm chứng thực địa trọn vòng (2026-12-02):**
+  ca cài mới hoàn toàn không người trông — Windows mới tự bật Remote
+  Desktop và tự join Tailscale bằng auth key, kỹ thuật viên remote vào
+  được ngay, máy client cần **0 thao tác chuẩn bị** (từ v0.7.31 gói
+  phát hành kèm sẵn bộ cài Tailscale chính hãng). Cùng một auth key
+  dùng lại được cho nhiều máy (key reusable — đã xác nhận thực địa).
+- **Tự cài ứng dụng cơ bản** (UltraViewer, Chrome, 7-Zip, Notepad++,
+  VLC, SumatraPDF + UniKey dạng để-sẵn) chạy ở lần đăng nhập đầu cho
+  **cả hai hồ sơ STANDARD và CORE** từ v0.7.32 (trước đó hồ sơ CORE
+  bỏ qua bước này — nguyên nhân các ca thực địa thiếu ứng dụng).
+- **Lính canh Tailscale tự chữa (v0.7.33):** scheduled task quyền
+  SYSTEM kiểm tra mỗi 5 phút + lúc khởi động; máy bị rớt khỏi tailnet
+  (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
+  địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
+  Đã đóng gói, chờ kiểm chứng thực địa.
 
 ## Các module đã xây dựng
 
@@ -66,6 +82,23 @@ Luồng hai giai đoạn:
    cài driver đã sao lưu, sinh `autounattend.xml` (mật khẩu admin **tuỳ
    chọn** — cài hàng loạt được để trống), gắn boot bằng `bcdboot` + chuẩn hoá entry boot (v0.7.25), chép
    WinRE và tự restart vào Windows mới.
+
+**Đường vào sau cài & tự hồi phục (v0.7.30 → v0.7.33):** với ca cài
+mới, wizard có mục "Đường vào sau cài": nhập một **auth key Tailscale**
+(loại reusable) + tên máy. Engine ghi `Reentry.cmd` vào Windows mới;
+script này chạy một lần bằng quyền SYSTEM ở cuối setup: bật Remote
+Desktop (giữ NLA, mở nhóm tường lửa), cài Tailscale lặng từ bộ cài kèm
+theo gói rồi `tailscale up` bằng auth key (xác minh bằng IP tailnet
+thật), ghi kết quả vào `ReentryReport.txt`. Ở lần đăng nhập đầu,
+`PostInstall.ps1` tự cài các ứng dụng cơ bản (mọi bản tải đều đối
+chiếu SHA256; ứng dụng không có bản cài lặng như UniKey được tải +
+giải nén sẵn vào `ProgramData\QSU\Manual` kèm hướng dẫn cài tay).
+Cuối cùng, hai scheduled task **lính canh** (`QSU-TailscaleGuard`,
+`QSU-TailscaleGuard-Boot`) giữ máy trong tailnet: rớt là tự join lại
+bằng key lưu trong `ProgramData\QSU\tskey.dat` (ACL chỉ SYSTEM +
+Administrators — đánh đổi có chủ đích để máy tự hồi phục mà không
+cần người tại chỗ), mọi lần xử lý ghi vào `TailscaleGuard.log`.
+Auth key không bao giờ vào `stage.json`, log cài đặt hay báo cáo.
 
 **An toàn:** thao tác phá huỷ bắt buộc gõ đúng **serial đĩa đích** để xác
 nhận (giao diện hiện đầy đủ tên đĩa + serial và báo khớp/chưa khớp trực
