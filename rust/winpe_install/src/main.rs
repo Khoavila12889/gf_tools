@@ -744,7 +744,32 @@ fn run(ui: &ProgressUi) -> i32 {
             log.line(&format!("LỖI: Không ghi được SetupComplete.cmd: {}", e));
             return 12;
         }
-        log.line("[Cơ chế] Hồ sơ CORE (v0.7.26): bỏ qua agent hậu cài, đã ghi SetupComplete.cmd tối thiểu (net user <tên> /logonpasswordchg:no) vào Windows\\Setup\\Scripts để dọn cờ 'phải đổi mật khẩu ở lần đăng nhập đầu' trước khi AutoLogon chạy — khôi phục cơ chế v0.7.21 (đã minh oan: 0xEF là do entry boot của bcdboot, không phải SetupComplete).");
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu (net user <tên> /logonpasswordchg:no) vào Windows\\Setup\\Scripts để dọn cờ 'phải đổi mật khẩu ở lần đăng nhập đầu' trước khi AutoLogon chạy — khôi phục cơ chế v0.7.21 (đã minh oan: 0xEF là do entry boot của bcdboot, không phải SetupComplete).");
+        // v0.7.32: hồ sơ CORE nay cũng chuẩn bị tự cài ứng dụng cơ
+        // bản như STANDARD — trước đây CORE bỏ qua hẳn bước này nên
+        // máy cài xong không có Chrome/7-Zip/UltraViewer (thực địa
+        // 2026-12-02, ca T1 + ca bản 31). Chỉ ghi thêm file vào
+        // ProgramData\QSU + cấu hình thông báo; lệnh chạy nằm ở
+        // FirstLogonCommands của unattend CORE (wizard v0.7.32).
+        // Giữ nguyên quy tắc an toàn của CORE: không inject driver
+        // offline, không chép WinRE.
+        if let Err(e) = qsu_common::post_install::write_to_windows(Path::new(&os_root)) {
+            log.line(&format!("LỖI: Không chuẩn bị được tự cài ứng dụng: {}", e));
+            return 12;
+        }
+        let notify_dir = Path::new(&os_root).join("ProgramData").join("QSU");
+        if let Err(e) = qsu_common::post_install::copy_telegram_config(&stage_dir, &notify_dir) {
+            log.line(&format!("LỖI: Không chép được cấu hình Telegram: {}", e));
+            return 12;
+        }
+        if let Err(e) = qsu_common::post_install::write_relay_notify_config(
+            &notify_dir,
+            &cfg.notify_relay_url,
+            &cfg.notify_once_token,
+        ) {
+            log.line(&format!("CẢNH BÁO: Không ghi được cấu hình Relay hậu cài: {}", e));
+        }
+        log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản sau đăng nhập (hồ sơ CORE, v0.7.32).");
     } else {
         let unattend_src = stage_dir.join("autounattend.xml");
         if unattend_src.exists() {
@@ -758,7 +783,7 @@ fn run(ui: &ProgressUi) -> i32 {
                 log.line(&format!("LỖI: Không chuẩn bị được tự cài ứng dụng: {}", e));
                 return 12;
             }
-            log.line("Đã chuẩn bị tự cài UltraViewer, Chrome và 7-Zip sau đăng nhập.");
+            log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản sau đăng nhập.");
             let notify_dir = Path::new(&os_root).join("ProgramData").join("QSU");
             if let Err(e) = qsu_common::post_install::copy_telegram_config(&stage_dir, &notify_dir) {
                 log.line(&format!("LỖI: Không chép được cấu hình Telegram: {}", e));
@@ -772,6 +797,8 @@ fn run(ui: &ProgressUi) -> i32 {
                 log.line(&format!("CẢNH BÁO: Không ghi được cấu hình Relay hậu cài: {}", e));
             }
             log.line("Đã copy autounattend.xml vào Windows\\Panther.");
+        } else {
+            log.line("CẢNH BÁO: staging không có autounattend.xml — bỏ qua chuẩn bị tự cài ứng dụng.");
         }
     }
     // --- Khôi phục mạng Wi-Fi cũ (v0.7.29 — áp dụng cho cả CORE và STANDARD) ---

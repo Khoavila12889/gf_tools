@@ -9,17 +9,16 @@ function Send-SetupNotification($Results) {
         }
     } catch {Write-SetupLog 'Telegram configuration unreadable';return $true}
     $outbox=Join-Path $script:Root 'Telegram-outbox.json'
-    $allOk=@($Results | Where-Object {$_.status -ne 'installed'}).Count -eq 0
+    $allOk=@($Results | Where-Object {$_.status -notin @('installed','manual')}).Count -eq 0
     $phase=if($allOk){'SETUP_COMPLETED'}else{'SETUP_INCOMPLETE'}
     $event=$null
     if(Test-Path -LiteralPath $outbox){try{$event=Get-Content -LiteralPath $outbox -Raw | ConvertFrom-Json}catch{}}
     if(!$event -or $event.phase -ne $phase) {
         $os=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
         $lines=@('Utility Rebuild',('Machine: '+$env:COMPUTERNAME),('Windows build: '+$os.CurrentBuild),('Status: '+$phase))
-        foreach($id in @('UltraViewer','Chrome','7-Zip')) {
-            $row=@($Results | Where-Object {$_.app -eq $id})
-            $status=if($row.Count -eq 1 -and $row[0].status -eq 'installed'){'Installed'}else{'Failed - see local log'}
-            $lines+=($id+': '+$status)
+        foreach($row in $Results) {
+            $status=if($row.status -eq 'installed'){'Installed'}elseif($row.status -eq 'manual'){'Downloaded (manual install)'}else{'Failed - see local log'}
+            $lines+=($row.app+': '+$status)
         }
         $event=[pscustomobject]@{id=[Guid]::NewGuid().ToString();phase=$phase;text=($lines -join "`n");status='pending';attempts=0;next_utc='';message_id=$null}
         $event.text+="`nEvent: "+$event.id
@@ -61,14 +60,13 @@ function Send-RelaySetupNotification($Results) {
         $base=([string]$cfg.relay_url).Trim().TrimEnd('/')
         $tok=([string]$cfg.once_token).Trim()
         if(!$base -or !$tok){Remove-Item -LiteralPath $relayFile -Force -ErrorAction SilentlyContinue;return $true}
-        $allOk=@($Results | Where-Object {$_.status -ne 'installed'}).Count -eq 0
+        $allOk=@($Results | Where-Object {$_.status -notin @('installed','manual')}).Count -eq 0
         $phase=if($allOk){'ĐÃ LÊN DESKTOP & CÀI XONG ULTRAVIEWER'}else{'ĐÃ LÊN DESKTOP (MỘT SỐ ỨNG DỤNG LỖI)'}
         $os=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
         $lines=@($phase,('Máy: '+$env:COMPUTERNAME),('Build: '+$os.CurrentBuild))
-        foreach($id in @('UltraViewer','Chrome','7-Zip')) {
-            $row=@($Results | Where-Object {$_.app -eq $id})
-            $st=if($row.Count -eq 1 -and $row[0].status -eq 'installed'){'Đã cài (sẵn sàng)'}else{'Lỗi - xem PostInstall.log'}
-            $lines+=($id+': '+$st)
+        foreach($row in $Results) {
+            $st=if($row.status -eq 'installed'){'Đã cài (sẵn sàng)'}elseif($row.status -eq 'manual'){'Đã tải về (cần cài tay)'}else{'Lỗi - xem PostInstall.log'}
+            $lines+=($row.app+': '+$st)
         }
         $body=@{token=$tok;text=($lines -join "`n")} | ConvertTo-Json -Compress
         $resp=Invoke-RestMethod -Uri ($base+'/notify-once') -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 15 -ErrorAction Stop

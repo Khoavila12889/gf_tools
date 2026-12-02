@@ -5,10 +5,19 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Telegram.ps1')){. (Join-Path
 elseif(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'telegram.ps1')){. (Join-Path $PSScriptRoot 'telegram.ps1')}
 
 function Get-AppCatalogue {
+    # v0.7.32: mo rong danh muc ung dung co ban. Moi ban tai deu ghim
+    # SHA256 cua dung file chinh hang (da kiem chung khi dong goi) —
+    # Assert-Installer doi chieu hash truoc khi chay. Ung dung khong
+    # co ban cai silent thi danh dau Manual=$true: script chi tai ve +
+    # giai nen vao ProgramData\QSU\Manual\<Id> de nguoi dung cai tay.
     @(
         @{ Id='UltraViewer'; File='UltraViewer.exe'; Url='https://www.ultraviewer.net/en/UltraViewer_setup_6.6_en.exe'; Publisher='(DucFabulous|Duc Fabulous|UltraViewer)'; Hash=''; Paths=@('UltraViewer\UltraViewer_Desktop.exe','UltraViewer\UltraViewer.exe'); Args=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') },
         @{ Id='Chrome'; File='Chrome.msi'; Url='https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi'; Publisher='Google (LLC|Inc)'; Hash=''; Paths=@('Google\Chrome\Application\chrome.exe'); Args=@() },
-        @{ Id='7-Zip'; File='7zip.exe'; Url='https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe'; Publisher=''; Hash='9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'; Paths=@('7-Zip\7z.exe'); Args=@('/S') }
+        @{ Id='7-Zip'; File='7zip.exe'; Url='https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe'; Publisher=''; Hash='9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'; Paths=@('7-Zip\7z.exe'); Args=@('/S') },
+        @{ Id='Notepad++'; File='NotepadPlusPlus.exe'; Url='https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe'; Publisher=''; Hash='CE3267F5C4E7E42F847E00F4B20234DA6150647203033CDDE34A69593EFC3152'; Paths=@('Notepad++\notepad++.exe'); Args=@('/S') },
+        @{ Id='VLC'; File='VLC.exe'; Url='https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe'; Publisher=''; Hash='9742689A50E96DDC04D80CEFF046B28DA2BEFFD617BE18166F8C5E715EC60C59'; Paths=@('VideoLAN\VLC\vlc.exe'); Args=@('/S') },
+        @{ Id='SumatraPDF'; File='SumatraPDF.exe'; Url='https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64-install.exe'; Publisher=''; Hash='2BE4A27B83830EA07C6671C3557673D509544E5F70FC6B2DC8CC4388B302C1F2'; Paths=@('SumatraPDF\SumatraPDF.exe'); Args=@('-s','-install') },
+        @{ Id='UniKey'; File='UniKey.zip'; Url='https://www.unikey.org/assets/release/unikey46RC2-230919-win64.zip'; Publisher=''; Hash='667B8D31B0D85FDC2CA17D54C4EAB870BA7269063C1DD53ACE7897A97AF04E3'; Paths=@(); Args=@(); Manual=$true; CheckFile='UniKeyNT.exe' }
     )
 }
 function Write-SetupLog([string]$Message) {
@@ -138,11 +147,50 @@ function Start-UltraViewerDesktop {
         Write-SetupLog "Could not auto-start UltraViewer UI: $($_.Exception.Message)"
     }
 }
+function Install-ManualApp($App) {
+    # Ung dung khong co ban cai silent (v0.7.32): tai ban chinh hang
+    # ve, doi chieu SHA256, giai nen san vao ProgramData\QSU\Manual\<Id>
+    # kem ghi chu CAN-CAI-TAY.txt — nguoi dung chi viec chay file trong
+    # do. Trang thai tra ve la 'manual', KHONG tinh la loi.
+    $dir=Join-Path (Join-Path $script:Root 'Manual') $App.Id
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $check=Join-Path $dir $App.CheckFile
+    if(Test-Path -LiteralPath $check -PathType Leaf){Write-SetupLog "$($App.Id): already prepared for manual install at $dir";return}
+    $target=Join-Path $script:Cache $App.File
+    $part=Join-Path $script:Cache ('download-'+$App.File)
+    $ready=$false
+    if(Test-Path -LiteralPath $target -PathType Leaf) {
+        try {Assert-Installer $App $target;$ready=$true}
+        catch {Write-SetupLog "$($App.Id): cached file rejected ($($_.Exception.Message)), falling back to download"}
+    }
+    if(!$ready) {
+        $lastError=''
+        for($attempt=1;$attempt -le 3;$attempt++) {
+            try {
+                Write-SetupLog "$($App.Id): downloading (manual) attempt $attempt"
+                Invoke-WebRequest -UseBasicParsing -Uri $App.Url -OutFile $part -TimeoutSec 180
+                Assert-Installer $App $part
+                Move-Item -LiteralPath $part -Destination $target -Force
+                $lastError='';break
+            } catch { $lastError=$_.Exception.Message;Write-SetupLog "$($App.Id): $lastError";if($attempt -lt 3){Start-Sleep -Seconds 20} }
+        }
+        if($lastError){throw $lastError}
+    }
+    Expand-Archive -LiteralPath $target -DestinationPath $dir -Force
+    if(!(Test-Path -LiteralPath $check -PathType Leaf)){throw "Manual package extracted but $($App.CheckFile) missing in $dir"}
+    Set-Content -LiteralPath (Join-Path $dir 'CAN-CAI-TAY.txt') -Value "Ung dung nay khong co ban cai silent.`r`nChay file $($App.CheckFile) trong thu muc nay de dung ngay (ban portable), hoac cai dat thu cong theo nhu cau." -Encoding UTF8
+    Write-SetupLog "$($App.Id): downloaded and extracted to $dir - MANUAL step required (no silent installer)"
+}
 function Install-AppBatch {
     $results=@()
     foreach($app in Get-AppCatalogue) {
-        try {Install-App $app;$results+=@{app=$app.Id;status='installed'}}
-        catch {$results+=@{app=$app.Id;status='failed';error=$_.Exception.Message};Write-SetupLog "$($app.Id): FAILED: $($_.Exception.Message)"}
+        if($app.Manual) {
+            try {Install-ManualApp $app;$results+=@{app=$app.Id;status='manual'}}
+            catch {$results+=@{app=$app.Id;status='failed';error=$_.Exception.Message};Write-SetupLog "$($app.Id): FAILED: $($_.Exception.Message)"}
+        } else {
+            try {Install-App $app;$results+=@{app=$app.Id;status='installed'}}
+            catch {$results+=@{app=$app.Id;status='failed';error=$_.Exception.Message};Write-SetupLog "$($app.Id): FAILED: $($_.Exception.Message)"}
+        }
     }
     return $results
 }
@@ -159,7 +207,7 @@ function Invoke-PostInstall {
     try {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
-        Write-SetupLog 'Starting automatic application setup: UltraViewer, Chrome, 7-Zip'
+        Write-SetupLog ('Starting automatic application setup: '+((Get-AppCatalogue | ForEach-Object {$_.Id}) -join ', '))
         Restore-StagedWifiProfiles
         # FirstLogonCommands is elevated. Retry under this same admin account,
         # only while logged on, every five minutes for one hour and at next logon.
@@ -195,7 +243,7 @@ function Invoke-PostInstall {
             try {$notified=Send-SetupNotification $results}catch{Write-SetupLog 'Telegram worker failed; application setup remains complete'}
             try {if(Get-Command Send-RelaySetupNotification -ErrorAction SilentlyContinue){$null=Send-RelaySetupNotification $results}}catch{Write-SetupLog 'Relay notification worker failed'}
             if($notified){Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue}
-            Write-SetupLog 'All three applications installed. No forced restart.'
+            Write-SetupLog 'All applications processed (installed silently or prepared for manual install). No forced restart.'
         } else {
             Write-SetupLog 'Some applications failed; retry pending. Other completed installations are preserved.'
             if($attempt -ge 11){

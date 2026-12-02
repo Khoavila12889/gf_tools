@@ -1847,14 +1847,20 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
-    // Khối <FirstLogonCommands> hoàn chỉnh của hồ sơ standard
-    // (hai lệnh dọn cờ mật khẩu + lệnh hậu cài). Hồ sơ CORE: khối
-    // này VẮNG HẲN trong unattend — xem ghi chú đầu hàm.
+    // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
+    // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
+    // CHỈ chứa đúng lệnh hậu cài (Order 1) — hai lệnh dọn cờ mật
+    // khẩu của CORE vẫn do SetupComplete.cmd lo như v0.7.26.
+    // Trước v0.7.32 CORE không có lệnh hậu cài nên máy cài hồ sơ
+    // CORE không bao giờ tự cài ứng dụng (thực địa 2026-12-02).
     let fl_block = if core_profile {
-        String::new()
+        format!(
+            "      <FirstLogonCommands>\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>1</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+        )
     } else {
         format!(
-            "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài UltraViewer, Chrome và 7-Zip sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
             flc = fl_commands,
             post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
         )
@@ -3087,7 +3093,7 @@ fn exec_clean(
     // từ v0.7.24 nút Core nhớ trạng thái qua settings.json và log
     // phải cho thấy hồ sơ ngay từ đầu ca.
     if plan.core_profile {
-        log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE — ảnh rút gọn Tiny11 Core (stage.json imageProfile=core; unattend chỉ pha OOBE, không inject driver, không chép WinRE, không agent hậu cài).");
+        log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE — ảnh rút gọn Tiny11 Core (stage.json imageProfile=core; unattend chỉ pha OOBE, không inject driver, không chép WinRE; từ v0.7.32 có tự cài ứng dụng cơ bản).");
     } else {
         log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: STANDARD — hồ sơ đầy đủ (unattend đầy đủ + tự cài ứng dụng sau đăng nhập). Nếu đang cài ảnh rút gọn Tiny11 Core mà thấy dòng này là CHƯA BẬT nút 'Ảnh rút gọn (Tiny11 Core)' ở tab Tuỳ chọn cài đặt.");
     }
@@ -3378,7 +3384,7 @@ fn exec_clean(
             fail(format!("không ghi được autounattend.xml: {}", e));
             return;
         }
-        log.line("[Cơ chế] Hồ sơ CORE (v0.7.23 → v0.7.26): wizard đã sinh autounattend.xml CHỈ chứa pha oobeSystem (tự qua màn hình thiết lập + tạo tài khoản + AutoLogon; không pha specialize, không FirstLogonCommands) và stage.json ghi imageProfile=core — trong WinPE, engine chép unattend này và ghi SetupComplete.cmd tối thiểu dọn cờ đổi mật khẩu (v0.7.26): không inject driver, không chép WinRE, không agent hậu cài.");
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.23 → v0.7.26): wizard đã sinh autounattend.xml CHỈ chứa pha oobeSystem (tự qua màn hình thiết lập + tạo tài khoản + AutoLogon; không pha specialize; FirstLogonCommands từ v0.7.32 chỉ chứa lệnh tự cài ứng dụng cơ bản) và stage.json ghi imageProfile=core — trong WinPE, engine chép unattend này và ghi SetupComplete.cmd tối thiểu dọn cờ đổi mật khẩu (v0.7.26): không inject driver, không chép WinRE; từ v0.7.32 engine chuẩn bị sẵn PostInstall.ps1 như hồ sơ standard.");
     } else {
         let unattend = build_unattend(settings, &plan.computer_name, &plan.admin_user, &plan.admin_password, plan.core_profile);
         // [Cơ chế] (v0.7.19): dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" của tài khoản admin.
@@ -3736,7 +3742,7 @@ Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài 
 
 Ảnh Windows rút gọn kiểu Tiny11 Core (chế từ ISO gốc Microsoft rồi cắt giảm component) boot vòng lỗi CRITICAL_PROCESS_DIED (0xEF) ở lần khởi động đầu khi cài bằng hồ sơ chuẩn. Diễn tiến xử lý qua thực địa 2026-11-20: hồ sơ CORE của v0.7.21 (unattend rút gọn + SetupComplete.cmd) vẫn 0xEF; hồ sơ CORE của v0.7.22 (bỏ hẳn unattend, driver, WinRE, agent — bản sao đúng công thức cài tay WinNTSetup) boot QUA được 0xEF nhưng bản Windows mới vào OOBE gốc của ảnh, kỹ thuật viên phải ngồi bấm qua các màn hình thiết lập và nhập tên thủ công — trái tiêu chí cài TỰ ĐỘNG của bộ công cụ. Từ v0.7.23, hồ sơ CORE giữ phần công thức WinNTSetup đã kiểm chứng (không inject driver, không chép WinRE, không agent/SetupComplete) và đưa tự động hoá quay lại bằng một autounattend.xml CHỈ chứa pha oobeSystem:
 - Wizard sinh autounattend.xml rút gọn cho hồ sơ CORE và ghi vào staging; engine chép vào Windows\Panther như hồ sơ chuẩn. Module Cài Đặt Win=WinPE sinh cùng một nội dung (ô tick CORE độc lập — tick CORE là tự sinh unattend này từ các ô tài khoản, không cần tick thêm "Tự thiết lập Windows").
-- Nội dung unattend CORE: CHỈ pha oobeSystem — locale, các cờ bỏ qua màn hình thiết lập (EULA, tài khoản online, wifi), LocalAccount thuộc nhóm Administrators (mật khẩu tuỳ chọn như hồ sơ chuẩn) và AutoLogon 1 lần. KHÔNG có pha specialize, KHÔNG có FirstLogonCommands.
+- Nội dung unattend CORE: CHỈ pha oobeSystem — locale, các cờ bỏ qua màn hình thiết lập (EULA, tài khoản online, wifi), LocalAccount thuộc nhóm Administrators (mật khẩu tuỳ chọn như hồ sơ chuẩn) và AutoLogon 1 lần. KHÔNG có pha specialize; FirstLogonCommands chỉ chứa lệnh tự cài ứng dụng cơ bản (từ v0.7.32).
 - Đánh đổi: tên máy và múi giờ không đặt được (hai thiết lập này chỉ nằm ở pha specialize — tên máy để Windows tự sinh dạng DESKTOP-xxxxxxx, múi giờ theo mặc định của ảnh; đổi sau trong Windows nếu cần); không có lệnh dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" — nếu ảnh đặt cờ đó cho tài khoản tạo từ unattend, lần đăng nhập đầu có thể dừng ở màn hình đổi mật khẩu (để trống cả ba ô rồi Enter) như ca thực địa v0.7.18; không tự cài ứng dụng sau đăng nhập.
 - stage.json ghi "imageProfile": "core" (hồ sơ chuẩn ghi "standard"; stage.json cũ không có trường này được hiểu là standard). Staging sinh bởi v0.7.22 (không có autounattend.xml) vẫn tương thích: engine khi đó cài thuần như WinNTSetup và vào OOBE gốc của ảnh.
 
@@ -3770,7 +3776,7 @@ Vì sao cơ chế này an toàn để đưa lại: nó từng bị loại ở v0
 
 Phạm vi thay đổi của v0.7.26 chỉ nằm ở hồ sơ CORE:
 - Hồ sơ STANDARD không đổi: cờ mật khẩu vẫn được dọn bằng hai lệnh FirstLogonCommands trong unattend đầy đủ như trước.
-- Hồ sơ CORE vẫn giữ: unattend chỉ pha oobeSystem, không inject driver, không chép WinRE, không agent hậu cài, không FirstLogonCommands — chỉ thêm file SetupComplete.cmd tối thiểu nói trên. Log của engine/module có dòng "[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu ..." để đối chiếu khi nghiệm thu.
+- Hồ sơ CORE vẫn giữ: unattend chỉ pha oobeSystem, không inject driver, không chép WinRE — chỉ thêm file SetupComplete.cmd tối thiểu nói trên; từ v0.7.32 có thêm bước tự cài ứng dụng cơ bản như hồ sơ standard (PostInstall.ps1 + lệnh FirstLogonCommands). Log của engine/module có dòng "[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu ..." để đối chiếu khi nghiệm thu.
 - Đánh đổi "có thể gặp màn hình đổi mật khẩu ở lần đăng nhập đầu" ở mục 15 nay ĐÃ HẾT: ca cài CORE từ v0.7.26 vào thẳng desktop bằng AutoLogon. Các đánh đổi còn lại của mục 15 (không đặt trước tên máy và múi giờ) giữ nguyên.
 
 19. THÔNG BÁO TRẠNG THÁI CÀI ĐẶT QUA TELEGRAM / ZALO RELAY (v0.7.27)

@@ -678,14 +678,20 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
-    // Khối <FirstLogonCommands> hoàn chỉnh của hồ sơ standard
-    // (hai lệnh dọn cờ mật khẩu + lệnh hậu cài). Hồ sơ CORE: khối
-    // này VẮNG HẲN trong unattend — xem ghi chú đầu hàm.
+    // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
+    // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
+    // CHỈ chứa đúng lệnh hậu cài (Order 1) — hai lệnh dọn cờ mật
+    // khẩu của CORE vẫn do SetupComplete.cmd lo như v0.7.26.
+    // Trước v0.7.32 CORE không có lệnh hậu cài nên máy cài hồ sơ
+    // CORE không bao giờ tự cài ứng dụng (thực địa 2026-12-02).
     let fl_block = if core_profile {
-        String::new()
+        format!(
+            "      <FirstLogonCommands>\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>1</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+        )
     } else {
         format!(
-            "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài UltraViewer, Chrome và 7-Zip sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
             flc = fl_commands,
             post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
         )
@@ -1268,7 +1274,7 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         // [Cơ chế] (v0.7.24): ghi rõ hồ sơ triển khai ngay đầu ca —
         // log phải tự chứng minh ca chạy đi theo hồ sơ nào.
         if plan.core_profile {
-            log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE — ảnh rút gọn Tiny11 Core (unattend chỉ pha OOBE, không inject driver, không chép WinRE, không agent hậu cài).");
+            log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE — ảnh rút gọn Tiny11 Core (unattend chỉ pha OOBE, không inject driver, không chép WinRE; từ v0.7.32 có tự cài ứng dụng cơ bản).");
         } else {
             log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: STANDARD — hồ sơ đầy đủ. Nếu đang cài ảnh rút gọn Tiny11 Core mà thấy dòng này là CHƯA tick ô 'Ảnh rút gọn (Tiny11 Core)'.");
         }
@@ -1406,14 +1412,28 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
                     done(&shared, &sender, fail("Ghi SetupComplete.cmd", e.to_string()));
                     return;
                 }
-                log.line("[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu (net user <tên> /logonpasswordchg:no) vào Windows\\Setup\\Scripts — dọn cờ 'phải đổi mật khẩu ở lần đăng nhập đầu' trước khi AutoLogon chạy; bỏ qua agent hậu cài.");
+                log.line("[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu (net user <tên> /logonpasswordchg:no) vào Windows\\Setup\\Scripts — dọn cờ 'phải đổi mật khẩu ở lần đăng nhập đầu' trước khi AutoLogon chạy.");
+                // v0.7.32: hồ sơ CORE cũng chuẩn bị tự cài ứng dụng
+                // cơ bản như standard — trước đây bỏ qua hẳn bước
+                // này (thực địa 2026-12-02). Lệnh chạy nằm ở
+                // FirstLogonCommands của unattend CORE (v0.7.32).
+                if let Err(e) = qsu_common::post_install::write_to_windows(Path::new(&target_root)) {
+                    done(&shared, &sender, fail("Chuẩn bị tự cài ứng dụng", e.to_string()));
+                    return;
+                }
+                let notify_dir = Path::new(&target_root).join("ProgramData").join("QSU");
+                if let Err(e) = qsu_common::post_install::copy_host_telegram_config(&notify_dir) {
+                    done(&shared, &sender, fail("Cấu hình Telegram", e.to_string()));
+                    return;
+                }
+                log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản ở lần đăng nhập đầu (hồ sơ CORE, v0.7.32).");
             }
         } else if let Some(xml) = &plan.unattend_xml {
             if let Err(e) = qsu_common::post_install::write_to_windows(Path::new(&target_root)) {
                 done(&shared, &sender, fail("Chuẩn bị tự cài ứng dụng", e.to_string()));
                 return;
             }
-            log.line("Đã chuẩn bị tự cài UltraViewer, Chrome và 7-Zip ở lần đăng nhập đầu.");
+            log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản ở lần đăng nhập đầu.");
             let notify_dir = Path::new(&target_root).join("ProgramData").join("QSU");
             if let Err(e) = qsu_common::post_install::copy_host_telegram_config(&notify_dir) {
                 done(&shared, &sender, fail("Cấu hình Telegram", e.to_string()));
