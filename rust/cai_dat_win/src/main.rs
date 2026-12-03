@@ -2669,6 +2669,13 @@ fn verify_bcd(
 /// dựng ramdisk — biến thể SDI không khớp firmware là nghi phạm hàng
 /// đầu. Nay máy UEFI thử bản EFI trước, máy Legacy thử PCAT trước,
 /// và dòng log chép thành công nêu rõ biến thể đã nạp.
+/// (v0.7.36) Khi wizard chạy trong WinPE ngoại (boot USB kiểu
+/// Anhdv), chuỗi gốc đều hụt: ISO mod lược boot.sdi khỏi `sources`,
+/// còn ổ X: của WinPE không có `\Windows\Boot\DVD` (thực địa
+/// 2026-12-03, kẹt hai lần liên tiếp). Nay chèn thêm một bậc giữa
+/// chuỗi: quét mọi ổ cố định còn lại (trừ ổ OS đang chạy) tìm
+/// `\Windows\Boot\DVD` của một bản Windows đã cài trên đĩa khác —
+/// máy hai đĩa gần như luôn có sẵn một bản như vậy.
 /// Mọi vị trí đã thử đều được ghi log; chép xong phải kiểm chứng file
 /// đích tồn tại (bản cũ nuốt lỗi copy bằng `let _ =`). Không thấy ở
 /// đâu thì trả Err liệt kê toàn bộ vị trí đã thử để lần test thực địa
@@ -2698,28 +2705,58 @@ fn stage_boot_sdi(
             "bản EFI — biến thể UEFI",
         )
     };
-    let candidates: Vec<(PathBuf, &str)> = vec![
+    let mut candidates: Vec<(PathBuf, String)> = vec![
         // 1) ISO đã mount: sources\boot.sdi (đường chuẩn trước đây)
-        (src_dir.join("boot.sdi"), "ISO, thư mục sources"),
+        (src_dir.join("boot.sdi"), "ISO, thư mục sources".to_string()),
         // 2) ISO đã mount: \boot.sdi ở gốc đĩa
         (
             PathBuf::from(format!("{}:\\boot.sdi", plan.mounted_letter)),
-            "ISO, gốc đĩa",
-        ),
-        // 3+4) Windows đang chạy: Boot\DVD\<theo firmware trước>
-        //    rồi biến thể còn lại — SDI ramdisk dùng chung mà chính
-        //    bộ cài của Microsoft cũng dùng.
-        (sys_first, sys_first_label),
-        (sys_second, sys_second_label),
-        // 5) Thư mục WinRE của Windows đang chạy (nếu sẵn có boot.sdi)
-        (
-            PathBuf::from(format!(
-                "{}:\\Recovery\\WindowsRE\\boot.sdi",
-                plan.os_letter
-            )),
-            "WinRE của Windows đang chạy",
+            "ISO, gốc đĩa".to_string(),
         ),
     ];
+    // 2b) (v0.7.36) Windows trên CÁC Ổ CỐ ĐỊNH KHÁC: mọi ổ cố định
+    //     liệt kê được (cùng đường liệt kê của tiền đề) trừ ổ OS đang
+    //     chạy — ổ OS đã có các bậc 3/4/5 bên dưới lo. Một bản Windows
+    //     đã cài trên đĩa khác (ví dụ bản vừa cài xong ở đĩa thứ hai)
+    //     luôn mang \Windows\Boot\DVD\<biến thể>\boot.sdi; bậc này
+    //     cứu ca wizard chạy trong WinPE ngoại (X: không có Boot\DVD)
+    //     với ISO mod đã lược boot.sdi khỏi sources.
+    for d in sys::list_fixed_drives() {
+        if d.letter == plan.os_letter {
+            continue;
+        }
+        let dvd_other = PathBuf::from(format!("{}:\\Windows\\Boot\\DVD", d.letter));
+        let (first, first_label, second, second_label) = if plan.uefi {
+            (
+                dvd_other.join("EFI").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể UEFI", d.letter),
+                dvd_other.join("PCAT").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể BIOS", d.letter),
+            )
+        } else {
+            (
+                dvd_other.join("PCAT").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể BIOS", d.letter),
+                dvd_other.join("EFI").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể UEFI", d.letter),
+            )
+        };
+        candidates.push((first, first_label));
+        candidates.push((second, second_label));
+    }
+    // 3+4) Windows đang chạy: Boot\DVD\<theo firmware trước>
+    //    rồi biến thể còn lại — SDI ramdisk dùng chung mà chính
+    //    bộ cài của Microsoft cũng dùng.
+    candidates.push((sys_first, sys_first_label.to_string()));
+    candidates.push((sys_second, sys_second_label.to_string()));
+    // 5) Thư mục WinRE của Windows đang chạy (nếu sẵn có boot.sdi)
+    candidates.push((
+        PathBuf::from(format!(
+            "{}:\\Recovery\\WindowsRE\\boot.sdi",
+            plan.os_letter
+        )),
+        "WinRE của Windows đang chạy".to_string(),
+    ));
     log.line(&format!(
         "boot.sdi: firmware {} — thứ tự thử: {}",
         if plan.uefi {
@@ -3142,7 +3179,7 @@ fn exec_clean(
     log.line("Đã copy xong sources + boot.sdi vào staging.");
     // [Cơ chế] (v0.7.12): vì sao boot.sdi phải theo chuỗi dự phòng
     // phân biệt firmware — xem stage_boot_sdi.
-    log.line("[Cơ chế] boot.sdi là file mồi để Boot Manager nạp WinPE từ ramdisk, và biến thể của nó phải khớp kiểu firmware (UEFI dùng bản EFI, Legacy/BIOS dùng bản PCAT) — nên wizard thử lần lượt: sources\\boot.sdi trong ISO, \\boot.sdi ở gốc ISO, bản Boot\\DVD của Windows đang chạy (biến thể theo firmware trước), cuối cùng là thư mục WinRE; mọi vị trí đã thử đều có trong log ở trên.");
+    log.line("[Cơ chế] boot.sdi là file mồi để Boot Manager nạp WinPE từ ramdisk, và biến thể của nó phải khớp kiểu firmware (UEFI dùng bản EFI, Legacy/BIOS dùng bản PCAT) — nên wizard thử lần lượt: sources\\boot.sdi trong ISO, \\boot.sdi ở gốc ISO, bản Boot\\DVD của Windows trên các ổ cố định khác (v0.7.36 — cứu ca chạy trong WinPE ngoại), bản Boot\\DVD của Windows đang chạy (biến thể theo firmware trước), cuối cùng là thư mục WinRE; mọi vị trí đã thử đều có trong log ở trên.");
 
     // --- Thư mục custom của người dùng -> staging\custom (winpe_install
     // sẽ chép tiếp vào ProgramData\QSU\custom của bản Windows mới)
@@ -6164,8 +6201,19 @@ fn on_preflight(app: &Rc<App>, pf: Preflight) {
         app.inp_computer.set_text(&sys::computer_name());
     }
     if app.inp_user.text().is_empty() {
-        app.inp_user
-            .set_text(&std::env::var("USERNAME").unwrap_or_else(|_| "Admin".to_string()));
+        // (v0.7.36) %USERNAME% trong WinPE ngoại (boot USB kiểu
+        // Anhdv) là "SYSTEM" — tên Windows CẤM đặt cho tài khoản cục
+        // bộ; nạp thẳng vào ô tài khoản thì bản Windows mới sẽ
+        // không tạo được admin nào để đăng nhập (thực địa
+        // 2026-12-03). Tên môi trường không hợp lệ thì rơi về
+        // "Admin"; kiểm tra chặn cứng lần nữa ở bước staging.
+        let env_user = std::env::var("USERNAME").unwrap_or_default();
+        let prefill = if valid_admin_user(&env_user) {
+            env_user.trim().to_string()
+        } else {
+            "Admin".to_string()
+        };
+        app.inp_user.set_text(&prefill);
     }
     {
         let m = app.model.borrow();
@@ -7056,6 +7104,33 @@ fn valid_computer_name(name: &str) -> bool {
         && !name.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Tên tài khoản admin cho bản Windows mới có đặt được không
+/// (v0.7.36). Windows cấm tạo tài khoản cục bộ trùng các danh tính
+/// hệ thống (SYSTEM, LOCAL SERVICE, …), chứa ký tự cấm
+/// (`/` `\` `[` `]` `:` `;` `|` `=` `,` `+` `*` `?` `<` `>`) hoặc
+/// dài quá 20 ký tự — lọt qua staging là bản mới không có admin nào
+/// để đăng nhập. "Administrator" HỢP LỆ vì nó nhắm đúng tài khoản
+/// built-in, nên không nằm trong danh sách cấm.
+fn valid_admin_user(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 20 {
+        return false;
+    }
+    const RESERVED: [&str; 7] = [
+        "SYSTEM",
+        "LOCAL SERVICE",
+        "NETWORK SERVICE",
+        "ANONYMOUS LOGON",
+        "EVERYONE",
+        "CREATOR OWNER",
+        "NT AUTHORITY",
+    ];
+    if RESERVED.iter().any(|r| n.eq_ignore_ascii_case(r)) {
+        return false;
+    }
+    !n.chars().any(|c| "/\\[]:;|=,+*?<>".contains(c))
+}
+
 /// Điểm vào của nút Bắt đầu. Toàn bộ thân handler chạy trong
 /// `catch_unwind` (v0.7.4): handler chạy trên luồng giao diện, bên
 /// trong NWG wndproc (`extern "system"`) — MỘT panic thoát ra
@@ -7190,6 +7265,20 @@ fn on_start_inner(app: &Rc<App>) {
             }
             if admin_user.is_empty() {
                 error_box("Cài Đặt Windows", "Hãy nhập tên tài khoản admin cho bản Windows mới.");
+                return;
+            }
+            // (v0.7.36) Chặn cứng tên tài khoản Windows cấm: trùng
+            // tên hệ thống (SYSTEM, LOCAL SERVICE…), ký tự cấm hoặc
+            // quá 20 ký tự — lọt qua là bản Windows mới không tạo
+            // được tài khoản admin nào để đăng nhập.
+            if !valid_admin_user(&admin_user) {
+                error_box(
+                    "Cài Đặt Windows",
+                    &format!(
+                        "Tên tài khoản admin '{}' không hợp lệ — Windows không cho tạo tài khoản trùng tên hệ thống (SYSTEM, LOCAL SERVICE, NETWORK SERVICE…), chứa ký tự cấm (/ \\ [ ] : ; | = , + * ? < >) hoặc dài quá 20 ký tự. Hãy chọn tên khác, ví dụ 'Admin'.",
+                        admin_user
+                    ),
+                );
                 return;
             }
             // Mật khẩu TUỲ CHỌN (v0.7.2): cả hai ô trống = hợp lệ
@@ -7737,4 +7826,54 @@ fn main() {
     );
     spawn_preflight(app.shared.clone(), app.notice.sender());
     nwg::dispatch_thread_events();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_admin_user;
+
+    /// Ca thực địa 2026-12-03: wizard chạy trong WinPE ngoại nạp
+    /// %USERNAME% = "SYSTEM" vào ô tài khoản admin — tên này Windows
+    /// cấm, bản mới cài xong sẽ không có admin để đăng nhập.
+    #[test]
+    fn admin_user_rejects_reserved_system_names() {
+        for n in [
+            "SYSTEM",
+            "system",
+            " System ",
+            "LOCAL SERVICE",
+            "Local Service",
+            "NETWORK SERVICE",
+            "ANONYMOUS LOGON",
+            "EVERYONE",
+            "CREATOR OWNER",
+            "NT AUTHORITY",
+        ] {
+            assert!(!valid_admin_user(n), "phải chặn tên hệ thống: {n:?}");
+        }
+    }
+
+    #[test]
+    fn admin_user_accepts_normal_names() {
+        assert!(valid_admin_user("Admin"));
+        assert!(valid_admin_user("khoa"));
+        assert!(valid_admin_user("IT Support")); // khoảng trắng giữa tên là hợp lệ
+        assert!(valid_admin_user("  Admin  ")); // khoảng trắng hai đầu được trim
+        // "Administrator" nhắm tài khoản built-in — hợp lệ, không chặn.
+        assert!(valid_admin_user("Administrator"));
+        assert!(valid_admin_user(&"x".repeat(20))); // đúng giới hạn 20 ký tự
+    }
+
+    #[test]
+    fn admin_user_rejects_forbidden_chars_and_overlong() {
+        assert!(!valid_admin_user(""));
+        assert!(!valid_admin_user("   "));
+        for n in [
+            "a/b", "a\\b", "a[b", "a]b", "a:b", "a;b", "a|b", "a=b", "a,b", "a+b", "a*b", "a?b",
+            "a<b", "a>b",
+        ] {
+            assert!(!valid_admin_user(n), "phải chặn ký tự cấm: {n:?}");
+        }
+        assert!(!valid_admin_user(&"x".repeat(21))); // quá 20 ký tự
+    }
 }
