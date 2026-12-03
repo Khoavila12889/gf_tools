@@ -10,21 +10,28 @@ function Get-AppCatalogue {
     # Assert-Installer doi chieu hash truoc khi chay. Ung dung khong
     # co ban cai silent thi danh dau Manual=$true: script chi tai ve +
     # giai nen vao ProgramData\QSU\Manual\<Id> de nguoi dung cai tay.
+    # v0.7.34: sua 2 hash ghim bi loi go thieu/sai 1 ky tu (VLC, UniKey)
+    # — ca thuc dia 03/12/2026 tai dung file chinh hang nhung bi chan o
+    # buoc doi chieu SHA256. Moi Hash phai du 64 ky tu hex (co unit test
+    # trong post_install.rs canh giu).
     @(
         @{ Id='UltraViewer'; File='UltraViewer.exe'; Url='https://www.ultraviewer.net/en/UltraViewer_setup_6.6_en.exe'; Publisher='(DucFabulous|Duc Fabulous|UltraViewer)'; Hash=''; Paths=@('UltraViewer\UltraViewer_Desktop.exe','UltraViewer\UltraViewer.exe'); Args=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') },
         @{ Id='Chrome'; File='Chrome.msi'; Url='https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi'; Publisher='Google (LLC|Inc)'; Hash=''; Paths=@('Google\Chrome\Application\chrome.exe'); Args=@() },
         @{ Id='7-Zip'; File='7zip.exe'; Url='https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe'; Publisher=''; Hash='9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'; Paths=@('7-Zip\7z.exe'); Args=@('/S') },
         @{ Id='Notepad++'; File='NotepadPlusPlus.exe'; Url='https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe'; Publisher=''; Hash='CE3267F5C4E7E42F847E00F4B20234DA6150647203033CDDE34A69593EFC3152'; Paths=@('Notepad++\notepad++.exe'); Args=@('/S') },
-        @{ Id='VLC'; File='VLC.exe'; Url='https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe'; Publisher=''; Hash='9742689A50E96DDC04D80CEFF046B28DA2BEFFD617BE18166F8C5E715EC60C59'; Paths=@('VideoLAN\VLC\vlc.exe'); Args=@('/S') },
+        @{ Id='VLC'; File='VLC.exe'; Url='https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe'; Publisher=''; Hash='9742689A50E96DDC04D80CEFF046B28DA2BEEFD617BE18166F8C5E715EC60C59'; Paths=@('VideoLAN\VLC\vlc.exe'); Args=@('/S') },
         @{ Id='SumatraPDF'; File='SumatraPDF.exe'; Url='https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64-install.exe'; Publisher=''; Hash='2BE4A27B83830EA07C6671C3557673D509544E5F70FC6B2DC8CC4388B302C1F2'; Paths=@('SumatraPDF\SumatraPDF.exe'); Args=@('-s','-install') },
-        @{ Id='UniKey'; File='UniKey.zip'; Url='https://www.unikey.org/assets/release/unikey46RC2-230919-win64.zip'; Publisher=''; Hash='667B8D31B0D85FDC2CA17D54C4EAB870BA7269063C1DD53ACE7897A97AF04E3'; Paths=@(); Args=@(); Manual=$true; CheckFile='UniKeyNT.exe' }
+        @{ Id='UniKey'; File='UniKey.zip'; Url='https://www.unikey.org/assets/release/unikey46RC2-230919-win64.zip'; Publisher=''; Hash='667B8D31B0D85FDC2CA17D54C4EAB870BA7269063C1DD53ACEC7897A97AF04E3'; Paths=@(); Args=@(); Manual=$true; CheckFile='UniKeyNT.exe' }
     )
 }
 function Write-SetupLog([string]$Message) {
     Add-Content -LiteralPath $script:Log -Value ('{0:u} {1}' -f [DateTime]::UtcNow,$Message) -Encoding UTF8
 }
 function Find-InstalledApp($App) {
-    foreach($root in @($env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)})) {
+    # v0.7.34: tim them trong LOCALAPPDATA — co ung dung cai theo
+    # nguoi dung (SumatraPDF) nen chi quet Program Files se bao thieu
+    # file du bo cai da chay xong.
+    foreach($root in @($env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)},$env:LOCALAPPDATA)) {
         if(!$root){continue}
         foreach($relative in $App.Paths) {
             $candidate=Join-Path $root $relative

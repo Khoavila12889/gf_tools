@@ -79,6 +79,39 @@ pub fn write_relay_notify_config(
 
 #[cfg(test)]
 mod tests {
+    /// v0.7.34: mọi `Hash='...'` trong danh mục ứng dụng của
+    /// `post_install.ps1` phải là SHA256 đầy đủ (đúng 64 ký tự hex)
+    /// hoặc rỗng (ứng dụng kiểm bằng chữ ký số thay vì hash). Ca thực
+    /// địa 2026-12-03: hash VLC sai 1 ký tự và hash UniKey thiếu 1 ký
+    /// tự khiến file chính hãng bị chặn ở bước đối chiếu.
+    #[test]
+    fn catalogue_hashes_are_full_sha256_or_empty() {
+        let ps1 = include_str!("post_install.ps1");
+        let mut checked = 0usize;
+        let mut rest = ps1;
+        while let Some(pos) = rest.find("Hash='") {
+            let after = &rest[pos + "Hash='".len()..];
+            let end = after.find('\'').expect("unterminated Hash value");
+            let hash = &after[..end];
+            if !hash.is_empty() {
+                assert_eq!(
+                    hash.len(),
+                    64,
+                    "catalogue hash must be 64 hex chars, got {}: {hash}",
+                    hash.len()
+                );
+                assert!(
+                    hash.chars().all(|c| c.is_ascii_hexdigit()),
+                    "catalogue hash is not hex: {hash}"
+                );
+                checked += 1;
+            }
+            rest = &after[end..];
+        }
+        // Chống test chạy rỗng: danh mục hiện có 5 mục ghim hash.
+        assert_eq!(checked, 5, "expected 5 pinned catalogue hashes");
+    }
+
     #[test]
     fn stages_worker_into_offline_windows_without_running_it() {
         let root = std::env::temp_dir().join(format!("qsu-post-test-{}",std::process::id()));
