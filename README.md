@@ -7,7 +7,7 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.35** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.36** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
 [BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
 trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
@@ -41,6 +41,16 @@ liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md
   (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
   địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
   Đã đóng gói, chờ kiểm chứng thực địa.
+- **Sửa 2 lỗi thực địa khi cài từ USB boot (v0.7.36):** ca test
+  Anhdv Boot trên máy hai đĩa (03/12/2026) lộ hai lỗi: (1) wizard
+  kẹt "Không tìm thấy boot.sdi" vì ISO rút gọn bị lược file này và
+  WinPE trên USB không có sẵn như Windows thật — nay wizard tự
+  quét các ổ còn lại trong máy, mượn `boot.sdi` từ một bản Windows
+  đã cài trên đĩa khác; (2) ô tài khoản admin từng được nạp sẵn
+  "SYSTEM" khi chạy trong WinPE (tên Windows cấm — bản mới sẽ
+  không có admin để đăng nhập) — nay tên môi trường không hợp lệ
+  tự rơi về "Admin" và staging chặn cứng các tên hệ thống / ký tự
+  cấm / quá 20 ký tự. Đã đóng gói, chờ kiểm chứng thực địa.
 - **Gộp nhánh + nạp cấu hình QR đầu-cuối (v0.7.35):** hợp nhất line
   PC (popup QR cải tiến theo DPI + bộ quy chuẩn giao diện gf-ui) với
   line sửa danh mục hậu cài của v0.7.34 thành một bản duy nhất. Phía
