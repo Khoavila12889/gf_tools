@@ -5,7 +5,7 @@ máy khách bằng bộ công cụ, sao cho **người ở máy khách không ph
 gì** — máy cài xong tự mở đường remote, tự cài ứng dụng cơ bản, và tự
 giữ kết nối để kỹ thuật viên vào kiểm tra.
 
-Áp dụng cho bản **v0.7.37** trở đi. Chi tiết kỹ thuật từng phiên bản:
+Áp dụng cho bản **v0.7.38** trở đi. Chi tiết kỹ thuật từng phiên bản:
 [../BUILD_NOTES.md](../BUILD_NOTES.md).
 
 ---
@@ -13,7 +13,7 @@ giữ kết nối để kỹ thuật viên vào kiểm tra.
 ## 1. Chuẩn bị (làm một lần, trên máy của kỹ thuật viên)
 
 1. **Gói công cụ mới nhất** (`UtilityRebuild-vX.Y.Z.zip`) — giải nén ra
-   một thư mục cố định, ví dụ `D:\softs\UtilityRebuild-v0.7.37`.
+   một thư mục cố định, ví dụ `D:\softs\UtilityRebuild-v0.7.38`.
    Trong gói đã có sẵn bộ cài Tailscale chính hãng ở
    `modules\custom\tailscale-setup-1.104.7.exe` — **không cần chuẩn bị
    thêm gì**.
