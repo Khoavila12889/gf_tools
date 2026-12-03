@@ -381,6 +381,29 @@ pub fn os_drive_letter() -> char {
     'C'
 }
 
+/// Đang chạy trong WinPE (Windows Preinstallation Environment) hay
+/// không (v0.7.37). Tín hiệu dùng: khoá registry
+/// `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` — khoá này do chính
+/// nhân WinPE tạo khi nạp registry hệ thống của ảnh boot, KHÔNG tồn
+/// tại trên bất kỳ bản Windows đã cài nào (kể cả khi boot vào WinRE
+/// của máy thật thì cũng đúng là môi trường tiền cài đặt). Đây là
+/// dấu hiệu chuẩn mà các công cụ triển khai dùng để phân biệt WinPE
+/// với Windows thật. KHÔNG dùng heuristic ký tự ổ X:: ổ hệ thống
+/// của WinPE thường là X: nhưng có thể bị ánh xạ khác, và ngược lại
+/// một bản Windows thật vẫn có thể nằm trên ổ X: — cả hai chiều đều
+/// có thể sai, trong khi khoá MiniNT thì không.
+pub fn running_in_winpe() -> bool {
+    unsafe {
+        let sk = wide("SYSTEM\\CurrentControlSet\\Control\\MiniNT");
+        let mut hkey: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        RegCloseKey(hkey);
+        true
+    }
+}
+
 /// Kiểm tra key OEM (bảng MSDM trong ACPI firmware) — chỉ trả Có/Không,
 /// không đọc/không ghi lại giá trị key.
 pub fn oem_key_present() -> bool {

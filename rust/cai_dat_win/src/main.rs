@@ -2383,18 +2383,208 @@ fn exec_inplace(
     tail_panther(&panther, shared, sender, log);
 }
 
+/// (v0.7.37) Xác định store BCD đích khi wizard chạy trong WinPE
+/// ngoại (boot từ USB kiểu Anhdv để cài nối tiếp / cài tại chỗ).
+/// `register_bcd` vốn chạy `bcdedit` trần — tức ghi vào store của
+/// HỆ ĐANG CHẠY; trên Windows thật của máy đích đó chính là store
+/// đúng (ESP của đĩa trong). Trong WinPE ngoại, store của hệ đang
+/// chạy thuộc chuỗi boot của USB: `bcdedit` trần thậm chí không mở
+/// được ("The system cannot find the file specified" — thực địa
+/// 2026-12-03, ca cài từ USB Anhdv), và dù mở được thì entry cũng
+/// rơi vào nhầm store, rút USB ra là mất đường vào WinPE đã stage.
+///
+/// Giá trị trả về:
+/// - Ok(None): KHÔNG ở trong WinPE → giữ nguyên hành vi cũ
+///   (bcdedit trần vào store hệ thống) — luồng cài từ xa đã kiểm
+///   chứng thực địa, không đổi một ly.
+/// - Ok(Some(path)): đường dẫn file BCD trên đĩa trong — mọi lệnh
+///   bcdedit của register_bcd phải kèm `/store <path>`.
+/// - Err(...): đang ở trong WinPE nhưng không xác định được store
+///   đích an toàn → chặn staging tại đây (register_bcd chạy ở
+///   bước 84%, trước mọi thao tác phá huỷ — engine trong WinPE
+///   mới là phía xoá đĩa).
+///
+/// Cách tìm store đích (UEFI): quét các ổ cố định (cùng đường liệt
+/// kê của tiền đề), bỏ qua ổ OS đang chạy (X: của WinPE) và ổ
+/// Data; ổ nào có `\Windows\System32\winload.efi` (hoặc
+/// winload.exe) thì coi là volume của một bản Windows thật. Lấy
+/// số đĩa vật lý chứa volume đó (IOCTL extents), tìm phân vùng
+/// EFI System trên CHÍNH đĩa đó trong liệt kê đĩa, thiếu ký tự ổ
+/// thì tự gán bằng `disk::ensure_boot_letter` (cùng cơ chế chốt
+/// boot của engine), và chỉ nhận khi file
+/// `<ESP>:\EFI\Microsoft\Boot\BCD` tồn tại thật. Đĩa đến từ đường
+/// liệt kê dự phòng (from_fallback) bị bỏ qua cho mục đích này:
+/// danh sách phân vùng của nó có thể thiếu đúng phân vùng EFI
+/// không ký tự ổ — thà chặn còn hơn ghi nhầm store.
+///
+/// Nhánh Legacy/MBR: không có ESP; store nằm ở `\Boot\BCD` trên
+/// phân vùng System (System Reserved) của cùng đĩa chứa Windows,
+/// không có thì trên chính volume Windows — cùng nguyên tắc
+/// "store của đĩa trong chứa Windows thật", chỉ khác vị trí file.
+fn winpe_bcd_store(log: &Arc<Logger>, plan: &ExecPlan) -> Result<Option<String>, String> {
+    if !sys::running_in_winpe() {
+        return Ok(None);
+    }
+    log.line("Wizard đang chạy trong WinPE (có khoá MiniNT) — đăng ký BCD phải kèm /store trỏ vào store của đĩa trong, không dùng store của hệ đang chạy (thuộc chuỗi boot USB).");
+    let disks = disk::list_physical_disks();
+    for d in sys::list_fixed_drives() {
+        let letter = d.letter;
+        if letter == plan.os_letter || letter == plan.data_letter {
+            continue;
+        }
+        let winload_efi = PathBuf::from(format!("{}:\\Windows\\System32\\winload.efi", letter));
+        let winload_exe = PathBuf::from(format!("{}:\\Windows\\System32\\winload.exe", letter));
+        if !winload_efi.is_file() && !winload_exe.is_file() {
+            continue;
+        }
+        let disk_number = match disk::volume_disk_number(letter) {
+            Some(n) => n,
+            None => {
+                log.line(&format!(
+                    "  ổ {}: có Windows nhưng không đọc được số đĩa vật lý chứa nó — bỏ qua.",
+                    letter
+                ));
+                continue;
+            }
+        };
+        let phys = match disks.iter().find(|x| x.number == disk_number) {
+            Some(x) => x,
+            None => {
+                log.line(&format!(
+                    "  ổ {}: không thấy đĩa vật lý {} trong liệt kê — bỏ qua.",
+                    letter, disk_number
+                ));
+                continue;
+            }
+        };
+        if phys.from_fallback {
+            log.line(&format!(
+                "  ổ {}: đĩa {} đến từ liệt kê dự phòng (danh sách phân vùng có thể thiếu phân vùng boot) — bỏ qua cho an toàn.",
+                letter, disk_number
+            ));
+            continue;
+        }
+        log.line(&format!(
+            "  ổ {}: là volume Windows thật trên đĩa {} ({}).",
+            letter,
+            disk_number,
+            phys.summary()
+        ));
+        if plan.uefi {
+            // --- UEFI: store trên phân vùng EFI System của chính
+            //     đĩa chứa bản Windows đó.
+            let efi_idx = match phys.partitions.iter().position(|p| p.kind == PartKind::Efi) {
+                Some(i) => i,
+                None => {
+                    log.line(&format!(
+                        "  đĩa {} không có phân vùng EFI System trong liệt kê — bỏ qua.",
+                        disk_number
+                    ));
+                    continue;
+                }
+            };
+            let efi_part = phys.partitions[efi_idx].clone();
+            let ordinal = if efi_part.number > 0 { efi_part.number } else { efi_idx as u32 + 1 };
+            let esp_letter = match disk::ensure_boot_letter(
+                log,
+                disk_number,
+                &efi_part,
+                ordinal,
+                'S',
+                &[plan.data_letter, letter],
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    log.line(&format!(
+                        "  không gán được ký tự ổ cho phân vùng EFI của đĩa {}: {} — bỏ qua.",
+                        disk_number, e
+                    ));
+                    continue;
+                }
+            };
+            let store = format!("{}:\\EFI\\Microsoft\\Boot\\BCD", esp_letter);
+            if Path::new(&store).is_file() {
+                log.line(&format!(
+                    "Store BCD đích: {} (ESP của đĩa {} chứa Windows ở ổ {}:).",
+                    store, disk_number, letter
+                ));
+                return Ok(Some(store));
+            }
+            log.line(&format!(
+                "  {}: không thấy file BCD tại {} — bỏ qua.",
+                esp_letter, store
+            ));
+        } else {
+            // --- Legacy/MBR: store ở \Boot\BCD trên phân vùng
+            //     System của cùng đĩa; không có thì trên chính
+            //     volume Windows.
+            let mut store_candidates: Vec<String> = Vec::new();
+            if let Some(sys_idx) = phys.partitions.iter().position(|p| p.kind == PartKind::System)
+            {
+                let sys_part = phys.partitions[sys_idx].clone();
+                let ordinal = if sys_part.number > 0 { sys_part.number } else { sys_idx as u32 + 1 };
+                match disk::ensure_boot_letter(
+                    log,
+                    disk_number,
+                    &sys_part,
+                    ordinal,
+                    'S',
+                    &[plan.data_letter, letter],
+                ) {
+                    Ok(l) => store_candidates.push(format!("{}:\\Boot\\BCD", l)),
+                    Err(e) => log.line(&format!(
+                        "  không gán được ký tự ổ cho phân vùng System của đĩa {}: {} — thử tiếp trên volume Windows.",
+                        disk_number, e
+                    )),
+                }
+            }
+            store_candidates.push(format!("{}:\\Boot\\BCD", letter));
+            for store in store_candidates {
+                if Path::new(&store).is_file() {
+                    log.line(&format!(
+                        "Store BCD đích: {} (đĩa {} chứa Windows ở ổ {}:, nhánh Legacy/MBR).",
+                        store, disk_number, letter
+                    ));
+                    return Ok(Some(store));
+                }
+            }
+            log.line(&format!(
+                "  đĩa {}: không thấy file \\Boot\\BCD ở phân vùng System lẫn volume Windows {}: — bỏ qua.",
+                disk_number, letter
+            ));
+        }
+    }
+    Err("Wizard đang chạy trong WinPE nhưng không tìm thấy store BCD trên đĩa trong nào chứa một bản Windows đã cài (cần file \\EFI\\Microsoft\\Boot\\BCD trên phân vùng EFI của đĩa đó với máy UEFI, hoặc \\Boot\\BCD với máy Legacy) — không thể đăng ký boot WinPE an toàn. Hãy chạy wizard từ bản Windows thật trên máy đích, hoặc bảo đảm đĩa trong đã có một bản Windows hoàn chỉnh trước khi chạy wizard từ USB.".to_string())
+}
+
 fn register_bcd(
     log: &Arc<Logger>,
     plan: &ExecPlan,
     settings: &Settings,
 ) -> Result<String, String> {
+    // (v0.7.37) Store BCD đích: trên Windows thật giữ nguyên
+    // bcdedit trần (store hệ thống = store của đĩa trong — luồng
+    // đã kiểm chứng thực địa); trong WinPE ngoại thì MỌI lệnh
+    // bcdedit bên dưới (gồm enum đối chiếu {fwbootmgr} và dump
+    // kiểm chứng của verify_bcd, vì verify_bcd chạy qua chính
+    // closure `run` này) phải kèm /store trỏ vào store của đĩa
+    // trong — xem winpe_bcd_store. Không xác định được store thì
+    // dừng tại đây, trước mọi thao tác phá huỷ.
+    let store_path = winpe_bcd_store(log, plan)?;
+    let store_prefix: Vec<String> = match &store_path {
+        Some(p) => vec!["/store".to_string(), p.clone()],
+        None => Vec::new(),
+    };
     let run = |args: &[&str]| -> Result<String, String> {
-        let out = cmd::run_logged(log, "bcdedit", args)
+        let mut full: Vec<String> = store_prefix.clone();
+        full.extend(args.iter().map(|s| s.to_string()));
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        let out = cmd::run_logged(log, "bcdedit", &refs)
             .map_err(|e| format!("không chạy được bcdedit: {}", e))?;
         if out.code != Some(0) {
             let combined = format!("{}\n{}", out.stdout, out.stderr);
             return Err(cmd_fail_msg(
-                &format!("bcdedit {}", args.join(" ")),
+                &format!("bcdedit {}", refs.join(" ")),
                 out.code,
                 &combined,
             ));
@@ -2410,7 +2600,17 @@ fn register_bcd(
     // chẩn đoán (thực địa v0.7.6: máy ảo báo UEFI nhưng đĩa mang
     // tên thiết bị kiểu Gen-1 — cần mọi tín hiệu nằm trong log).
     log.line(&format!("Firmware (tiền đề): {}", plan.firmware_detail));
-    match cmd::run_capture("bcdedit", &["/enum", "{fwbootmgr}"]) {
+    // (v0.7.37) Enum đối chiếu này cũng phải kèm /store khi đang ở
+    // trong WinPE ngoại — nếu không nó đọc store của chuỗi boot
+    // USB (hoặc lỗi hẳn) và kết quả đối chiếu vô nghĩa.
+    let fwbootmgr_out = {
+        let mut full: Vec<String> = store_prefix.clone();
+        full.push("/enum".to_string());
+        full.push("{fwbootmgr}".to_string());
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        cmd::run_capture("bcdedit", &refs)
+    };
+    match fwbootmgr_out {
         Ok(out) => {
             let fwobj = out.code == Some(0);
             if fwobj == plan.uefi {
@@ -3437,6 +3637,7 @@ fn exec_clean(
     // [Cơ chế] (v0.7.12): /bootsequence là chốt an toàn chính của
     // toàn bộ luồng cài mới — xem register_bcd.
     log.line("[Cơ chế] Mục boot WinPE được đăng ký vào BCD dạng DÙNG MỘT LẦN (/bootsequence): chỉ lần khởi động kế tiếp máy mới vào WinPE, các lần sau không còn hiệu lực — nếu WinPE không lên được vì bất kỳ lý do gì, máy tự quay về Windows cũ, chưa có gì bị xoá và không bao giờ lặp boot vào WinPE.");
+    log.line("[Cơ chế] Store BCD đích (v0.7.37): wizard chạy trên Windows thật của máy thì bcdedit ghi vào store hệ thống như trước nay; wizard chạy trong WinPE ngoại (boot USB) thì store hệ thống thuộc chuỗi boot USB — không mở được và cũng không phải store cần ghi — nên mọi lệnh bcdedit kèm /store trỏ vào file BCD trên phân vùng EFI của đĩa trong chứa bản Windows đã cài (xem các dòng chọn store ngay dưới đây nếu có).");
     let bcd_guid = match register_bcd(log, plan, settings) {
         Ok(g) => g,
         Err(e) => {
@@ -6704,6 +6905,26 @@ fn on_notify_tg_qr(app: &Rc<App>) {
         return;
     }
     let (_, token, _, _, _) = notify_inputs(app);
+    // (v0.7.37) Chặn QR Telegram khi ô Bot Token đang trống:
+    // telegram_get_bot_username sẽ rơi về bot mặc định
+    // @gfwin_bot khi không có token — kỹ thuật viên quét mã sẽ
+    // vào NHẦM bot, bấm Start ở đó rồi quay lại "Lấy Chat ID" bằng
+    // token của bot mình thì không bao giờ khớp (thực địa
+    // 2026-12-03: quét được vào bot nhưng không lưu được gì).
+    // Báo rõ ngay tại wizard thay vì sinh một mã QR vô dụng.
+    if token.is_empty() {
+        app.lbl_notify_status.set_text(
+            "Chưa có Bot Token Telegram — hãy nhập Token của bot mình trước rồi mới hiện QR.",
+        );
+        error_box(
+            "Cài Đặt Windows",
+            &format!(
+                "Chưa nhập Bot Token Telegram.\n\nNếu hiện QR lúc này, mã QR sẽ trỏ tới bot mặc định @{} — KHÔNG phải bot của anh. Quét mã sẽ vào nhầm bot đó và bước \"Lấy Chat ID\" sau đó sẽ không lấy được gì.\n\nHãy dán Bot Token của bot mình vào ô \"Bot Token\" ở tab Thông báo trước, rồi bấm \"Hiện QR Telegram\" lại.",
+                qsu_common::notify::DEFAULT_TELEGRAM_BOT_USERNAME
+            ),
+        );
+        return;
+    }
     set_notify_busy(app, true);
     app.lbl_notify_status.set_text("Đang tạo mã QR liên kết Telegram...");
     spawn_notify_tg_qr(app.shared.clone(), app.notice.sender(), token);
@@ -6711,6 +6932,22 @@ fn on_notify_tg_qr(app: &Rc<App>) {
 
 fn on_notify_zalo_qr(app: &Rc<App>) {
     let (_, _, _, url, _) = notify_inputs(app);
+    // (v0.7.37) Chặn QR Zalo khi ô Relay URL đang trống:
+    // relay_pair_qr_url sẽ rơi về link zalo.me chung chung khi
+    // không có URL — quét mã đó chỉ mở thẳng Zalo trên điện
+    // thoại, không hề chạm được trang nạp cấu hình của relay
+    // (thực địa 2026-12-03: "quét không được, vô trực tiếp web
+    // zalo"). Relay URL là bắt buộc cho tính năng này nên báo
+    // rõ ngay tại wizard thay vì sinh mã QR vô dụng.
+    if url.is_empty() {
+        app.lbl_notify_status
+            .set_text("Chưa có Relay URL — hãy nhập địa chỉ relay Zalo trước rồi mới hiện QR.");
+        error_box(
+            "Cài Đặt Windows",
+            "Chưa nhập Relay URL của relay Zalo.\n\nMã QR nạp cấu hình phải trỏ tới trang /pair trên relay (ví dụ http://10.0.0.114:3210). Nếu hiện QR lúc này, mã sẽ rơi về link zalo.me chung chung — quét vào chỉ mở Zalo trên điện thoại, không nạp được cấu hình nào về wizard.\n\nHãy nhập Relay URL vào ô \"Relay URL\" ở tab Thông báo trước, rồi bấm \"QR Liên kết / Nạp từ ĐT\" lại.",
+        );
+        return;
+    }
     let pair_code = app.model.borrow().pair_code.clone();
     let comp = {
         let c = app.inp_computer.text().trim().to_string();
