@@ -9,12 +9,12 @@
 //!    máy khách từ xa mà không cần gõ tay Token/Secret.
 
 use native_windows_gui as nwg;
-use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
+use winapi::shared::minwindef::LRESULT;
 use winapi::shared::windef::{HBRUSH, HDC, RECT};
 use winapi::um::wingdi::{CreateSolidBrush, DeleteObject, RGB};
 use winapi::um::winuser::{
-    BeginPaint, DefWindowProcW, EndPaint, FillRect, GetClientRect, InvalidateRect, PAINTSTRUCT,
-    WM_PAINT,
+    BeginPaint, EndPaint, FillRect, GetClientRect, InvalidateRect, SetForegroundWindow,
+    UpdateWindow, PAINTSTRUCT, WM_PAINT,
 };
 
 /// Ma trận mã QR đã mã hoá xong (true = điểm đen, false = điểm trắng).
@@ -521,7 +521,7 @@ fn compute_penalty(modules: &[bool], size: usize) -> u32 {
 /// Vẽ ma trận QR lên một vùng chữ nhật `(x, y, box_size, box_size)` trên `hdc`.
 pub unsafe fn paint_qr_on_hdc(hdc: HDC, qr: &QrMatrix, x: i32, y: i32, box_size: i32) {
     let white: HBRUSH = CreateSolidBrush(RGB(255, 255, 255));
-    let black: HBRUSH = CreateSolidBrush(RGB(15, 23, 42));
+    let black: HBRUSH = CreateSolidBrush(RGB(0, 0, 0));
     let border: HBRUSH = CreateSolidBrush(RGB(210, 218, 226));
 
     let outer = RECT {
@@ -569,9 +569,68 @@ pub unsafe fn paint_qr_on_hdc(hdc: HDC, qr: &QrMatrix, x: i32, y: i32, box_size:
     DeleteObject(border as *mut _);
 }
 
+/// Ngắt dòng thủ công bằng `\r\n` cho nhãn Static của NWG để hướng dẫn
+/// nhiều dòng không bị cắt ngang ở mép phải cửa sổ popup QR.
+fn wrap_qr_hint(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for (li, raw_line) in text.split('\n').enumerate() {
+        if li > 0 {
+            out.push_str("\r\n");
+        }
+        let line = raw_line.trim_end_matches('\r');
+        let mut line_len = 0usize;
+        for word in line.split_whitespace() {
+            let wlen = word.chars().count();
+            if line_len == 0 {
+                out.push_str(word);
+                line_len = wlen;
+            } else if line_len + 1 + wlen <= max_chars {
+                out.push(' ');
+                out.push_str(word);
+                line_len += 1 + wlen;
+            } else {
+                out.push_str("\r\n");
+                out.push_str(word);
+                line_len = wlen;
+            }
+        }
+    }
+    out
+}
+
+/// Giữ sống cửa sổ QR và các control/handler con; khi dọn cửa sổ cũ đã đóng,
+/// gỡ subclass handler trước khi huỷ control và cửa sổ cha để tránh panic NWG.
+struct ActiveQrWindow {
+    raw_handler: Option<nwg::RawEventHandler>,
+    evt_handler: Option<nwg::EventHandler>,
+    #[allow(dead_code)]
+    labels: Vec<nwg::Label>,
+    #[allow(dead_code)]
+    inp_payload: nwg::TextInput,
+    #[allow(dead_code)]
+    btn_open: nwg::Button,
+    #[allow(dead_code)]
+    btn_close: nwg::Button,
+    win: std::rc::Rc<nwg::Window>,
+}
+
+impl Drop for ActiveQrWindow {
+    fn drop(&mut self) {
+        if let Some(ref rh) = self.raw_handler.take() {
+            let _ = nwg::unbind_raw_event_handler(rh);
+        }
+        if let Some(eh) = self.evt_handler.take() {
+            nwg::unbind_event_handler(&eh);
+        }
+    }
+}
+
 /// Mở một cửa sổ popup hiển thị mã QR kèm tiêu đề, hướng dẫn và ô liên kết
-/// có thể copy (sử dụng vòng lặp sự kiện NWG tại chỗ hoặc raw paint handler).
+/// có thể copy (không chặn luồng chính của wizard).
 pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
+    static NEXT_QR_HANDLER_ID: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0x20001);
+
     let qr = match encode_qr(payload) {
         Ok(q) => q,
         Err(e) => {
@@ -586,12 +645,17 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
     let f_mono = crate::ui::font_mono();
     let f_btn = crate::ui::font_button();
 
+    const DESIGN_W: i32 = 540;
+    const DESIGN_H: i32 = 560;
+    const QR_TOP: i32 = 104;
+    const QR_BOT: i32 = 424;
+
     let mut win = Default::default();
     if nwg::Window::builder()
-        .size((520, 520))
-        .position((280, 140))
+        .size((DESIGN_W, DESIGN_H))
+        .position((280, 120))
         .title(title)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
+        .flags(nwg::WindowFlags::WINDOW)
         .build(&mut win)
         .is_err()
     {
@@ -599,11 +663,13 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
     }
     crate::ui::set_window_icon(&win);
 
-    let _lbl_head = crate::ui::add_label(&win, heading, f_sec, (16, 12), (488, 26));
-    let _lbl_hint = crate::ui::add_label(&win, hint, f_small, (16, 42), (488, 44));
+    let lbl_head = crate::ui::add_label(&win, heading, f_sec, (16, 12), (508, 26));
+    let hint_wrapped = wrap_qr_hint(hint, 68);
+    let lbl_hint = crate::ui::add_label(&win, &hint_wrapped, f_small, (16, 40), (508, 58));
 
-    // Khung hiển thị nội dung chuỗi QR bên dưới hình vẽ (y = 382)
-    let _lbl_link = crate::ui::add_label(&win, "Nội dung / Liên kết QR:", f_norm, (16, 384), (200, 22));
+    // Khung hiển thị nội dung chuỗi QR bên dưới hình vẽ
+    let lbl_link =
+        crate::ui::add_label(&win, "Nội dung / Liên kết QR:", f_norm, (16, 432), (240, 22));
     let mut inp_payload = Default::default();
     let _ = nwg::TextInput::builder()
         .text(payload)
@@ -611,8 +677,8 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
         .readonly(true)
         .parent(&win)
         .build(&mut inp_payload);
-    inp_payload.set_position(16, 408);
-    inp_payload.set_size(488, 28);
+    inp_payload.set_position(16, 456);
+    inp_payload.set_size(508, 28);
 
     let mut btn_open = Default::default();
     let is_url = payload.starts_with("http://") || payload.starts_with("https://");
@@ -622,7 +688,7 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
             .font(Some(f_btn))
             .parent(&win)
             .build(&mut btn_open);
-        btn_open.set_position(16, 448);
+        btn_open.set_position(16, 500);
         btn_open.set_size(190, 34);
     }
 
@@ -632,22 +698,29 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
         .font(Some(f_btn))
         .parent(&win)
         .build(&mut btn_close);
-    btn_close.set_position(344, 448);
+    btn_close.set_position(364, 500);
     btn_close.set_size(160, 34);
     crate::ui::make_primary(&btn_close);
 
-    // Gắn raw handler vẽ mã QR chính giữa vùng (y = 92..372)
+    // Gắn raw handler với ID > 0xFFFF (NWG dành riêng <= 0xFFFF).
+    // Tính toạ độ vẽ theo tỉ lệ kích thước client thực tế để tương thích mọi mức DPI.
     let qr_paint = qr.clone();
-    let raw_handler = nwg::bind_raw_event_handler(&win.handle, 0x9901, move |hwnd, msg, w, l| {
+    let raw_id = NEXT_QR_HANDLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let raw_handler = nwg::bind_raw_event_handler(&win.handle, raw_id, move |hwnd, msg, w, l| {
         if msg == WM_PAINT {
             unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let box_sz = 272;
-                let x = ((rc.right - box_sz) / 2).max(16);
-                let y = 96;
+                let top_y = rc.bottom * QR_TOP / DESIGN_H;
+                let bot_y = rc.bottom * QR_BOT / DESIGN_H;
+                let avail_h = (bot_y - top_y).max(160);
+                let pad_x = (rc.right * 32 / DESIGN_W).max(24);
+                let avail_w = (rc.right - pad_x).max(160);
+                let box_sz = avail_h.min(avail_w);
+                let x = ((rc.right - box_sz) / 2).max(8);
+                let y = top_y + (avail_h - box_sz) / 2;
                 paint_qr_on_hdc(hdc, &qr_paint, x, y, box_sz);
                 EndPaint(hwnd, &ps);
             }
@@ -682,38 +755,32 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
         }
     });
 
+    win_clone.set_visible(true);
     if let Some(hwnd) = win_handle.hwnd() {
         unsafe {
+            SetForegroundWindow(hwnd);
             InvalidateRect(hwnd, std::ptr::null(), 1);
-            let _ = DefWindowProcW(hwnd, 0 as UINT, 0 as WPARAM, 0 as LPARAM);
+            UpdateWindow(hwnd);
         }
     }
 
-    // Giữ cửa sổ và các handler sống trong thread-local của luồng giao diện
-    // (cửa sổ con không chặn luồng chính của wizard để luồng nền poll
-    // Telegram/Zalo vẫn cập nhật được giao diện ngay khi người dùng quét QR!).
+    // Giữ cửa sổ và các control/handler sống trong thread-local của luồng giao diện.
     thread_local! {
-        static ACTIVE_QR_WINDOWS: std::cell::RefCell<Vec<(
-            std::rc::Rc<nwg::Window>,
-            nwg::TextInput,
-            nwg::Button,
-            nwg::Button,
-            Option<nwg::RawEventHandler>,
-            nwg::EventHandler,
-        )>> = std::cell::RefCell::new(Vec::new());
+        static ACTIVE_QR_WINDOWS: std::cell::RefCell<Vec<ActiveQrWindow>> =
+            std::cell::RefCell::new(Vec::new());
     }
     ACTIVE_QR_WINDOWS.with(|cell| {
         let mut list = cell.borrow_mut();
-        // Dọn các cửa sổ QR cũ đã đóng
-        list.retain(|item| item.0.visible());
-        list.push((
-            win_clone,
+        list.retain(|item| item.win.visible());
+        list.push(ActiveQrWindow {
+            raw_handler: raw_handler.ok(),
+            evt_handler: Some(evt_handler),
+            labels: vec![lbl_head, lbl_hint, lbl_link],
             inp_payload,
             btn_open,
             btn_close,
-            raw_handler.ok(),
-            evt_handler,
-        ));
+            win: win_clone,
+        });
     });
 }
 

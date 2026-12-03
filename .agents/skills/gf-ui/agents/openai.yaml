@@ -1,0 +1,4 @@
+interface:
+  display_name: "Golden Farm UI Styling"
+  short_description: "Làm đẹp giao diện, không đổi hành vi"
+  default_prompt: "Dùng $gf-ui để chỉnh giao diện UtilityRebuild từ commit ổn định: chỉ đổi lớp hiển thị (token NWG, layout, icon, CSS dashboard), giữ nguyên logic và kiểm tra trực quan trước khi báo xong."
