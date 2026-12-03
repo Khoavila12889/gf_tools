@@ -1869,6 +1869,16 @@ từng cửa sổ nằm ở `docs/chuan_giao_dien.md`.
 - **Đánh đổi có chủ đích (đã được người dùng duyệt):** auth key **được giữ lại** trên máy client trong `tskey.dat` (ACL chặt) thay vì xoá hẳn theo kỷ luật v0.7.30 — đó là điều kiện để tự chữa. Dòng tự xoá trong Reentry.cmd giữ nguyên; ghi nhận thực địa: sau cả hai ca test .30/.31 script vẫn còn nguyên trong `ProgramData\QSU` (chưa rõ vì sao) — cũng chính nhờ vậy ca 11:07 mới chạy lại được.
 - **Kiểm chứng:** unit test mới (guard script không chứa key cụ thể; chỉ đăng ký task khi có key) biên dịch dưới target Windows; build release sạch (0 lỗi, 0 cảnh báo); chuỗi lính canh có mặt trong `WinPEInstall.exe`; gói `UtilityRebuild-v0.7.33.zip` kiểm chứng testzip/MD5 và **đã bàn giao 2026-12-02**. **Chưa test thực địa** — ca test: cài mới bằng bản .33, kỳ vọng máy tự join; nếu Tailscale lại rớt, máy tự hồi trong ~5 phút và `TailscaleGuard.log` có dòng ghi nhận.
 
+## v0.7.34 (2026-12-03) — Sửa danh mục ứng dụng hậu cài: 2 hash ghim sai + SumatraPDF cài theo người dùng — BRANCH final
+
+- **Bằng chứng thực địa (ca client3 "khoa", 2026-12-03):** bước hậu cài chạy thật trên máy mới — UltraViewer, Chrome, 7-Zip, Notepad++ cài xong; Telegram chưa về vì còn ứng dụng lỗi nên thông báo hoàn tất chưa tới lượt gửi cuối. Ba ứng dụng bị chặn oan dù tải đúng file chính hãng:
+  - **VLC — hash ghim sai 1 ký tự khi gõ:** mã trong `post_install.ps1` là `…A2BEFFD617…`, mã thật của `vlc-3.0.21-win64.exe` (44.943.296 byte, tải từ download.videolan.org và băm lại ngày 2026-12-03) là `…A2BEEFD617…`. Đã thay bằng mã đúng `9742689A50E96DDC04D80CEFF046B28DA2BEEFD617BE18166F8C5E715EC60C59`.
+  - **UniKey — hash ghim thiếu 1 ký tự:** mã cũ chỉ 63 ký tự (không bao giờ khớp được SHA256 nào). Mã đúng của `unikey46RC2-230919-win64.zip` (721.044 byte, tải từ unikey.org và băm lại ngày 2026-12-03) là `667B8D31B0D85FDC2CA17D54C4EAB870BA7269063C1DD53ACEC7897A97AF04E3` (64 ký tự). Đã thay.
+  - **SumatraPDF — kiểm tra thiếu thư mục người dùng:** hash ghim khớp, bộ cài thoát thành công, nhưng Sumatra cài vào `LOCALAPPDATA` trong khi `Find-InstalledApp` chỉ quét các gốc Program Files → báo "installer returned success but application executable is missing". Nay `Find-InstalledApp` quét thêm `$env:LOCALAPPDATA` (giữ nguyên các gốc cũ và hành vi còn lại).
+- **Canh giữ hồi quy:** thêm unit test `catalogue_hashes_are_full_sha256_or_empty` trong `post_install.rs` — mọi `Hash='…'` trong danh mục phải rỗng (kiểm bằng chữ ký số) hoặc đúng 64 ký tự hex; test biên dịch dưới target Windows và nội dung khẳng định đã đối chiếu trực tiếp trên file ps1 (cả 5 hash ghim đều 64 hex, VLC/UniKey khớp đúng mã vừa băm lại).
+- **Không đổi gì khác:** lính canh Tailscale, đường vào sau cài, wizard, engine giữ nguyên hành vi của v0.7.33.
+- **Kiểm chứng:** build release sạch (0 lỗi, 0 cảnh báo); cả 4 binary nhúng `PostInstall.ps1` (launcher, wizard, module WinPE, engine) đều chứa 2 hash đã sửa và không còn mảnh hash sai cũ; kiểm tra PE32+ x86-64 từng EXE; gói `UtilityRebuild-v0.7.34.zip` kiểm chứng testzip + MD5 từng entry khớp thư mục `drop_v0.7.34`. **Chưa test thực địa** — ca test ưu tiên: cài mới bằng bản .34, kỳ vọng 7/7 ứng dụng xong và tin Telegram hoàn tất về điện thoại.
+
 ## Khác biệt có chủ đích so với bản gốc
 
 - Không cổng key bản quyền, không biến môi trường "token" khóa module.

@@ -7,7 +7,7 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.33** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.34** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
 [BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
 trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
@@ -41,6 +41,13 @@ liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md
   (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
   địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
   Đã đóng gói, chờ kiểm chứng thực địa.
+- **Sửa danh mục ứng dụng hậu cài (v0.7.34):** ca thực địa 2026-12-03
+  cho thấy VLC và UniKey bị chặn oan ở bước đối chiếu SHA256 (hash
+  ghim của VLC sai 1 ký tự, của UniKey thiếu 1 ký tự — đã sửa theo
+  mã băm lại từ file chính hãng) và SumatraPDF bị báo thiếu file vì
+  cài theo người dùng (nay bước kiểm tra quét thêm `LOCALAPPDATA`).
+  Có unit test canh giữ mọi hash ghim phải đủ 64 ký tự hex. Đã đóng
+  gói, chờ kiểm chứng thực địa.
 
 ## Các module đã xây dựng
 
