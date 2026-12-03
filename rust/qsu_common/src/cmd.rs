@@ -36,6 +36,78 @@ pub fn run_capture(program: &str, args: &[&str]) -> std::io::Result<CmdOut> {
     })
 }
 
+/// Như `run_capture` nhưng có GIỚI HẠN THỜI GIAN (v0.7.38): quá hạn
+/// thì huỷ tiến trình con và trả `Err` loại TimedOut. Dành cho các
+/// lệnh mang tính "best-effort" nằm trên đường liệt kê/khởi động —
+/// điển hình là `diskpart`: nó phụ thuộc dịch vụ Virtual Disk,
+/// trên các ảnh WinPE rút gọn/mod (dịch vụ bị tắt hoặc không khởi
+/// động nổi) diskpart có thể chờ VÔ HẠN, và một lệnh đối chiếu
+/// "không đọc được thì bỏ qua" không bao giờ được phép treo cả
+/// bước liệt kê phía sau nó (thực địa 2026-12-03: module Cài Đặt
+/// Win=WinPE mở lên nhưng liệt kê mở đầu không bao giờ kết thúc,
+/// cờ busy không nhả, mọi nút bấm kẹt cứng). stdout/stderr được
+/// hút ở hai luồng riêng như `run_streaming` để pipe đầy không
+/// tự nó gây deadlock trong lúc chờ.
+pub fn run_capture_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<CmdOut> {
+    use std::io::Read;
+    let mut child: Child = base_cmd(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut err_pipe = child.stderr.take();
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "{} không kết thúc trong {} giây — đã huỷ tiến trình",
+                            program,
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(CmdOut {
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
 /// Chạy lệnh và ghi vào log: dòng lệnh, từng dòng stdout/stderr (khi chạy
 /// xong), và mã thoát. Dùng cho các lệnh ngắn (bcdedit, manage-bde...).
 pub fn run_logged(log: &Arc<Logger>, program: &str, args: &[&str]) -> std::io::Result<CmdOut> {

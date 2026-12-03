@@ -332,7 +332,13 @@ fn diskpart_list_volume() -> Vec<(char, u64)> {
         return Vec::new();
     }
     let sp = script_path.to_string_lossy().into_owned();
-    let out = match cmd::run_capture("diskpart", &["/s", &sp]) {
+    // (v0.7.38) Có giới hạn 20 giây: đây là bước ĐỐI CHIẾU
+    // best-effort trong luồng liệt kê mở đầu — diskpart treo
+    // (dịch vụ Virtual Disk không lên trên WinPE mod) từng làm
+    // luồng liệt kê không bao giờ kết thúc, cờ busy không nhả và
+    // toàn bộ nút của module kẹt cứng (thực địa 2026-12-03).
+    // Quá hạn thì bỏ qua đối chiếu như mọi lỗi đọc khác.
+    let out = match cmd::run_capture_timeout("diskpart", &["/s", &sp], std::time::Duration::from_secs(20)) {
         Ok(o) => o,
         Err(_) => return Vec::new(),
     };
@@ -382,7 +388,9 @@ fn diskpart_list_volume() -> Vec<(char, u64)> {
 /// không phụ thuộc ngôn ngữ hiển thị.
 fn vol_serial_of(letter: char) -> Option<String> {
     let arg = format!("{}:", letter);
-    let out = cmd::run_capture("vol", &[&arg]).ok()?;
+    // (v0.7.38) Có giới hạn: cùng lý do với diskpart ở trên —
+    // bước đối chiếu không được treo luồng liệt kê.
+    let out = cmd::run_capture_timeout("vol", &[&arg], std::time::Duration::from_secs(5)).ok()?;
     for tok in out.stdout.split_whitespace() {
         let t = tok.trim();
         let bytes = t.as_bytes();

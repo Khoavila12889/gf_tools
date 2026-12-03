@@ -761,7 +761,13 @@ pub fn enumerate_disks() -> DiskEnumeration {
 /// thêm đĩa mà IOCTL không mở được; không ghi đè dữ liệu IOCTL.
 fn merge_powershell_disks(disks: &mut Vec<PhysicalDisk>, diag: &mut Vec<String>) {
     let script = "Get-Disk | Select-Object Number,SerialNumber,FriendlyName,Size,PartitionStyle | ConvertTo-Json -Compress";
-    let out = match cmd::run_capture("powershell", &["-NoProfile", "-Command", script]) {
+    let out = match cmd::run_capture_timeout(
+        "powershell",
+        &["-NoProfile", "-Command", script],
+        // (v0.7.38) Có giới hạn: PowerShell là đường dự phòng
+        // best-effort của bước liệt kê — không được treo liệt kê.
+        std::time::Duration::from_secs(30),
+    ) {
         Ok(o) => o,
         Err(e) => {
             diag.push(format!(
@@ -892,7 +898,12 @@ fn run_diskpart_script(script: &str, file_name: &str) -> Result<cmd::CmdOut, Str
     let path = std::env::temp_dir().join(file_name);
     std::fs::write(&path, script).map_err(|e| format!("không ghi được file script diskpart: {}", e))?;
     let sp = path.to_string_lossy().into_owned();
-    cmd::run_capture("diskpart", &["/s", &sp]).map_err(|e| format!("không chạy được diskpart: {}", e))
+    // (v0.7.38) Có giới hạn 20 giây: hàm này chỉ phục vụ đường dự
+    // phòng của bước liệt kê đĩa (merge_diskpart_disks) — diskpart
+    // treo vì dịch vụ Virtual Disk không lên (hay gặp trên WinPE
+    // mod) thì liệt kê vẫn phải kết thúc bằng số liệu IOCTL.
+    cmd::run_capture_timeout("diskpart", &["/s", &sp], std::time::Duration::from_secs(20))
+        .map_err(|e| format!("không chạy được diskpart: {}", e))
 }
 
 /// Phân tích `list disk`: mỗi dòng dữ liệu có token[1] là số thứ tự
