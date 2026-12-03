@@ -7,7 +7,7 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.36** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.37** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
 [BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
 trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
@@ -41,6 +41,7 @@ liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md
   (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
   địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
   Đã đóng gói, chờ kiểm chứng thực địa.
+- **Cài từ USB boot: đăng ký BCD đúng store + chặn QR thiếu cấu hình (v0.7.37):** nối tiếp ca test Anhdv 03/12/2026 — wizard chạy trong WinPE ngoại từng chết ở bước đăng ký BCD vì `bcdedit` trần ghi vào store của chuỗi boot USB (không mở được, và cũng là nhầm store); nay wizard tự nhận diện WinPE (khoá MiniNT), tìm đĩa trong chứa một bản Windows đã cài, mount phân vùng EFI của đĩa đó và ghi BCD bằng `/store` thẳng vào ESP của đĩa trong (không tìm thấy store an toàn thì dừng trước mọi thao tác phá huỷ; chạy từ Windows thật giữ nguyên hành vi cũ). Đồng thời hai nút QR ở tab Thông báo nay báo lỗi và không sinh mã khi chưa điền Bot Token Telegram (tránh QR trỏ nhầm bot mặc định `@gfwin_bot`) hoặc chưa điền Relay URL (tránh QR rơi về link `zalo.me` vô dụng). Đã đóng gói, chờ kiểm chứng thực địa.
 - **Sửa 2 lỗi thực địa khi cài từ USB boot (v0.7.36):** ca test
   Anhdv Boot trên máy hai đĩa (03/12/2026) lộ hai lỗi: (1) wizard
   kẹt "Không tìm thấy boot.sdi" vì ISO rút gọn bị lược file này và
