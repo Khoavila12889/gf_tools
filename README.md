@@ -7,7 +7,7 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.34** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.35** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
 [BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
 trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
@@ -41,6 +41,15 @@ liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md
   (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
   địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
   Đã đóng gói, chờ kiểm chứng thực địa.
+- **Gộp nhánh + nạp cấu hình QR đầu-cuối (v0.7.35):** hợp nhất line
+  PC (popup QR cải tiến theo DPI + bộ quy chuẩn giao diện gf-ui) với
+  line sửa danh mục hậu cài của v0.7.34 thành một bản duy nhất. Phía
+  relay đã bổ sung trang điện thoại `/pair` và đầu `/pair-poll`, nên
+  tính năng quét QR nạp cấu hình (Telegram Bot Token / Chat ID /
+  Relay Secret) vào wizard nay chạy thật đầu-cuối: phiên sống 15
+  phút, cấu hình chỉ giao đúng một lần, relay tự cấp kèm one-time
+  token khi Secret khớp. Đã kiểm chứng vòng tròn đầy đủ trên server;
+  chờ kiểm chứng thực địa.
 - **Sửa danh mục ứng dụng hậu cài (v0.7.34):** ca thực địa 2026-12-03
   cho thấy VLC và UniKey bị chặn oan ở bước đối chiếu SHA256 (hash
   ghim của VLC sai 1 ký tự, của UniKey thiếu 1 ký tự — đã sửa theo
