@@ -1,0 +1,2169 @@
+UTILITY REBUILD v0.7.42 — BẢN TEST (Rust)
+========================================
+
+CẤU TRÚC GÓI
+------------
+UtilityRebuild.exe                  Launcher chính (giao diện 32 nút)
+modules\CaiDatWinTuDong.exe         Module Cài Đặt Win Tự Động
+modules\CaiDatWinWinPE.exe          Module Cài Đặt Win=WinPE (MỚI ở v0.6)
+modules\install\WinPEInstall.exe    Engine chạy trong WinPE (wizard tự dùng)
+modules\custom\tailscale-setup-1.104.7.exe  Bộ cài Tailscale ĐÓNG SẴN (v0.7.31)
+modules\BackupRestoreDriver.exe     Backup / Restore Driver (v0.3)
+modules\TatBitlocker.exe            Tắt BitLocker (v0.3)
+modules\SaoLuuWifi.exe              Sao Lưu / Quản lý Wifi (v0.3)
+modules\DonRacMayTinh.exe           Dọn Rác Máy Tính (v0.3)
+modules\QuanLyUpdateWindows.exe     Quản Lý Update Windows (v0.3)
+modules\PhimTatBIOS.exe             Phím Tắt BIOS (v0.3)
+modules\TuyChinhWindows.exe         Tuỳ Chỉnh Windows (MỚI ở v0.4)
+settings.example.json               File cấu hình mẫu cho module cài đặt
+modules\settings.example.json       Bản copy đặt sẵn cạnh wizard (wizard
+                                    chỉ đọc settings.json trong thư mục
+                                    modules — xem mục CẤU HÌNH bên dưới)
+HUONG-DAN.txt                       File này
+
+CÁCH CHẠY
+---------
+1. Giải nén nguyên thư mục, chạy UtilityRebuild.exe (nên chạy quyền Admin).
+2. Bấm nút của module cần dùng — module tự xin quyền Admin nếu chưa có
+   (riêng Phím Tắt BIOS là bảng tra tham khảo, không cần quyền Admin).
+3. Các nút còn lại chưa có module .exe tương ứng sẽ báo "Chưa có module".
+
+MỚI TRONG v0.7.42 — MÁY MỚI TẮT HẲN WINDOWS UPDATE NGAY TỪ WINPE
+--------------------------------------------------------------------
+Quan sát thực địa: ảnh cài bung
+100% -> máy restart -> bản
+Windows mới boot lên chạy các
+bước đầu, trong đó có Windows
+Update TỰ CHẠY (tự kiểm tra,
+tải, cài — và có thể tự khởi
+động lại máy giữa lúc hậu cài
+đang chạy; ca máy "demo" ngày
+04/12 mất kết nối Tailscale
+giữa cửa sổ đăng nhập đầu,
+nghi do update chen vào).
+
+Bản này xử lý tận gốc theo
+chốt "tắt hẳn, kỹ thuật chủ
+động bật khi cần": ngay trong
+WinPE, sau khi bung ảnh xong
+và TRƯỚC lần boot đầu tiên,
+engine ghi thẳng vào registry
+offline của bản Windows mới
+hai lớp:
+
+1. Policy NoAutoUpdate = 1
+   (Windows Update không tự
+   kiểm tra/tải/cài ở mọi pha,
+   kể cả bước kiểm tra update
+   lúc OOBE).
+2. Vô hiệu (Start = 4) ba
+   dịch vụ: wuauserv (Windows
+   Update), UsoSvc (Update
+   Orchestrator), WaaSMedicSvc
+   (dịch vụ chuyên tự bật lại
+   Windows Update — tắt thiếu
+   nó thì không bền).
+
+Áp dụng cho cả hai hồ sơ
+STANDARD và CORE (engine dùng
+chung). Log cài đặt có dòng
+"[Cơ chế] Windows Update
+(v0.7.42): đã TẮT HẲN..." khi
+xong trọn vẹn; nếu có lớp lỗi
+sẽ ghi CẢNH BÁO nêu rõ phần
+xong/phần lỗi và ca cài vẫn
+tiếp tục.
+
+CÁCH BẬT LẠI UPDATE (khi kỹ
+thuật cần):
+1. Xoá giá trị NoAutoUpdate
+   tại HKLM\SOFTWARE\Policies\
+   Microsoft\Windows\
+   WindowsUpdate\AU (regedit).
+2. Mở services.msc, đặt
+   Startup type của Windows
+   Update, Update Orchestrator
+   và Windows Update Medic
+   Service về Manual/Automatic
+   rồi Start các dịch vụ.
+
+Chưa áp dụng cho module Cài
+Đặt Win Trong WinPE (cài
+tương tác, kỹ thuật đứng
+cạnh máy).
+
+CA TEST ƯU TIÊN:
+1. Cài mới một máy (wizard):
+   kỳ vọng log WinPE có dòng
+   "đã TẮT HẲN" của v0.7.42;
+   máy lên desktop, vào
+   Settings > Windows Update
+   thấy không tự kiểm tra,
+   services.msc thấy ba dịch
+   vụ trên ở trạng thái
+   Disabled.
+2. Ca .41 còn treo: mở wizard
+   dùng ngay, quét chạy khi
+   chọn ISO.
+3. Ca .40 còn treo: tài khoản
+   máy mới khớp ô đã điền.
+4. Ca .39 còn treo: tin
+   SETUP_COMPLETED sau cài.
+
+MỚI TRONG v0.7.41 — WIZARD MỞ LÀ DÙNG NGAY, KHÔNG QUÉT LÚC KHỞI ĐỘNG
+--------------------------------------------------------------------
+Trước đây mỗi lần mở wizard
+Cài Đặt Windows Tự Động là nó
+chạy hết một lượt kiểm tra
+"theo từng bước": liệt kê đĩa
+kèm chẩn đoán, dò firmware,
+kiểm BitLocker, trạng thái
+nguồn, key OEM, rồi quét file
+ISO trên mọi ổ — mở wizard chỉ
+để cấu hình thông báo hay lấy
+QR cũng phải chờ đủ các bước
+đó mới thao tác được.
+
+Bản này bỏ hẳn lượt quét lúc
+khởi động: mở wizard là dùng
+ngay, log chỉ ghi một dòng
+"Sẵn sàng". Lượt quét tiền đề
+nay chạy THEO NHU CẦU tại đúng
+hai điểm:
+
+1. Khi CHỌN ISO để cài — quét
+   tự chạy song song với việc
+   đọc danh sách phiên bản
+   trong ISO.
+2. Khi bấm nút "Quét lại".
+
+Mọi kiểm tra trong luồng cài
+giữ nguyên vẹn: nút TIẾN HÀNH
+CÀI ĐẶT vẫn chỉ bật khi đã có
+kết quả quét + danh sách phiên
+bản, dữ liệu staging vẫn là
+kết quả quét đầy đủ — chỉ đổi
+THỜI ĐIỂM chạy quét, không bỏ
+bước kiểm tra nào.
+
+Ghi chú: bộ công cụ vốn KHÔNG
+có cơ chế tự kiểm tra cập
+nhật (update) ở bất cứ đâu —
+thứ chạy lúc khởi động trước
+đây chỉ là lượt quét hệ thống
+nói trên.
+
+CA TEST ƯU TIÊN:
+1. Mở wizard: cửa sổ phải hiện
+   ngay, log chỉ có dòng "Sẵn
+   sàng...", vào tab Thông báo
+   thao tác được liền, không
+   còn các dòng [Đĩa]/[Firmware]
+   chạy lúc mở.
+2. Chọn một ISO: log xuất hiện
+   lượt quét hệ thống + đọc
+   phiên bản; quét xong, chọn
+   đĩa/điều kiện xong thì nút
+   TIẾN HÀNH bật như cũ.
+3. Ca .40 còn treo: tài khoản
+   máy mới khớp đúng ô đã điền.
+4. Ca .39 còn treo: tin
+   SETUP_COMPLETED sau cài.
+
+MỚI TRONG v0.7.40 — Ô TÀI KHOẢN KHÔNG CÒN TỰ ĐIỀN THEO MÁY CHẠY WIZARD
+--------------------------------------------------------------------
+Thực địa 04/12/2026, hai ca liên
+tiếp cùng vấp một lỗi: máy
+"khoa-2" (buổi sáng) và máy
+"demo" (buổi trưa) đều cài xong
+với tài khoản "licen" — trong
+khi người cài chỉ đặt TÊN MÁY,
+không hề gõ "licen". Nguyên
+nhân: ô Tài khoản trong wizard
+có cơ chế tự điền — ô trống thì
+nó tự nạp tên user hiện tại
+(%USERNAME%) của MÁY ĐANG CHẠY
+WIZARD. Máy test có user là
+"licen" nên ô tài khoản lặng lẽ
+thành "licen", máy mới tạo đúng
+tài khoản đó, còn người cài
+remote bằng tên mình đặt thì
+trượt cả hai ca.
+
+Bản này bỏ hẳn nguồn tự điền
+đó: ô Tài khoản nay LUÔN khởi
+đầu là "Admin" — cố định,
+giống nhau trên mọi máy chạy
+wizard, không phụ thuộc user
+của máy chủ. Muốn đặt tài
+khoản khác thì gõ thẳng vào ô
+trước khi bấm cài; tên không
+hợp lệ vẫn bị chặn ở bước
+staging như trước.
+
+Lưu ý ca demo còn một vấn đề
+riêng đã ghi nhận, CHƯA sửa ở
+bản này: máy khởi động lại giữa
+chừng trong cửa sổ đăng nhập
+đầu (AutoLogon chỉ có 1 lượt)
+thì chuỗi hậu cài khựng ở màn
+hình đăng nhập và máy mất
+Tailscale — gặp ca này thì
+đăng nhập tay một lần tại máy
+bằng đúng tài khoản đã đặt,
+hậu cài sẽ chạy tiếp.
+
+CA TEST ƯU TIÊN:
+1. Cài mới một máy: mở wizard
+   trên máy chủ bất kỳ — kỳ
+   vọng ô Tài khoản hiện sẵn
+   "Admin" (không phải tên user
+   của máy chủ); gõ tài khoản
+   tuỳ ý (ví dụ "demo") rồi cài
+   — máy mới phải có đúng tài
+   khoản đã gõ, remote vào được
+   bằng tài khoản đó.
+2. Ca .39 còn treo: cài mới
+   bằng wizard có sẵn cấu hình
+   Telegram — kỳ vọng máy mới
+   tự gửi SETUP_COMPLETED,
+   Installers trống sau khi
+   hoàn tất.
+
+MỚI TRONG v0.7.39 — MÁY MỚI TỰ CÓ CẤU HÌNH TELEGRAM + TRÌNH TỰ HOÀN TẤT HẬU CÀI
+--------------------------------------------------------------------
+Thực địa 04/12/2026 (máy khoa-2):
+cài xong xuôi, ứng dụng hậu cài
+đủ, nhưng KHÔNG có tin báo hoàn
+tất về Telegram/Zalo. Nguyên
+nhân: máy mới thiếu file
+Telegram.json. Chuỗi hậu cài chỉ
+nhận file này bằng đường sao
+chép một file phải tồn tại sẵn
+bên máy chạy wizard (do script
+configure-telegram.ps1 tạo tay)
+— chạy wizard từ USB thì file
+không đi kèm, sao chép lặng lẽ
+bỏ qua, PostInstall trên máy
+mới gặp thiếu file thì ghi log
+"Telegram not configured" rồi
+bỏ qua luôn, không gửi, không
+báo lỗi.
+
+Bản này sửa tận gốc theo đúng
+logic không thao tác tay:
+
+1. Wizard TỰ SINH Telegram.json
+   vào bộ cài ngay lúc staging,
+   lấy từ Bot Token + Chat ID
+   trong chính tab Thông báo
+   của wizard (cùng cấu hình nó
+   dùng để gửi tin thử và tin
+   BẮT ĐẦU). Không còn cần chạy
+   script nào trước, không cần
+   file chuẩn bị sẵn. Nếu wizard
+   chưa nhập cấu hình và cũng
+   không có file sẵn, log staging
+   CẢNH BÁO rõ máy mới sẽ không
+   gửi tin hoàn tất — không còn
+   lặng lẽ như trước.
+
+2. Trình tự hoàn tất trong
+   PostInstall chốt lại đúng thứ
+   tự: cài xong hết -> XOÁ CACHE
+   bộ cài đã tải (thư mục
+   Installers) -> ghi log chốt ->
+   GỬI BÁO HOÀN TẤT lên Telegram
+   và Zalo (relay). Cache bị xoá
+   chỉ là file bộ cài đã tải;
+   ứng dụng cài tay đã giải nén
+   sẵn vào thư mục Manual nên
+   không mất gì.
+
+CA TEST ƯU TIÊN:
+1. Cài mới một máy bằng wizard
+   có sẵn cấu hình Telegram
+   trong tab Thông báo — kỳ
+   vọng: staging ghi dòng "đã
+   sinh Telegram.json", cài
+   xong máy mới tự gửi tin
+   SETUP_COMPLETED về Telegram,
+   thư mục Installers trống,
+   PostInstall.log có dòng
+   "Installer cache cleared
+   after completion".
+2. Ca còn treo: mở lại module
+   CaiDatWinWinPE trong WinPE
+   của USB Anhdv (bản .38) +
+   staging từ USB qua bước
+   đăng ký BCD (bản .37).
+
+MỚI TRONG v0.7.38 — SỬA MODULE "CÀI WINDOWS TRONG WINPE" MỞ LÊN MÀ KHÔNG BẤM ĐƯỢC GÌ
+--------------------------------------------------------------------
+Thực địa 03/12/2026 trên WinPE của
+USB Anhdv: module CaiDatWinWinPE
+mở lên bình thường nhưng không
+nút nào bấm được. Nguyên nhân:
+ngay khi mở, module chạy một lượt
+liệt kê ổ đĩa ở luồng nền và khoá
+mọi nút cho tới khi liệt kê xong;
+bên trong lượt liệt kê có bước đối
+chiếu bằng diskpart — công cụ này
+phụ thuộc dịch vụ Virtual Disk,
+trên các bản WinPE rút gọn/mod
+dịch vụ đó không lên được nên
+diskpart chờ vô hạn, liệt kê không
+bao giờ kết thúc, khoá không bao
+giờ nhả (ngay cả nút "Quét lại"
+cũng nằm trong nhóm bị khoá).
+Bước đối chiếu vốn chỉ là phụ trợ
+("không đọc được thì bỏ qua, dùng
+số liệu Win32") nên không được
+phép treo cả module.
+
+Bản này đặt GIỚI HẠN THỜI GIAN
+cho mọi lệnh ngoài trên đường
+liệt kê: diskpart tối đa 20 giây,
+lệnh vol 5 giây, hai đường dự
+phòng liệt kê đĩa (PowerShell
+30 giây, diskpart 20 giây) — quá
+hạn thì huỷ lệnh và liệt kê kết
+thúc bằng số liệu đọc trực tiếp
+như thiết kế ban đầu. Liệt kê của
+wizard và của engine cài đặt cũng
+được hưởng cùng giới hạn này.
+
+CA TEST ƯU TIÊN:
+1. Mở lại module CaiDatWinWinPE
+   ngay trong WinPE của USB Anhdv
+   (đúng môi trường đã lỗi) — kỳ
+   vọng: danh sách phân vùng/đĩa
+   hiện ra và mọi nút bấm được
+   (trường hợp xấu nhất là chờ
+   thêm vài chục giây nếu diskpart
+   của WinPE đó vẫn treo — log sẽ
+   ghi đối chiếu bị bỏ qua).
+2. Nếu qua được: chọn nguồn ISO +
+   một phân vùng đích và chạy thử
+   một lượt cài tương tác tới lúc
+   hiện nút Khởi động lại.
+3. Ca còn treo của wizard: staging
+   từ USB qua bước đăng ký BCD
+   (bản .37) + cài mới 7/7 ứng dụng
+   hậu cài và tin Telegram.
+
+MỚI TRONG v0.7.37 — CÀI TỪ USB BOOT: ĐĂNG KÝ BCD ĐÚNG STORE + CHẶN QR THIẾU CẤU HÌNH
+--------------------------------------------------------------------
+Hai điểm nối tiếp buổi test cài từ
+USB Anhdv Boot ngày 03/12/2026:
+
+1. KẸT Ở BƯỚC ĐĂNG KÝ BCD KHI CHẠY
+   WIZARD TỪ USB: wizard ghi mục boot
+   WinPE vào BCD của hệ đang chạy nó.
+   Chạy từ USB thì hệ đang chạy là
+   WinPE của USB — bcdedit không mở
+   được store đó ("The system cannot
+   find the file specified") và dù
+   mở được cũng là nhầm store. Nay
+   khi wizard chạy trong WinPE, nó
+   tự tìm đĩa trong có sẵn một bản
+   Windows đã cài, mount phân vùng
+   EFI của đĩa đó và ghi BCD bằng
+   /store thẳng vào file BCD trên
+   ESP. Không tìm thấy đĩa trong nào
+   phù hợp thì wizard dừng và báo rõ
+   lý do, trước mọi thao tác phá
+   huỷ. Chạy wizard từ Windows thật
+   của máy: giữ nguyên như cũ.
+
+2. NÚT QR BÁO LỖI KHI CHƯA ĐIỀN
+   CẤU HÌNH: trước đây bấm "Hiện QR
+   Telegram" khi chưa nhập Bot Token
+   thì mã QR trỏ tới bot mặc định
+   @gfwin_bot (không phải bot của
+   mình — quét vào mà không lấy được
+   Chat ID); bấm QR Zalo khi chưa
+   nhập Relay URL thì mã rơi về link
+   zalo.me chung chung (quét chỉ mở
+   Zalo). Nay cả hai nút đều báo lỗi
+   rõ ràng và KHÔNG sinh mã cho tới
+   khi đã điền đủ ô tương ứng.
+
+CA TEST ƯU TIÊN:
+1. Chạy wizard từ USB Anhdv trên máy
+   hai đĩa (đĩa trong đã có sẵn một
+   bản Windows) — kỳ vọng qua bước
+   đăng ký BCD, log ghi rõ store đã
+   chọn trên phân vùng EFI của đĩa
+   trong, máy boot vào WinPE đã stage
+   ở lần khởi động kế tiếp.
+2. Cài mới 1 máy — kỳ vọng cả 7 ứng
+   dụng hậu cài đều xong và tin
+   Telegram "cài xong" về điện thoại
+   (ca test còn treo từ bản .34/.35).
+3. Tab Thông báo: để trống Bot Token
+   rồi bấm "Hiện QR Telegram" — phải
+   báo lỗi, không hiện QR; để trống
+   Relay URL rồi bấm QR Zalo — phải
+   báo lỗi, không hiện QR.
+
+MỚI TRONG v0.7.36 — SỬA 2 LỖI THỰC ĐỊA KHI CÀI TỪ USB BOOT
+--------------------------------------------------------------------
+Cả hai lỗi đều lộ ra trong buổi test
+cài từ USB Anhdv Boot ngày 03/12/2026
+trên máy hai ổ đĩa:
+
+1. KẸT "Không tìm thấy boot.sdi": ISO
+   rút gọn (kiểu Tiny11) thường bị lược
+   mất file boot.sdi, còn môi trường
+   WinPE trên USB thì không có sẵn
+   file này như Windows thật. Nay
+   wizard tự quét thêm MỌI ổ còn lại
+   trong máy, mượn boot.sdi từ một bản
+   Windows đã cài trên đĩa khác (máy
+   hai đĩa gần như luôn có) — khỏi
+   chép tay như trước. Vẫn ưu tiên
+   ISO có sẵn sources\boot.sdi nếu có.
+
+2. TÊN TÀI KHOẢN "SYSTEM": khi chạy
+   trong WinPE, wizard từng nạp sẵn
+   tên tài khoản admin là "SYSTEM" —
+   tên Windows cấm đặt cho tài khoản,
+   cài xong sẽ không có admin nào để
+   đăng nhập. Nay wizard tự rơi về
+   "Admin", và tên tài khoản trùng
+   tên hệ thống / chứa ký tự cấm /
+   dài quá 20 ký tự sẽ bị chặn ngay
+   tại wizard kèm hướng dẫn đổi tên.
+
+CA TEST ƯU TIÊN:
+1. Cài từ USB Anhdv bằng ISO rút gọn
+   trên máy 2 đĩa — kỳ vọng qua bước
+   boot.sdi mà không phải chép tay.
+2. Cài mới 1 máy — kỳ vọng cả 7 ứng
+   dụng hậu cài đều xong và tin
+   Telegram "cài xong" về điện thoại
+   (ca test còn treo từ bản .34/.35).
+3. Thử để ô tài khoản admin là
+   "SYSTEM" — wizard phải chặn và
+   báo rõ lý do.
+
+MỚI TRONG v0.7.35 — GỘP 2 NHÁNH .34 + NẠP CẤU HÌNH BẰNG QR ĐÃ THÔNG SUỐT
+--------------------------------------------------------------------
+Bản này gộp hai nhánh cùng mang tên
+v0.7.34 thành một bản duy nhất:
+
+- Nhánh PC: cải tiến cửa sổ popup QR
+  (vẽ lại theo kích thước thật của cửa
+  sổ, tương thích mọi mức DPI) + thêm
+  bộ quy chuẩn giao diện gf-ui.
+- Nhánh máy chủ: sửa danh mục ứng dụng
+  hậu cài như v0.7.34 (hash VLC/UniKey
+  đã đúng, SumatraPDF nhận diện cả bản
+  cài theo người dùng) — giữ nguyên.
+
+ĐIỂM MỚI CHÍNH — NẠP CẤU HÌNH QR ĐÃ
+CHẠY ĐẦU-CUỐI (relay đã nâng cấp
+03/12/2026): trước đây wizard hiện mã
+QR "Liên kết / Nạp từ ĐT" nhưng phía
+relay chưa có trang nhận, quét vào là
+không có gì. Nay relay đã có đủ:
+
+- Trang điện thoại: quét QR trên
+  wizard -> điện thoại mở trang nạp
+  cấu hình (Telegram Bot Token, Chat
+  ID, Relay Secret) ngay trên trình
+  duyệt điện thoại.
+- Gửi xong quay lại wizard bấm "Nhận
+  cấu hình QR" là cấu hình tự điền vào
+  tab Thông báo — khỏi gõ tay trên
+  máy khách.
+- Nếu Secret gửi từ điện thoại đúng,
+  relay tự cấp kèm one-time token cho
+  ca cài.
+- Phiên QR sống 15 phút, cấu hình chỉ
+  giao đúng 1 lần rồi xoá khỏi relay,
+  không ghi xuống đĩa máy khách.
+
+CA TEST ƯU TIÊN:
+1. Cài mới 1 máy bằng bản .35 — kỳ
+   vọng cả 7 ứng dụng hậu cài đều xong
+   và tin Telegram "cài xong" về điện
+   thoại (ca test còn treo từ bản .34).
+2. Mở tab Thông báo -> "QR Liên kết /
+   Nạp từ ĐT" -> quét bằng điện thoại
+   thật -> gửi cấu hình -> bấm "Nhận
+   cấu hình QR" trên wizard, kỳ vọng
+   các ô cấu hình tự điền đúng.
+
+MỚI TRONG v0.7.34 — SỬA DANH MỤC ỨNG DỤNG HẬU CÀI (VLC, UNIKEY, SUMATRA)
+--------------------------------------------------------------------
+Thực địa 03/12 (máy client3 "khoa"):
+bước tự cài ứng dụng cơ bản chạy, 4/7
+ứng dụng cài xong (UltraViewer, Chrome,
+7-Zip, Notepad++), nhưng 3 ứng dụng bị
+chặn oan dù tải đúng file chính hãng:
+
+- VLC: mã SHA256 ghim trong danh mục
+  bị sai 1 ký tự khi gõ — file tải về
+  đúng bản chính hãng vẫn bị coi là
+  "SHA256 mismatch". Đã sửa đúng mã
+  (đối chiếu lại từ file tải tại
+  download.videolan.org ngày 03/12).
+- UniKey: mã ghim thiếu 1 ký tự (chỉ
+  63/64 ký tự) nên không bao giờ khớp.
+  Đã bổ sung đủ 64 ký tự (đối chiếu từ
+  unikey.org ngày 03/12). Từ bản này có
+  thêm kiểm tra tự động: mọi mã ghim
+  trong danh mục phải đủ 64 ký tự hex.
+- SumatraPDF: bộ cài chạy xong nhưng
+  ứng dụng cài theo người dùng (vào
+  thư mục AppData), trong khi bước
+  kiểm tra chỉ quét Program Files nên
+  báo "thiếu file". Nay kiểm tra thêm
+  cả thư mục AppData của người dùng.
+
+Không đổi gì khác: lính canh Tailscale,
+đường vào sau cài, wizard và engine
+giữ nguyên như v0.7.33.
+
+CA TEST ƯU TIÊN: cài mới 1 máy bằng
+bản .34 — kỳ vọng cả 7 ứng dụng đều
+xong (VLC/UniKey qua được bước đối
+chiếu hash, SumatraPDF được nhận
+diện đã cài), tin Telegram "cài xong"
+về điện thoại đầy đủ.
+
+MỚI TRONG v0.7.33 — TAILSCALE TỰ CHỮA (MÁY TỰ VÀO LẠI MẠNG, KHÔNG CẦN NGƯỜI TẠI CHỖ)
+--------------------------------------------------------------------
+Thực địa 02/12: một máy cài xong đã vào
+tailnet và mở RDP được, nhưng ~7 phút
+sau Tailscale tự văng về trạng thái
+"Please log in" rồi nằm offline — phải
+nhờ người tại chỗ chạy lại Reentry.cmd
+bằng tay mới hồi. Với người dùng không
+thạo máy tính, cách đó không đạt. Bản
+này sửa theo hướng máy TỰ HỒI:
+
+- Sau cài, máy có một "lính canh"
+  (scheduled task chạy quyền SYSTEM,
+  kiểm tra mỗi 5 phút và lúc khởi
+  động): thấy Tailscale mất IP tailnet
+  (bị văng đăng nhập, dịch vụ dừng...)
+  là tự bật dịch vụ và join lại bằng
+  auth key đã lưu — người tại chỗ
+  không phải làm gì, máy tự lên lại
+  trong vòng vài phút.
+- Mọi lần lính canh phải xử lý đều
+  ghi vào ProgramData\QSU\
+  TailscaleGuard.log trên máy client
+  (máy khỏe thì không ghi gì).
+- Đánh đổi có chủ đích: auth key nay
+  ĐƯỢC GIỮ LẠI trên máy trong file
+  ProgramData\QSU\tskey.dat, khóa
+  chặt chỉ SYSTEM + Administrators
+  đọc được (trước đây key tự xoá
+  cùng Reentry.cmd — an toàn hơn
+  nhưng máy rớt mạng là chết hẳn
+  đường vào). Reentry.cmd vẫn tự
+  xoá như cũ.
+- Bước join ở cuối setup nay được
+  xác minh bằng IP tailnet thật,
+  không chỉ dựa vào mã thoát của
+  lệnh join như trước.
+
+MỚI TRONG v0.7.32 — TỰ CÀI ỨNG DỤNG CƠ BẢN CHO CẢ HỒ SƠ CORE
+--------------------------------------------------------------------
+Bản .30/.31 có lỗi đã rõ nguyên nhân:
+máy cài bằng hồ sơ CORE (Tiny11 Core)
+KHÔNG tự cài ứng dụng nào — theo thiết
+kế cũ hồ sơ CORE bỏ qua hẳn bước hậu
+cài, chỉ hồ sơ STANDARD mới có (thực
+địa 02/12: hai ca cài CORE đều thiếu
+Chrome/7-Zip/UltraViewer). Bản này sửa
+tận gốc:
+
+- Hồ sơ CORE nay cũng tự cài ứng dụng
+  như STANDARD: engine chuẩn bị sẵn
+  PostInstall.ps1, unattend CORE mang
+  thêm đúng một lệnh FirstLogonCommands
+  để chạy nó ở lần đăng nhập đầu. Các
+  quy tắc an toàn của CORE giữ nguyên:
+  không inject driver offline, không
+  chép WinRE.
+- Danh mục ứng dụng cơ bản — script tự
+  tải bản chính hãng và đối chiếu
+  SHA256 trước khi cài lặng:
+  UltraViewer, Chrome, 7-Zip,
+  Notepad++, VLC, SumatraPDF (đọc PDF).
+- Ứng dụng không có bản cài lặng thì
+  script tải về + giải nén sẵn vào
+  ProgramData\QSU\Manual\<tên> kèm
+  file CAN-CAI-TAY.txt để cài tay —
+  hiện có UniKey (bản portable, chạy
+  ngay file UniKeyNT.exe là gõ được
+  tiếng Việt).
+- Log của engine luôn ghi rõ đã chuẩn
+  bị hay bỏ qua bước tự cài, không còn
+  im lặng như trước.
+
+MỚI TRONG v0.7.30 — ĐƯỜNG VÀO SAU CÀI (RDP + TAILSCALE) CHO CÀI MỚI
+--------------------------------------------------------------------
+Máy cài mới xong thường không có ai
+ngồi cạnh để mở UltraViewer lấy ID —
+bản này cho máy TỰ mở đường vào ngay
+ở lần đăng nhập đầu tiên:
+
+- Wizard, tab Tuỳ chọn, mục 5 "ĐƯỜNG
+  VÀO SAU CÀI" — CHỈ hiện ở chế độ Cài
+  mới (Cài đè thì ẩn), mặc định BẬT.
+  Ô nhập Tailscale auth key (che ký
+  tự). Hộp xác nhận cuối có dòng trạng
+  thái đường vào.
+- Cuối quá trình cài, một script chạy
+  MỘT LẦN: bật Remote Desktop (giữ
+  NLA, mở nhóm tường lửa Remote
+  Desktop) + cài Tailscale lặng từ thư
+  mục custom rồi join tailnet bằng
+  auth key với đúng tên máy đã đặt,
+  thử lại 10 lần. Kết quả ghi 2 dòng
+  vào ReentryReport.txt trong
+  ProgramData\QSU trên máy mới.
+  Script tự xoá dù thành công hay
+  thất bại.
+- Auth key KHÔNG vào stage.json/log:
+  đi bằng file riêng reentry.key trong
+  staging, engine nhúng vào script
+  xong ghi đè rỗng + xoá file.
+- Áp dụng cả hồ sơ STANDARD và CORE.
+
+v0.7.31: bộ cài Tailscale ĐÃ ĐÓNG SẴN
+trong gói (modules\custom) — KHÔNG cần
+chuẩn bị gì thêm. Người cài chỉ dán
+auth key vào mục 5 trong wizard; cài
+xong máy tự join tailnet.
+
+LƯU Ý:
+- Edition Home → tự bỏ qua RDP
+  (Home không làm host RDP được).
+- Admin TRỐNG mật khẩu → wizard cảnh
+  báo ngay từ đầu: RDP không đăng
+  nhập qua mạng được. Tailscale vẫn
+  join bình thường.
+- Không điền auth key → chỉ bật RDP,
+  không join tailnet.
+
+CA TEST ƯU TIÊN CỦA BẢN NÀY (T1–T6):
+- T1: Cài mới (preserve) + BẬT đường
+  vào + admin CÓ mật khẩu + có auth
+  key, edition Pro → máy tự về
+  desktop; hiện trong tailnet đúng
+  tên máy; RDP từ PC của anh bằng tên
+  MagicDNS + tài khoản wizard thành
+  công; nhận đủ thông báo.
+- T2: Như T1 nhưng hồ sơ CORE → vào
+  thẳng desktop, RDP + Tailscale vẫn
+  áp dụng đủ.
+- T3: Admin TRỐNG mật khẩu + bật tuỳ
+  chọn → wizard cảnh báo trước khi
+  bắt đầu; Tailscale vẫn join; không
+  kẹt bước nào.
+- T4: TẮT tuỳ chọn → hành vi y hệt
+  bản hiện tại (hồi quy).
+- T5: Auth key SAI/hết hạn → cài vẫn
+  hoàn tất về desktop; lỗi nằm trong
+  log + ReentryReport.txt trên ổ
+  Data; script + key vẫn tự xoá.
+- T6: Kiểm tra rò rỉ: tìm mật khẩu
+  admin + auth key trong install-*.log,
+  stage.json, báo cáo → phải KHÔNG có.
+
+MỚI TRONG v0.7.29 — ĐÓNG GÓI 1 FILE EXE + QR (bản phát hành từ máy PC)
+--------------------------------------------------------------------
+Đóng gói dạng single-exe; wizard thêm
+module QR + Wi-Fi; tab Thông báo có 4
+nút QR. (Bản này do anh build và phát
+hành thẳng từ PC ngày 2026-11-30.)
+
+MỚI TRONG v0.7.28 — CHẶN SỚM CA ĐĨA KHÔNG CÓ EFI + CỬA SỔ MODULE WINPE GỌN ĐẸP LẠI (NHÁNH THỬ NGHIỆM)
+----------------------------------------------------------------------------------------------------
+1) TIỀN KIỂM EFI — hết cảnh "bung ảnh
+xong 100% mới chết ở bcdboot":
+Ca thực địa 2026-11-26: cài theo phân
+vùng vào đĩa GPT chỉ có 1 phân vùng
+thường, không có phân vùng EFI System
+— DISM bung ảnh xong mới thất bại ở
+bước tạo boot. Từ bản này, cả module
+WinPE lẫn wizard (chế độ Giữ nguyên
+phân vùng + máy UEFI) đều kiểm tra
+NGAY từ đầu: đĩa đích là GPT mà không
+có phân vùng EFI System thì dừng bằng
+hộp thoại nói rõ lý do + cách xử lý
+(chọn dòng TOÀN BỘ Ổ ĐĨA để xoá &
+chia lại từ đầu — tool tự tạo EFI —
+hoặc chọn đĩa đã có EFI). Chưa format,
+chưa bung ảnh, không mất thời gian.
+
+2) Cửa sổ module Cài Đặt Win = WinPE
+làm lại bố cục: thu về 1000×760 (vừa
+màn hình 1024×768 của WinPE, bản cũ
+1060×940 tràn mép), năm khung nhóm có
+tiêu đề rõ: Nguồn cài đặt / Phiên bản
+/ Ổ đĩa đích / Thông tin thiết lập /
+Tiến trình và nhật ký. Các trường Tên
+máy, Tài khoản admin, Mật khẩu, Nhập
+lại mật khẩu nay thẳng cột, có nhãn
+rõ từng trường. Nút BẮT ĐẦU CÀI ĐẶT
+nằm ở hàng nút dưới cùng bên phải.
+Chỉ thay bố cục — cách cài, các chốt
+an toàn (đối chiếu serial, gõ serial
+xác nhận khi format/wipe) giữ nguyên.
+
+CA TEST ƯU TIÊN CỦA BẢN NÀY:
+- Mở module WinPE, chọn đích là một
+  phân vùng trên đĩa GPT KHÔNG có
+  phân vùng EFI → phải bị chặn ngay
+  bằng hộp thoại tiền kiểm EFI, chưa
+  hề format/bung ảnh.
+- Mở module trên màn hình 1024×768 →
+  cửa sổ nằm trọn trong màn hình, đủ
+  năm nhóm.
+- Ca Core + WIPE + thông báo của
+  v0.7.27 vẫn là ca test đang chờ:
+  chạy 1 ca cài thật với thông báo
+  BẬT, kỳ vọng tin BẮT ĐẦU lúc staging
+  xong và tin CÀI XONG qua Zalo relay.
+
+MỚI TRONG v0.7.27 — THÔNG BÁO TRẠNG THÁI CÀI WIN QUA TELEGRAM / ZALO (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Wizard có thêm tab "Thông báo": bật thông
+báo là kỹ thuật viên nhận được tin trạng
+thái ca cài ngay trên điện thoại, khỏi
+ngồi canh máy. Hai kênh, đều là hạ tầng
+của chính bạn:
+
+- Telegram: bot Telegram của chính bạn
+  (tạo qua @BotFather). Nhắn trước 1 tin
+  bất kỳ cho bot rồi bấm "Lấy Chat ID",
+  wizard tự điền Chat ID kèm tên người
+  gửi. Có nút "Gửi thử Telegram" để
+  kiểm tra ngay.
+- Zalo: qua relay Golden Farm chạy trên
+  server của bạn (bot Zalo sẵn có). Điền
+  Relay URL + Relay Secret (lấy từ file
+  bàn giao riêng của relay) rồi bấm
+  "Gửi thử Zalo".
+
+Bấm "Lưu cấu hình thông báo" để ghi vào
+settings.json. Khi cài thật: wizard gửi
+tin BẮT ĐẦU lúc staging xong qua cả hai
+kênh đã cấu hình; engine trong WinPE
+gửi tin CÀI XONG / LỖI qua relay Zalo
+bằng một token dùng một lần mà wizard
+xin sẵn lúc staging (secret dài hạn
+không vào stage.json) — máy đang cài
+phải với tới được địa chỉ relay (cùng
+LAN / Tailscale) thì tin kết thúc mới
+đi được. Nội dung tin chỉ gồm trạng
+thái + tên máy + thời gian, không gửi
+bất kỳ thông tin đăng nhập nào. Gửi tin
+thất bại chỉ ghi cảnh báo trong log,
+không ảnh hưởng ca cài.
+
+Cách test bản này:
+1. Tab Thông báo → điền Relay URL +
+   Relay Secret → bấm "Gửi thử Zalo" →
+   kỳ vọng nhận được tin thử trong Zalo.
+2. Điền Bot Token Telegram → nhắn 1 tin
+   cho bot → bấm "Lấy Chat ID" → bấm
+   "Gửi thử Telegram" → kỳ vọng nhận
+   được tin thử trong Telegram.
+3. Tick Bật thông báo → "Lưu cấu hình
+   thông báo" → chạy 1 ca cài thật → kỳ
+   vọng: tin BẮT ĐẦU ở cả hai kênh lúc
+   staging xong, tin CÀI XONG qua Zalo
+   sau khi engine cài xong. Tin xong/lỗi
+   chỉ đi qua relay. Nếu thiếu tin, gửi
+   lại log install-*.log + winpe-*.log
+   để đối chiếu (tìm dòng "thông báo").
+
+MỚI TRONG v0.7.26 — CORE VÀO THẲNG DESKTOP: DỌN CỜ ĐỔI MẬT KHẨU (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Bản v0.7.25 đã cài thành công ảnh Tiny11 Core
+nhưng lần đăng nhập đầu vẫn dừng ở màn hình
+"The user's password must be changed before
+signing in" — phải bấm OK và để trống ba ô mật
+khẩu mới vào được desktop.
+
+Bản này khôi phục cơ chế của v0.7.21: với hồ
+sơ CORE, sau khi bung ảnh tool ghi thêm file
+SetupComplete.cmd tối thiểu (một lệnh
+"net user <tài khoản> /logonpasswordchg:no")
+vào Windows\Setup\Scripts của bản Windows
+mới. Windows tự chạy file này ở cuối pha
+setup, trước lần đăng nhập đầu, nên cờ đổi
+mật khẩu được dọn sẵn và máy vào thẳng
+desktop. Cơ chế này an toàn: lỗi 0xEF đã chốt
+là do entry boot của bcdboot (đã sửa ở
+v0.7.25), không phải do SetupComplete. Hồ sơ
+STANDARD không thay đổi.
+
+Cách test bản này: cài như ca trước (nút Core
+BẬT, WIPE DISK, ảnh Tiny11 Core). Kỳ vọng máy
+vào THẲNG desktop, không dừng ở màn hình đổi
+mật khẩu. Log engine sẽ có dòng "[Cơ chế] Hồ
+sơ CORE (v0.7.26): đã ghi SetupComplete.cmd
+tối thiểu ...". Nếu vẫn dừng, gửi lại ảnh màn
+hình + log winpe-*.log để đối chiếu.
+
+MỚI TRONG v0.7.25 — SỬA LỖI 0xEF: CHUẨN HOÁ ENTRY BOOT SAU BCDBOOT (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Đã chốt được thủ phạm lỗi CRITICAL_PROCESS_DIED
+(0xEF) ở lần boot đầu khi cài ảnh rút gọn Tiny11
+Core: entry boot do bcdboot tạo ra. Đối chiếu
+bcdedit cho thấy entry của bcdboot mang path
+"\\Windows\system32\winload.efi" và systemroot
+"\\Windows" (hai dấu gạch chéo ở đầu — do
+BCD-Template trong ảnh rút gọn đã bị sửa), trong
+khi entry chuẩn của WinNTSetup là
+"\Windows\system32\winload.efi" và "\Windows".
+Cùng một bản Windows: entry WinNTSetup boot lên
+desktop, entry bcdboot thì màn hình xanh.
+
+Từ bản này, ngay sau khi bcdboot chạy xong, tool
+tự đặt lại hai giá trị trên về dạng chuẩn (ở cả
+engine WinPEInstall lẫn module Cài Đặt Win=WinPE,
+mọi chế độ cài). Log cài đặt sẽ có dòng
+"[Cơ chế] ... TRƯỚC chuẩn hoá" và "Đã chuẩn hoá
+entry boot (v0.7.25)" để đối chiếu.
+
+Cách test bản này: cài như ca trước (nút Core
+đang BẬT sẵn nhờ settings đã lưu, chế độ WIPE
+DISK, ảnh Tiny11 Core). Kỳ vọng máy boot thẳng
+qua OOBE vào desktop bằng tài khoản đã đặt. Nếu
+vẫn lỗi, gửi lại file log winpe-*.log trong thư
+mục QSU-Logs trên ổ DATA để đối chiếu.
+
+MỚI TRONG v0.7.24 — NÚT CORE TỪ NAY TỰ NHỚ + LOG GHI RÕ HỒ SƠ (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Quan trọng — đọc trước khi test tiếp: log cài đặt của
+hai ca test bản .21 và .22 (anh gửi ngày 2026-11-20)
+cho thấy cả hai ca đều chạy HỒ SƠ CHUẨN, không phải hồ
+sơ Core: trong WinPE vẫn chép autounattend đầy đủ, vẫn
+chuẩn bị tự cài ứng dụng, vẫn thử inject driver sao
+lưu — vì nút "Ảnh rút gọn (Tiny11 Core)" ở tab Tuỳ
+chọn đang ở trạng thái TẮT trong các ca đó (nút mặc
+định TẮT và không lưu trạng thái). Máy vì thế vẫn lỗi
+0xEF như hồ sơ chuẩn. Hồ sơ Core thực ra CHƯA TỪNG
+được chạy thật trên máy test.
+
+Bản này sửa đúng điểm đó:
+- Nút Core từ nay NHỚ trạng thái: bật BẬT một lần,
+  các lần mở wizard sau vẫn BẬT (lưu trong
+  settings.json cạnh wizard, khoá defaultCoreProfile).
+- Log ghi rõ hồ sơ ngay đầu ca: file log của wizard,
+  của engine trong WinPE và của module đều có dòng
+  "[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE ..." hoặc
+  "STANDARD ...". Mở log là biết ca chạy đi hồ sơ nào.
+
+Cách test bản này: mở wizard → tab "Tuỳ chọn cài đặt"
+→ kiểm tra nút "Ảnh rút gọn (Tiny11 Core)" đang hiện
+BẬT (nếu hiện TẮT thì bấm một lần cho thành BẬT) →
+cài như thường (nên dùng WIPE DISK). Xong gửi lại cả
+hai file log mới nhất trong QSU-Logs (install-*.log
+và winpe-*.log) để đối chiếu dòng HỒ SƠ TRIỂN KHAI.
+
+Nội dung hồ sơ Core giữ nguyên như v0.7.23 (bên dưới).
+
+MỚI TRONG v0.7.23 — HỒ SƠ CORE TỰ ĐỘNG LẠI: UNATTEND CHỈ PHA OOBE (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Bản v0.7.22 (hồ sơ CORE thuần WinNTSetup) test thực địa
+ngày 2026-11-20 đã BOOT QUA ĐƯỢC vòng 0xEF — nhưng phải
+ngồi bấm OOBE và nhập tên thủ công. Bản này giữ nguyên
+công thức đó (không inject driver, không WinRE, không
+agent) và thêm lại đúng một thứ: autounattend.xml CHỈ
+chứa pha oobeSystem, để ca cài tự chạy qua màn hình
+thiết lập, tự tạo tài khoản và AutoLogon — cài TỰ ĐỘNG
+như tiêu chí của tool.
+
+Khi cài ảnh rút gọn (Tiny11 Core), BẬT hồ sơ CORE:
+- Wizard: tab "Tuỳ chọn cài đặt", bấm nút "Ảnh rút gọn
+  (Tiny11 Core)" cho hiện BẬT; điền sẵn tên tài khoản /
+  mật khẩu như thường.
+- Module Cài Đặt Win=WinPE: tick ô "Ảnh rút gọn
+  (Tiny11 Core)..." — tick CORE là tool tự sinh unattend
+  chỉ-OOBE từ các ô tài khoản, không cần tick thêm ô
+  "Tự thiết lập Windows".
+
+Đánh đổi cần biết:
+- Tên máy để Windows tự sinh (DESKTOP-xxxxxxx) và múi
+  giờ theo mặc định của ảnh — hai thiết lập này chỉ nằm
+  ở pha specialize mà hồ sơ CORE bỏ hẳn; cần thì đổi
+  sau trong Windows mới.
+- Nếu lần đăng nhập đầu dừng ở màn hình "đổi mật khẩu"
+  (ảnh đặt cờ bắt đổi mật khẩu cho tài khoản tạo từ
+  unattend), cứ để trống cả ba ô rồi Enter là vào được
+  desktop — và báo lại để bản sau xử lý nốt điểm này.
+- Vẫn không tự cài ứng dụng sau đăng nhập ở hồ sơ CORE.
+
+Ca test kỳ vọng: cài với CORE BẬT — máy qua 0xEF và tự
+chạy thẳng qua OOBE vào desktop, không phải nhập tên.
+Log cài đặt có các dòng "[Cơ chế] Hồ sơ CORE (v0.7.23)".
+
+MỚI TRONG v0.7.22 — HỒ SƠ CORE = ĐÚNG CÔNG THỨC WINNTSETUP + LAYOUT CHIA ĐĨA MỚI (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Bản v0.7.21 (hồ sơ CORE kiểu unattend rút gọn) test thực
+địa ngày 2026-11-20 VẪN bị vòng 0xEF. Bản này định nghĩa
+lại hồ sơ CORE thành bản sao đúng công thức cài tay đã
+kiểm chứng boot tốt (MiniTool chia phân vùng + WinNTSetup
+bung ảnh, không unattend, không nạp driver):
+
+Khi cài ảnh rút gọn (Tiny11 Core), BẬT hồ sơ CORE:
+- Wizard: tab "Tuỳ chọn cài đặt", bấm nút "Ảnh rút gọn
+  (Tiny11 Core)" cho hiện BẬT trước khi bắt đầu cài.
+- Module Cài Đặt Win=WinPE: tick ô "Ảnh rút gọn
+  (Tiny11 Core)..." — ô này từ bản này ĐỘC LẬP, không cần
+  tick "Tự thiết lập Windows" nữa (đã tick CORE thì
+  unattend bị bỏ qua hoàn toàn).
+
+Hồ sơ CORE ở bản này:
+- KHÔNG unattend: wizard không sinh autounattend.xml,
+  engine/module không chép unattend vào Windows mới —
+  máy vào OOBE gốc của ảnh, tự tạo tài khoản như cài tay.
+- KHÔNG inject driver (kể cả bản sao lưu driver của
+  Windows cũ), KHÔNG chép WinRE vào phân vùng Recovery,
+  KHÔNG agent hậu cài / SetupComplete.cmd.
+- Engine chỉ làm: chia phân vùng (nếu chọn xoá/chia
+  lại), bung ảnh, chốt boot — đúng phần WinNTSetup làm.
+
+LAYOUT CHIA ĐĨA MỚI (áp dụng mọi hồ sơ, chế độ WIPE
+DISK và REBUILD trên đĩa GPT): EFI 260MB -> MSR 500MB
+-> Recovery 1024MB -> Windows (phần còn lại) — khớp
+công thức chia tay; Recovery cũ 600MB không đủ chỗ
+chép Winre.wim (đã gặp lỗi hết đĩa ngày 2026-11-19).
+Đĩa MBR: Recovery cũng tăng 600MB -> 1024MB.
+
+Đánh đổi của hồ sơ CORE: không tài khoản tạo sẵn /
+AutoLogon, không tự cài ứng dụng sau đăng nhập.
+Ca test kỳ vọng: cài ảnh Tiny11 Core với CORE BẬT —
+máy hết vòng 0xEF và vào màn hình thiết lập đầu (OOBE)
+của ảnh. Log cài đặt có các dòng "[Cơ chế] Hồ sơ CORE
+(v0.7.22)" để đối chiếu.
+
+MỚI TRONG v0.7.21 — HỒ SƠ CORE CHO ẢNH RÚT GỌN (TINY11 CORE): CÀI TỐI THIỂU ĐỂ THOÁT VÒNG LỖI 0xEF (NHÁNH THỬ NGHIỆM)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Bản này nằm trên nhánh riêng "tiny11-core-profile" (bản
+v0.7.20 trên nhánh chính giữ nguyên làm đường lui). Nó xử
+lý ca thực địa: ảnh Windows rút gọn kiểu Tiny11 Core (chế
+từ ISO gốc Microsoft) cài bằng tool tự bị boot vòng lỗi
+CRITICAL_PROCESS_DIED (0xEF) ở lần khởi động đầu, trong
+khi cài tay tối thiểu kiểu WinNTSetup thì lên bình thường.
+
+Khi cài ảnh loại này, BẬT hồ sơ CORE:
+- Wizard Cài Đặt Win Tự Động: ở tab "Tuỳ chọn cài đặt",
+  bấm nút "Ảnh rút gọn (Tiny11 Core)" cho hiện BẬT trước
+  khi bắt đầu cài.
+- Module Cài Đặt Win=WinPE (khi cài thẳng trong WinPE):
+  tick thêm ô "Ảnh rút gọn (Tiny11 Core)..." ở cụm cài đặt
+  (vẫn phải tick "Tự thiết lập Windows" như thường).
+
+Hồ sơ CORE khác hồ sơ thường ở đúng phần cấu hình sau khi
+bung ảnh:
+- autounattend.xml KHÔNG còn khối FirstLogonCommands
+  (không lệnh nào chạy ở phiên đăng nhập đầu).
+- Tool KHÔNG chuẩn bị agent hậu cài trong Windows mới;
+  thay vào đó ghi Windows\Setup\Scripts\SetupComplete.cmd
+  chứa một lệnh net user dọn cờ "phải đổi mật khẩu ở lần
+  đăng nhập đầu" — Windows chạy file này bằng quyền SYSTEM
+  ở cuối pha setup, trước lần đăng nhập đầu, nên
+  AutoLogon vẫn vào thẳng desktop Admin.
+- Đánh đổi: không tự cài UltraViewer/Chrome/7-Zip sau
+  đăng nhập, không đặt sẵn "mật khẩu không hết hạn".
+
+Mọi cơ chế an toàn về ổ đĩa, phân vùng, boot giữ nguyên.
+Ca test kỳ vọng: cài ảnh Tiny11 Core với hồ sơ CORE BẬT —
+máy hết vòng 0xEF, vào thẳng desktop Admin. Log cài đặt
+sẽ có dòng "[Cơ chế] Hồ sơ CORE (v0.7.21)" để đối chiếu.
+
+MỚI TRONG v0.7.20 — CHUẨN HOÁ GIAO DIỆN TOÀN BỘ (CHỈ LỚP TRÌNH BÀY, HÀNH VI KHÔNG ĐỔI)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Bản này không thêm tính năng và không đổi bất kỳ luồng
+công việc, cổng an toàn hay nội dung chữ nào — chỉ làm
+cho launcher, mọi module và icon theo ĐÚNG MỘT CHUẨN
+trình bày, định nghĩa trong docs/chuan_giao_dien.md và
+hiện thực trong thư viện chung qsu_common::ui:
+
+- Font: một thang Segoe UI duy nhất cho mọi cửa sổ
+  (tiêu đề 21 đậm, mục 17 đậm, nội dung 15, chú thích
+  14, nút 15 đậm) + Consolas cho ô log kỹ thuật — thay
+  cho 10 bản khai báo sao chép tay trước đây.
+- Header mọi module giống hệt nhau: tiêu đề + phụ đề
+  một dòng ở cùng một vị trí; mỗi cửa sổ có đúng MỘT
+  nút hành động chính mang viền đậm mặc định của
+  Windows (Backup, Tắt BitLocker, Xuất hồ sơ, Dọn
+  rác, Bật cập nhật tự động, Áp dụng mục đã tick,
+  BẮT ĐẦU CÀI ĐẶT...) — các hộp xác nhận an toàn vẫn
+  hiện như cũ trước khi thực thi.
+- Icon: MỌI cửa sổ có cùng icon ứng dụng trên thanh
+  tiêu đề/taskbar; launcher đủ icon cho CẢ 32 nút
+  (trước đây chỉ 9 nút có) — một ngôn ngữ hình duy
+  nhất: glyph nét mảnh màu thép xanh, không chữ.
+- Launcher: lưới nút căn theo một công thức thống
+  nhất (không còn lệch vài pixel sau khi gõ tìm
+  kiếm), ô tìm kiếm và nút danh mục về chiều cao
+  chuẩn 28/32.
+- Ô log của Dọn Rác chuyển sang font Consolas dễ đọc
+  lệnh/đường dẫn (Quản Lý Update, Tuỳ Chỉnh Windows,
+  module WinPE vốn đã dùng font này).
+- Hàng nút hành động trong Quản Lý Update, Backup
+  Driver, Tuỳ Chỉnh Windows đồng đều một chiều cao;
+  cột nội dung của Tắt BitLocker và Sao Lưu Wifi
+  thẳng lề với header.
+- Giữ nguyên theo thiết kế đã duyệt: màn hình tiến
+  trình toàn màn hình trong WinPE (tông xanh) và
+  header riêng của wizard (khung tab của nó bắt đầu
+  cao hơn các module khác).
+
+CA TEST ƯU TIÊN của bản này (kiểm mắt + hồi quy):
+1. Mở launcher: đủ 32 nút có icon, gõ tìm kiếm thấy
+   lưới không nhảy vị trí; mở từng module thấy icon
+   trên thanh tiêu đề, header và font đồng nhất.
+2. Lặp lại ca cài theo phân vùng của v0.7.19 bằng
+   module WinPE (chọn ISO bằng trình duyệt tích hợp
+   -> cài lên C: -> bcdboot tự qua -> vào thẳng
+   desktop): mọi bước phải chạy Y HỆT v0.7.19, chỉ
+   khác diện mạo cửa sổ.
+
+MỚI TRONG v0.7.19 — SỬA 4 LỖI THỰC ĐỊA CỦA BUỔI TEST 2026-11-18: CHỐT BOOT, MOUNT ISO, CHỌN FILE/NÚT KẸT, CỜ ĐỔI MẬT KHẨU (MODULE WINPE + ENGINE + WIZARD)
+------------------------------------------------------------------------------------------------------------------------------------------------
+Toàn bộ bản này sinh ra từ MỘT buổi test thực địa
+2026-11-18 trên DESKTOP-704R89L (WinPE USB BHT/Anhdv,
+cài ISO gốc Microsoft theo phân vùng lên ổ C:). Bốn lỗi
+đã gặp tại trận và đã sửa:
+
+1. BCDBOOT THẤT BẠI SAU KHI BUNG ẢNH 100% (lỗi nặng
+   nhất): module bung ảnh xong nhưng bước tạo boot báo
+   lỗi chung chung, kỹ thuật viên phải tự gán ký tự cho
+   phân vùng EFI rồi chạy bcdboot bằng tay mới boot
+   được. Nguyên nhân: bước boot cũ tìm phân vùng EFI
+   bằng cách quét các ổ ĐÃ CÓ ký tự ổ để tìm thư mục
+   \EFI ở gốc, không thấy thì mountvol /s — phân vùng
+   EFI của SSD hôm đó KHÔNG có ký tự ổ nên không tìm
+   thấy; máy lại có hai phân vùng EFI (mỗi đĩa một cái)
+   nên cách cũ còn có thể trỏ nhầm đĩa.
+   Nay: bước chốt boot (cả module WinPE lẫn engine của
+   luồng wizard ở chế độ preserve) dùng chung một hàm
+   mới — tìm phân vùng boot TRÊN CÙNG ĐĨA với phân vùng
+   Windows theo loại phân vùng (GPT: EFI System; MBR:
+   System Reserved đang active), thiếu ký tự thì TỰ GÁN
+   như cơ chế tự chữa của v0.7.16, chạy bcdboot rồi
+   KIỂM CHỨNG file boot thật (bootmgfw.efi + BCD) mới
+   tính là xong, thử lại một lần nếu chưa đạt; lỗi thì
+   hộp thoại mang theo NGUYÊN VĂN output của bcdboot
+   để đọc đúng lý do. Chế độ wipe/rebuild giữ nguyên
+   đường chốt boot như trước.
+
+2. ISO KHÔNG MOUNT ĐƯỢC TRONG WINPE (không có
+   PowerShell): bản cũ báo ngõ cụt "WinPE này không có
+   PowerShell/cmdlet Storage nên không mount được
+   ISO". Nay module mount ISO bằng VirtDisk API gốc
+   của Windows: chọn file .iso là module tự mount và
+   đọc được danh sách phiên bản ngay trong WinPE BHT.
+   Nếu chính VirtDisk cũng không gắn được, thông báo
+   hướng dẫn mount sẵn ISO bằng công cụ của WinPE rồi
+   chọn/gõ thẳng file sources\install.wim (đúng đường
+   đã cứu buổi test).
+
+3. "CHỌN FILE..." KHÔNG MỞ ĐƯỢC CỬA SỔ NÀO + NÚT
+   "NẠP NGUỒN" BỊ KHOÁ CỨNG SAU MỘT LẦN NẠP LỖI:
+   hộp thoại file của Windows không hoạt động trong
+   WinPE này (bấm không hiện gì), và trạng thái bận
+   của luồng nền từng không được nhả sau một lần nạp
+   lỗi nên phải đóng mở lại module ("Không cho bấm
+   nạp"). Nay:
+   - "Chọn file..." mở TRÌNH DUYỆT FILE TÍCH HỢP của
+     module: danh sách mọi ổ đĩa ở trên, duyệt thư
+     mục, chỉ hiện file .iso/.wim/.esd/.swm với TÊN
+     ĐẦY ĐỦ; nhấp đúp vào file (hoặc đánh dấu rồi bấm
+     nút Chọn) là nạp luôn. Nút "Duyệt..." chọn thư
+     mục driver cũng dùng trình duyệt này (chế độ
+     chọn thư mục).
+   - Ô gõ đường dẫn trực tiếp vẫn dùng như cũ.
+   - Sau MỌI lần nạp nguồn — thành công hay lỗi —
+     các nút đều bấm lại được ngay; nút chỉ khoá
+     trong lúc thao tác thật sự đang chạy.
+
+4. VÀO WINDOWS MỚI BỊ CHẶN Ở MÀN HÌNH ĐỔI MẬT KHẨU:
+   ca cài ISO gốc chạy xong, boot lên nhưng dừng ở
+   màn hình bắt đổi mật khẩu (User name / Old
+   password / New password) thay vì AutoLogon vào
+   thẳng desktop: tài khoản admin do Setup tạo từ
+   autounattend mang cờ "phải đổi mật khẩu ở lần
+   đăng nhập đầu tiên". Nay autounattend (cả wizard
+   lẫn module WinPE sinh) mang hai lệnh chạy ở lần
+   đăng nhập đầu để dọn cờ đó và đặt mật khẩu không
+   hết hạn — áp dụng CẢ khi mật khẩu để trống lẫn
+   khi có đặt. Kỳ vọng: cài xong máy tự vào desktop.
+
+CA TEST ƯU TIÊN của bản này (lặp lại đúng buổi test
+2026-11-18 trên DESKTOP-704R89L, WinPE USB BHT):
+1. Mở module trong WinPE → bấm "Chọn file..." →
+   trình duyệt tích hợp phải MỞ ĐƯỢC; duyệt tới file
+   ISO gốc trên ổ dữ liệu, nhấp đúp → module TỰ
+   MOUNT ISO (không PowerShell) và liệt kê đủ các
+   phiên bản (ISO Client có 11 phiên bản).
+2. Chọn Windows 11 Pro → đích C: (phân vùng Windows
+   trên SSD) → tick Format → BẮT ĐẦU CÀI ĐẶT. Kỳ
+   vọng: bung ảnh 100% → bước bcdboot TỰ QUA (không
+   cần chạy tay diskpart/bcdboot như lần trước) →
+   hiện "Cài đặt hoàn tất", nút Khởi động lại bật.
+3. Khởi động lại: Windows mới tự chạy qua "Getting
+   ready" rồi VÀO THẲNG DESKTOP bằng tài khoản Admin
+   — KHÔNG dừng ở màn hình đổi mật khẩu.
+4. Hồi quy nhanh: gõ một đường dẫn nguồn SAI rồi
+   Nạp nguồn (để nó lỗi), sau đó nạp lại nguồn đúng
+   — các nút phải bấm lại được ngay, không cần mở
+   lại module.
+Nếu bước 2 vẫn lỗi ở bcdboot: hộp thoại nay ghi rõ
+lý do kèm output của bcdboot — chụp hộp thoại đó
+kèm file winpe-manual-*.log mới nhất (trong thư mục
+QSU-Logs / cạnh nơi chứa nguồn) là đủ chẩn đoán.
+
+MỚI TRONG v0.7.18 — HIỂN THỊ TIẾN TRÌNH TRONG WINPE: SỬA CA "MÀN HÌNH ĐEN, TƯỞNG TREO, TẮT NGUỒN Ở 82%" (ENGINE THAY ĐỔI; WIZARD CHỈ ĐỔI CHỮ TÀI LIỆU)
+----------------------------------------------------------------------------------------------------------------
+Chuyện thực địa (log winpe-20261117-1852.log): ca cài trước
+engine chạy KHOẺ suốt buổi — tự gán ký tự cho phân vùng
+boot thành công (bản sửa v0.7.16), DISM bung ảnh tới 82% —
+nhưng màn hình WinPE không hiện bất cứ thứ gì: không cửa
+sổ, console của trình khởi động trống trơn. Người vận hành
+tưởng máy treo nên tắt nguồn giữa chừng. Lỗi duy nhất là
+engine không HIỂN THỊ tiến trình: trước đây nó chỉ ghi vào
+file log.
+
+Bản này engine có HAI bề mặt tiến trình:
+
+1. CONSOLE LÀ BỀ MẶT CHÍNH: toàn bộ dòng log nay in thẳng
+   ra console của trình khởi động (cửa sổ cmd vốn hiện rõ
+   suốt buổi), mỗi giai đoạn in một dòng riêng, và trong
+   lúc bung ảnh có dòng cập nhật liên tục ngay tại chỗ:
+   "Đang bung ảnh: <phiên bản> — NN%". Chỉ cần nhìn console
+   là biết engine đang ở bước nào, % bao nhiêu.
+2. MÀN HÌNH TIẾN TRÌNH TOÀN MÀN HÌNH (bề mặt phụ): nền
+   xanh dương phủ kín màn hình, tiêu đề "CÀI ĐẶT WINDOWS
+   TỰ ĐỘNG", dòng cảnh báo "Vui lòng KHÔNG tắt máy", thẻ
+   giữa hiện bước đang chạy + số % RẤT LỚN + thanh tiến
+   trình + đồng hồ "Thời gian: mm:ss" chạy từng giây. Đồng
+   hồ chạy = máy còn sống, kể cả khi DISM lâu không nhả %
+   mới. Thiết kế theo màn hình mẫu của tool gốc, mang
+   thương hiệu Utility Rebuild của bản này. Ngoài bước
+   bung ảnh, % là tiến độ tổng thể theo giai đoạn; trong
+   bước bung ảnh, % là phần trăm trực tiếp của DISM.
+
+KHI CÓ LỖI: engine KHÔNG tự thoát, KHÔNG tự khởi động lại
+nữa — nó đứng nguyên trong WinPE, giữ trên cả console lẫn
+màn hình tiến trình: bước đang dừng + nội dung lỗi + đường
+dẫn file log. Đọc/chụp lại màn hình đó rồi tắt máy bằng
+nút nguồn. Chỉ khi cài xong engine mới tự khởi động lại
+vào Windows mới như trước.
+
+CA TEST ƯU TIÊN của bản này:
+1. LẶP LẠI CA WIPE TRÊN DESKTOP-704R89L (ISO mod, chế độ
+   xoá toàn bộ ổ đĩa, ổ SSD đích) — chính ca đã dừng ở 82%
+   lần trước. Kỳ vọng:
+   - Ngay khi WinPE lên, màn hình tiến trình toàn màn hình
+     xuất hiện và Ở ĐÓ SUỐT ca cài; đồng hồ thời gian chạy
+     từng giây.
+   - Tới bước bung ảnh, số % lớn leo TRỰC TIẾP theo DISM
+     (và console phía sau cũng có dòng "Đang bung ảnh: ...
+     — NN%" cập nhật liên tục).
+   - Ca chạy hết: bung ảnh xong → cài driver → gắn boot →
+     chép WinRE → tự khởi động lại vào Windows mới (màn
+     hình thiết lập ban đầu).
+2. NẾU NÓ DỪNG Ở ĐÂU: ĐỪNG tắt máy ngay — chụp màn hình
+   lại. Màn hình tiến trình/console ghi đúng BƯỚC đang
+   dừng và LỖI; gửi ảnh đó kèm file winpe-*.log mới nhất
+   trong thư mục QSU-Logs trên ổ Data.
+
+MỚI TRONG v0.7.17 — MOUNT ISO BA LỚP: SỬA CA "ĐỌC ISO BÁO (output: ) RỖNG" TRÊN WINDOWS LITE + VÙNG XÁC NHẬN SERIAL DỄ DÙNG HƠN (CHỈ WIZARD THAY ĐỔI)
+----------------------------------------------------------------------------------------------------------------
+Triệu chứng thực địa 1 (trên DESKTOP-704R89L đang chạy bản
+Windows lite): chọn ISO gốc Win11_25H2_English_x64_v2.iso
+rồi bấm "Đọc ISO" thì hộp thoại báo "Mount-DiskImage không
+trả ký tự ổ đĩa (output: )" — output RỖNG, không một chữ
+lỗi, và việc đọc ISO bị huỷ. Nguyên nhân: các bản trước chỉ
+mount ISO bằng đúng một lệnh PowerShell Mount-DiskImage và
+chỉ nhìn vào output của nó; trên bản Windows lite, tầng
+cmdlet Storage không mount được nhưng lỗi bị nuốt mất (mã
+thoát vẫn 0, không chữ nào lọt ra) nên wizard không có gì
+để báo.
+
+Cách sửa của bản này (chỉ trong wizard Cài Đặt Win Tự Động)
+— mount ISO nay có BA LỚP, lớp sau cứu lớp trước:
+1. DÙNG LẠI: ISO đã gắn sẵn (lần đọc trước, mount bằng
+   Explorer...) thì dùng luôn ký tự ổ, không mount lại.
+2. POWERSHELL ĐẦY ĐỦ LỖI: vẫn dùng Mount-DiskImage nhưng
+   lỗi được ép thành lỗi dừng — nếu mount hỏng, hộp thoại
+   hiện NGUYÊN VĂN lỗi của PowerShell kèm mã thoát, không
+   còn thông báo rỗng.
+3. VIRT DISK API: nếu tầng PowerShell/cmdlet vẫn không
+   mount được, wizard mount thẳng bằng API gốc của Windows
+   (mở ảnh ISO đọc-chỉ-đọc, tự dò ký tự ổ DVD mới xuất
+   hiện) — không phụ thuộc PowerShell nữa.
+Gỡ mount vẫn ở đúng các điểm như trước và đối xứng theo cơ
+chế đã mount. Nếu cả ba lớp cùng hỏng (ví dụ file ISO
+hỏng), hộp thoại liệt kê lỗi của từng cơ chế để biết lý do
+thật. Các bước sau khi mount (đọc phiên bản, chép sources,
+dò WinPE, inject, đóng gói WIM một ảnh, đăng ký BCD) và
+toàn bộ engine giữ nguyên như v0.7.16.
+
+Triệu chứng thực địa 2 (vùng xác nhận serial khi xoá đĩa /
+cài lại phân vùng hệ thống): dòng định danh đĩa trong ô
+chọn bị CẮT mất phần serial — không thấy serial đĩa đích
+để gõ xác nhận; gõ xong cũng không biết đã khớp hay chưa
+cho tới khi bấm TIẾN HÀNH mới bị chặn. Bản này sửa:
+- Ngay trên ô nhập serial có dòng định danh ĐẦY ĐỦ của đĩa
+  đang chọn: "Đĩa đích: Đĩa 1 — <model> — <dung lượng> —
+  serial <serial>", đổi theo đĩa chọn.
+- Cạnh ô nhập có phản hồi TRỰC TIẾP theo từng ký tự gõ:
+  "✓ Đã khớp serial đĩa đích" / "✗ Chưa khớp serial đĩa
+  đích" (so khớp không phân biệt hoa thường, đúng như chốt
+  kiểm tra khi bấm TIẾN HÀNH — chốt đó giữ nguyên).
+- Ô nhập serial hiện chữ thật (không che) để đối chiếu
+  bằng mắt; danh sách đĩa xổ xuống được nới rộng để thấy
+  trọn dòng định danh kèm serial.
+
+CA TEST ƯU TIÊN của bản này:
+1. ĐỌC LẠI ĐÚNG ISO ĐÃ LỖI TRÊN DESKTOP-704R89L: chọn
+   E:\ISO\Win11_25H2_English_x64_v2.iso → bấm "Đọc ISO".
+   Kết quả mong đợi: wizard mount được ISO (bằng một trong
+   ba lớp) và LIỆT KÊ ĐƯỢC CÁC PHIÊN BẢN Windows trong ISO.
+   Nếu vẫn lỗi, hộp thoại phải hiện lỗi THẬT (lỗi
+   PowerShell nguyên văn hoặc mã lỗi Windows của VirtDisk)
+   thay vì "(output: )" rỗng — chụp lại hộp thoại đó.
+2. HỒI QUY: đọc lại ISO mod Windows11-Pro-HDD4G như các
+   lần trước → phải đọc được phiên bản như cũ.
+3. VÙNG XÁC NHẬN SERIAL: vào Cài mới → thử cả hai chế độ
+   "Xoá toàn bộ ổ đĩa" và "Cài lại phân vùng hệ thống" →
+   kiểm tra: dòng "Đĩa đích: ..." hiện đủ serial và đổi
+   theo đĩa chọn; gõ serial sai thì cạnh ô hiện "✗ Chưa
+   khớp", gõ đúng (không cần đúng hoa thường) thì hiện
+   "✓ Đã khớp serial đĩa đích".
+
+MỚI TRONG v0.7.16 — ENGINE TỰ GÁN KÝ TỰ Ổ CHO PHÂN VÙNG BOOT: SỬA CA "WIPE XONG, EFI KHÔNG CÓ KÝ TỰ, CÀI ĐẶT BỊ HUỶ" (ENGINE THAY ĐỔI; WIZARD CHỈ ĐỔI CHỮ TÀI LIỆU)
+----------------------------------------------------------------------------------------------------------------
+Triệu chứng thực địa (chạy v0.7.15 ngày 17/11/2026 trên
+DESKTOP-704R89L, ISO mod, chế độ xoá toàn bộ ổ đĩa): bản sửa
+đóng gói WIM một ảnh của v0.7.15 ĐÃ CÓ TÁC DỤNG — WinPE boot
+đúng vào engine của tool, engine chạy script xoá đĩa và
+DiskPart báo thành công mọi bước, kể cả "gán ký tự S" cho
+phân vùng EFI. Nhưng khi engine liệt kê lại đĩa sau wipe,
+phân vùng EFI "SYSTEM" lại KHÔNG có ký tự ổ (phân vùng
+Windows và Recovery thì có), và bước xác minh cũ đòi phân
+vùng boot phải có ký tự nên HUỶ TOÀN BỘ ca cài — ngay sau
+khi đĩa đã bị xoá trắng và trước khi bung ảnh. Kết quả:
+máy không còn Windows cũ, chưa có Windows mới, không boot
+được gì (log winpe-20261117-1811.log, dòng 65–70).
+
+Cách sửa của bản này (trong engine WinPEInstall, áp dụng
+cho cả chế độ WIPE và REBUILD): sau khi chia đĩa xong, nếu
+phân vùng boot có mặt trong layout mới nhưng thiếu ký tự
+ổ dùng được, engine TỰ GÁN ký tự cho nó (ưu tiên S như
+script chia đĩa đã định; gán bằng script diskpart phụ, dự
+phòng bằng gán điểm mount trực tiếp lên volume) rồi KIỂM
+CHỨNG BẰNG CÁCH TRUY CẬP THẬT vào đường dẫn gốc của ký tự
+đó — truy cập được mới tính là xong, thử lại tối đa 2 lần.
+Chỉ khi phân vùng boot vắng mặt hẳn trong layout mới,
+hoặc tự gán + truy cập thử đều thất bại, engine mới dừng
+như trước. Log WinPE sẽ có các dòng "Phân vùng boot khớp
+trên đĩa ...", "tự gán ký tự ... — lần thử ..." và "✓ tự
+gán ký tự thành công: phân vùng boot = S:". Wizard chỉ đổi
+nội dung tab Tài liệu (mục 7) cho khớp cơ chế mới; logic
+staging giữ nguyên như v0.7.15.
+
+CA TEST ƯU TIÊN của bản này:
+1. LẶP LẠI KỊCH BẢN WIPE TRÊN DESKTOP-704R89L: ISO mod
+   Windows11-Pro-HDD4G, Cài mới → Xoá toàn bộ ổ đĩa (SSD)
+   → gõ serial → Yes. Kết quả mong đợi: WinPE vào engine;
+   engine xoá + chia lại đĩa; nếu phân vùng EFI lại thiếu
+   ký tự, log winpe-*.log phải có dòng TỰ GÁN KÝ TỰ thành
+   công thay vì dòng lỗi huỷ ca như bản trước; engine đi
+   tiếp qua bước phân vùng boot, bung ảnh (DISM
+   Apply-Image), inject driver, bcdboot, chép WinRE, rồi
+   máy tự khởi động lại VÀO WINDOWS MỚI (màn hình OOBE
+   chọn vùng/ngôn ngữ) — cài xong trọn vẹn một lần là đích
+   cuối của ca test này.
+2. Nếu ca 1 thành công: chạy thêm một ca REBUILD (cài lại
+   phân vùng hệ thống, giữ data) trên cùng máy để xác nhận
+   đường rebuild cũng qua được bước phân vùng boot.
+
+MỚI TRONG v0.7.15 — ĐÓNG GÓI LẠI WINPE THÀNH WIM MỘT ẢNH: SỬA CA "BOOT LÊN WINDOWS SETUP ĐÒI DRIVER" (CHỈ WIZARD THAY ĐỔI)
+----------------------------------------------------------------------------------------------------------------
+Triệu chứng thực địa (chạy v0.7.14 ngày 17/11/2026 trên
+DESKTOP-704R89L, ISO mod Windows11-Pro-HDD4G, chế độ xoá toàn
+bộ ổ đĩa): staging chạy hoàn hảo — log install-20261117-1746.log
+ghi rõ wizard chọn đúng index 1 "Microsoft Windows PE" theo tên
+(17:48:47), mount + inject engine xong (17:48:59), đăng ký BCD
+ramdisk một lần đúng công thức (17:49:19) — nhưng khi máy khởi
+động lại, màn hình hiện ra là WINDOWS SETUP đòi media driver,
+không phải giao diện engine cài đặt của tool.
+
+Nguyên nhân: file winpe.wim sau khi inject vẫn mang CẢ HAI ảnh
+của boot.wim gốc (index 1 = Windows PE, index 2 = Windows
+Setup) và header của nó KHÔNG chỉ định ảnh PE đã inject là ảnh
+boot (boot.wim của ISO mod không có "Boot Index", chi tiết index
+báo "WIM Bootable: No"). Tới lúc boot, winload nạp ảnh Setup
+thay vì ảnh PE chứa engine. (Đây cũng là lý do lần xuất lại của
+v0.7.7 ngày trước không cứu được: bản đó xuất nhầm ẢNH SETUP —
+khi ấy tool còn chọn index theo quy ước vị trí — chứ không
+phải ảnh PE.)
+
+Cách sửa của bản này (chỉ trong wizard Cài Đặt Win Tự Động):
+ngay sau khi inject WinPE xong và TRƯỚC khi đăng ký BCD, wizard
+ĐÓNG GÓI LẠI ảnh PE đã inject thành một WIM mới chỉ có đúng
+một ảnh: DISM /Export-Image /Bootable /Compress:Max xuất riêng
+index đã inject sang winpe_single.wim, xoá bản hai-ảnh, đổi
+tên bản một-ảnh thành winpe.wim. WIM một ảnh mang cờ boot thì
+winload chỉ có thể khởi động đúng engine của tool — cùng
+nguyên tắc đóng gói lại WinPE của tool gốc. Bước này chạy VÔ
+ĐIỀU KIỆN cho mọi ca cài mới (ISO mod hay ISO gốc). Log cài
+đặt sẽ có dòng lệnh export và dòng "Đã đóng gói lại WinPE:
+winpe.wim nay chỉ còn một ảnh (index ...)". Nếu chính lệnh
+export lỗi hoặc file đích rỗng, wizard dừng bằng thông báo đọc
+được TRƯỚC khi đăng ký BCD (máy chưa có mục boot mới nào).
+
+Lưu ý: đây là bước ĐÓNG GÓI, không phải cổng kiểm chứng quay
+lại — wizard vẫn KHÔNG đọc/phán cờ bootable từ output DISM
+(cổng của v0.7.7 vẫn gỡ hẳn như v0.7.11). Dòng log ở mốc hoàn
+tất chuẩn bị WinPE nay ghi: "Bỏ qua kiểm tra cờ bootable (theo
+yêu cầu) — không phán cờ boot bằng output DISM; WinPE đã
+inject được đóng gói lại thành WIM một ảnh bootable ở bước
+trên." Engine WinPEInstall và mọi module khác giữ nguyên như
+v0.7.14.
+
+CA TEST ƯU TIÊN của bản này:
+1. LẶP LẠI ĐÚNG KỊCH BẢN TRONG LOG 17:46: DESKTOP-704R89L,
+   ISO mod Windows11-Pro-HDD4G, Cài mới → Xoá toàn bộ ổ đĩa →
+   gõ serial → Yes. Kết quả mong đợi: staging có thêm bước
+   "Đóng gói lại WinPE (WIM một ảnh bootable)..." ở mốc 69%;
+   máy khởi động lại vào WINPE VỚI GIAO DIỆN ENGINE CỦA TOOL
+   (WinPEInstall tự chạy và bắt đầu cài) — TUYỆT ĐỐI KHÔNG
+   được hiện Windows Setup đòi driver như lần trước.
+2. ISO gốc Client (Windows11_Client_x64_en-us) trên cùng máy:
+   chạy một ca Cài mới (preserve hoặc wipe) → staging qua
+   bước đóng gói lại, reboot vào engine của tool như ca 1.
+
+MỚI TRONG v0.7.14 — SỬA 2 LỖI PHÁT HIỆN KHI RÀ SOÁT v0.7.13 (LOGIC CÀI ĐẶT KHÁC GIỮ NGUYÊN NHƯ v0.7.13)
+----------------------------------------------------------------------------------------------------------------
+1. Checkbox ở 4 module cũ nay hiện đúng: Tuỳ Chỉnh Windows, Dọn
+   Rác, Backup/Restore Driver, Sao Lưu Wifi từng dùng sai hằng số
+   kiểu ListView (0x400 — thực ra là LVS_EX_INFOTIP) nên ô tick
+   không hiện; nay sửa về 0x4 (LVS_EX_CHECKBOXES) ở cả 4 module.
+   Test nhanh: mở từng module, kiểm tra ô tick trong danh sách
+   có hiện và tick được không.
+2. Driver của chính máy đó nay được nạp lại vào Windows mới:
+   trước đây wizard sao lưu driver hiện tại vào QSU-DriverBackup
+   nhưng engine trong WinPE chỉ inject từ staging\Drivers nên
+   driver sao lưu không bao giờ tới được Windows mới. Từ bản này
+   engine inject thêm từ QSU-DriverBackup trên ổ Data (đọc tên
+   thư mục từ stage.json, chỉ inject khi tên tương đối an toàn và
+   thư mục không rỗng). Log WinPE sẽ có dòng "Đang inject driver
+   đã sao lưu từ ..." khi có thư mục này.
+
+MỚI TRONG v0.7.13 — CHẾ ĐỘ PHÂN VÙNG THỨ BA "REBUILD": CÀI LẠI PHÂN VÙNG HỆ THỐNG, GIỮ PHÂN VÙNG DATA (CHO MÁY 1 ĐĨA)
+----------------------------------------------------------------------------------------------------------------
+Tab "Tuỳ chọn cài đặt" của wizard Cài Đặt Win Tự Động nay có BA
+chế độ phân vùng khi cài mới (hai chế độ cũ giữ nguyên hành vi):
+
+- "Giữ nguyên phân vùng" (preserve, mặc định): chỉ format phân
+  vùng Windows cũ.
+- "Xoá toàn bộ ổ đĩa, chia lại" (wipeDisk): xoá SẠCH đĩa đích —
+  đĩa chứa ổ Data/staging vẫn bị CẤM làm đích như trước.
+- "Cài lại phân vùng hệ thống (giữ data)" — REBUILD, MỚI: chỉ
+  xoá các phân vùng HỆ THỐNG đã chọn trên đĩa đích (EFI, MSR,
+  Windows cũ, Recovery cũ), chia lại layout mới (EFI 260MB +
+  MSR 16MB + Windows + Recovery 600MB với GPT/UEFI; System
+  Reserved 100MB + Windows + Recovery 600MB với MBR/Legacy)
+  trong đúng VÙNG TRỐNG của chúng. Mọi phân vùng DATA trên cùng
+  đĩa được giữ nguyên tuyệt đối. Chế độ này sinh ra cho máy CHỈ
+  CÓ 1 Ổ ĐĨA: Windows cũ và data nằm chung một đĩa, và đĩa chứa
+  staging cũng chính là đĩa đích (điều wipeDisk cấm tuyệt đối).
+
+Cách dùng rebuild trong wizard:
+- Chọn đĩa đích (được phép là chính đĩa chứa ổ Data/staging).
+  Đĩa chỉ liệt kê được qua đường dự phòng sẽ bị cấm ở chế độ
+  này (thiếu GUID/offset phân vùng tin cậy để đối chiếu).
+- Danh sách phân vùng hiện dạng Ô TICK: phân vùng hệ thống
+  (EFI/MSR/Windows cũ/Recovery) tick sẵn; có thể BỎ tick một
+  phân vùng hệ thống (ví dụ giữ lại Recovery cũ) — trừ phân
+  vùng Windows cũ là BẮT BUỘC, không bỏ tick được. Phân vùng
+  chứa bộ cài hiện ghi chú "được bảo vệ", phân vùng data hiện
+  "giữ nguyên" — cả hai KHÔNG tick được.
+- Xác nhận ở mức như wipe: hộp tóm tắt liệt kê TỪNG phân vùng
+  sẽ xoá (loại + dung lượng) và các phân vùng được giữ nguyên;
+  phải GÕ ĐÚNG SERIAL của đĩa đích mới cho cài.
+
+An toàn phía engine (WinPEInstall, trong WinPE):
+- stage.json ghi thêm mảng "rebuildPartitions": mỗi phân vùng
+  sẽ xoá kèm loại, kích thước, offset và GUID duy nhất của
+  phân vùng (đĩa GPT). stage.json cũ không có mảng này chạy
+  đúng như v0.7.12.
+- Trước khi xoá BẤT CỨ THỨ GÌ, engine liệt kê lại đĩa đích và
+  đối chiếu: serial đĩa; từng phân vùng cần xoá (GPT theo GUID
+  duy nhất, MBR theo offset + kích thước, dung sai 1 MB); phân
+  vùng chứa staging KHÔNG nằm trong danh sách xoá (đối chiếu
+  vị trí vật lý extent); các phân vùng cần xoá tạo thành MỘT
+  vùng liên tục; và vùng đó đủ lớn cho layout mới (tối thiểu
+  boot + Recovery 600MB + Windows 10 GB). Lệch bất kỳ điểm nào
+  → DỪNG CỨNG với exit code 13, không đụng vào đĩa.
+- Khi chia lại, phân vùng mới được GHIM ĐÚNG OFFSET vào vùng
+  vừa trống (không "clean", không đổi kiểu đĩa) nên không bao
+  giờ lấn sang phân vùng data kề bên. Sau khi chia, engine xác
+  minh lại: phân vùng mới có đủ (Windows/boot/Recovery) và mọi
+  phân vùng được giữ còn nguyên vị trí + kích thước. Các bước
+  sau (bung ảnh DISM, inject driver, unattend, WinRE +
+  reagentc, bcdboot trỏ vào phân vùng EFI MỚI, chép thư mục
+  custom) chạy như chế độ wipeDisk.
+- Log cài đặt có thêm dòng [Cơ chế] riêng cho rebuild giải
+  thích cơ chế này; tab "Tài liệu" trong wizard và file
+  docs/co_che_v0.7.13.md mô tả đầy đủ cả ba chế độ phân vùng.
+
+CA TEST ƯU TIÊN của bản này (máy test demo, 1 Ổ ĐĨA):
+1. Máy 1 đĩa GPT/UEFI có EFI + MSR + C: (Windows cũ) + D:
+   (data, chứa ISO + staging) → wizard: Cài mới → "Cài lại
+   phân vùng hệ thống (giữ data)" → đích = chính đĩa đó →
+   tick giữ nguyên trạng thái mặc định → gõ serial → cài.
+   Kết quả mong đợi: D: NGUYÊN VẸN (kiểm tra file trên D: sau
+   cài), Windows mới boot được từ phân vùng EFI mới, Recovery
+   mới có WinRE.
+2. Bỏ tick Recovery cũ ở ca 1 → Recovery cũ còn nguyên sau
+   cài, phần còn lại chạy như ca 1.
+3. Gõ SAI serial ở wizard → bị chặn ngay tại wizard.
+4. Regression: preserve trên máy 2 đĩa và wipeDisk trên máy
+   2 đĩa chạy như v0.7.12; stage.json của bản cũ (không có
+   rebuildPartitions) nạp vào engine mới vẫn chạy preserve.
+
+MỚI TRONG v0.7.12 — WIZARD THÊM TAB HƯỚNG DẪN + TÀI LIỆU, LOG CÓ DÒNG [CƠ CHẾ] (CHỈ TÀI LIỆU + GIAO DIỆN)
+------------------------------------------------------------------------------------------------
+Bản này KHÔNG thay đổi bất kỳ logic cài đặt nào so với v0.7.11 —
+chỉ cộng thêm tài liệu ngay trong wizard và dòng thuyết minh
+trong log, để kỹ thuật viên / người dùng tự tra cứu tại chỗ:
+
+- Wizard Cài Đặt Win Tự Động nay có 4 TAB: "Nguồn cài đặt" và
+  "Tuỳ chọn cài đặt" (giữ nguyên từng control và luồng chạy),
+  cộng thêm:
+  + Tab "Hướng dẫn": cách dùng từng bước cho người dùng cuối —
+    chuẩn bị (để ISO trên ổ Data, cắm sạc), quét máy, chọn ISO
+    và phiên bản, chọn chế độ cài (Cài đè / Cài mới), nếu cài
+    mới thì chọn chế độ phân vùng + ổ đích + gõ serial xác
+    nhận, điền tên máy / tài khoản (mật khẩu để trống được),
+    bấm TIẾN HÀNH CÀI ĐẶT, máy tự khởi động lại và tự cài
+    (không tắt máy giữa chừng); nếu WinPE không lên được thì
+    máy tự quay về Windows cũ.
+  + Tab "Tài liệu": tài liệu cơ chế công nghệ đầy đủ của chính
+    bản build này — staging vào QSU-Stage trên ổ Data (marker
+    .qsu_data_drive + stage.json), chọn ảnh WinPE (Boot Index
+    của header trước, không có thì theo tên "Windows PE"),
+    mount + inject WinPEInstall.exe và driver, boot.sdi theo
+    chuỗi dự phòng phân biệt firmware UEFI/Legacy, mục BCD
+    ramdisk dùng một lần (/bootsequence) nên lỗi là tự về
+    Windows cũ, nhận diện ổ đích theo serial volume / serial
+    đĩa (đối chiếu lại ngay trước khi format), hai chế độ phân
+    vùng preserve / wipeDisk với layout GPT/MBR và WinRE, thư
+    mục custom chép nguyên trạng không thực thi, và lý do
+    KHÔNG kiểm tra cờ bootable (đã gỡ ở v0.7.11 vì cổng cũ kết
+    luận sai cả ISO gốc).
+- Khối tiến độ + ô log + nút TIẾN HÀNH CÀI ĐẶT vẫn ghim dưới
+  cửa sổ, nhìn thấy ở cả 4 tab như trước.
+- Log cài đặt (cả ô log trong wizard lẫn file install-*.log
+  trong QSU-Logs) nay có thêm các dòng bắt đầu bằng [Cơ chế] ở
+  từng bước chính của quá trình staging, giải thích ngắn gọn
+  công nghệ đang áp dụng và vì sao — tra cứu nhanh ngay trong
+  lúc cài, không cần mở tài liệu riêng.
+
+MỚI TRONG v0.7.11 — GỠ CỔNG KIỂM TRA CỜ BOOTABLE CỦA WINPE (THEO CHỈ THỊ NGƯỜI DÙNG)
+--------------------------------------------------------------------------------
+Wizard Cài Đặt Win Tự Động không còn kiểm chứng / chuẩn hoá cờ
+bootable của file WinPE nữa. Lý do: bước kiểm tra đó đọc output
+text của DISM /Get-WimInfo để phán quyết, và thực địa đã cho
+thấy nó phán SAI — chặn đứng 4/4 lần chạy (máy ảo Legacy, PC
+UEFI thật, cả ISO mod lẫn ISO Microsoft gốc), trong khi các
+tool cài đặt khác vẫn cài bình thường từ chính các ISO đó.
+
+- Từ v0.7.11: chép nguồn + mount WinPE + inject bộ cài xong là
+  wizard đăng ký boot và chạy tiếp như các tool khác — dùng
+  WinPE NGUYÊN TRẠNG của ISO, không xuất lại, không kiểm lại.
+  Log cài đặt ghi rõ dòng: "Bỏ qua kiểm tra cờ bootable (theo
+  yêu cầu) — dùng WinPE nguyên trạng của ISO."
+- AN TOÀN VẪN GIỮ: mục boot WinPE vẫn là loại DÙNG MỘT LẦN.
+  Nếu WinPE không khởi động lên được, lần khởi động sau máy tự
+  quay về Windows cũ và CHƯA có gì bị xoá — việc xoá / chia lại
+  ổ chỉ xảy ra bên trong WinPE, sau khi WinPE đã lên thành công
+  và engine đã đối chiếu lại serial ổ đích.
+- Giao diện 2 tab của v0.7.10 và mọi bước khác giữ nguyên.
+
+MỚI TRONG v0.7.10 — WIZARD GOM THÀNH 2 TAB, CỬA SỔ GỌN HẲN (CHỈ THAY ĐỔI GIAO DIỆN)
+--------------------------------------------------------------------------------
+Khắc phục dứt điểm hiện tượng nút TIẾN HÀNH CÀI ĐẶT nằm dưới
+taskbar trên màn hình nhỏ (phải ẩn taskbar mới bấm được): biểu mẫu
+dài một cột của wizard Cài Đặt Win Tự Động nay gom thành 2 tab và
+kích thước thiết kế rút xuống còn khoảng 1036x748.
+
+- Tab 1 "Nguồn cài đặt": kiểm tra hệ thống (ổ OS, boot mode, ổ dữ
+  liệu, nguồn điện, kết luận) + nguồn ISO (danh sách ISO trên máy,
+  kho online, tải ISO) + danh sách phiên bản trong ISO.
+- Tab 2 "Tuỳ chọn cài đặt": chế độ cài (cài đè / cài mới), chế độ
+  phân vùng + ổ đĩa đích + nhập serial xác nhận, tên máy + tài
+  khoản admin + mật khẩu, nút tuỳ chỉnh Windows sau cài.
+- Thanh tiến độ, ô log và hai nút TIẾN HÀNH CÀI ĐẶT / Đóng GHIM
+  cố định dưới khung tab — luôn nhìn thấy và bấm được ở cả hai
+  tab, không còn bị taskbar che. Quá trình cài KHÔNG tự chuyển
+  tab; cứ để tab nào cũng theo dõi được tiến độ ở khối ghim.
+- Mọi thao tác, thứ tự bước và logic cài đặt GIỮ NGUYÊN 100% so
+  với v0.7.9 — chỉ thay đổi cách bố trí giao diện. Các cơ chế của
+  v0.7.9 vẫn còn nguyên: cửa sổ tự căn giữa và chặn ở vùng làm
+  việc, kéo giãn/phóng to được, các danh sách tự co giãn theo
+  chiều cao cửa sổ (nay tính riêng cho từng tab).
+
+MỚI TRONG v0.7.9 — CỬA SỔ WIZARD TỰ VỪA MÀN HÌNH (CHỈ THAY ĐỔI GIAO DIỆN)
+--------------------------------------------------------------------------------
+Khắc phục hiện tượng cửa sổ wizard Cài Đặt Win Tự Động (thiết kế
+cố định, cao 1102px) tràn khỏi màn hình nhỏ: phần đáy chứa thanh
+tiến độ, ô log và nút TIẾN HÀNH CÀI ĐẶT bị khuất khỏi màn hình.
+
+- Khi mở, wizard tự căn giữa màn hình và không bao giờ lớn hơn
+  vùng làm việc — trên màn hình nhỏ cửa sổ tự co lại cho vừa.
+- Cửa sổ kéo giãn được bằng chuột ở các mép, có nút phóng to;
+  thu nhỏ nhất cũng không dưới 900x640 để các ô không chồng nhau.
+- Khi cửa sổ thấp xuống, các danh sách (ISO, danh mục online,
+  phiên bản, phân vùng đĩa) và ô log tự co chiều cao lại; khối
+  tiến độ + hai nút bấm ở đáy luôn bám sát đáy cửa sổ. Khi cửa
+  sổ cao/rộng hơn, các danh sách và ô log nở ra theo.
+- Trên màn hình đủ lớn, bố cục giữ nguyên từng pixel như v0.7.8.
+- Chỉ thay đổi ở wizard; logic cài đặt và bản sửa lỗi chọn index
+  WinPE của v0.7.8 giữ nguyên không đổi.
+
+MỚI TRONG v0.7.8 — SỬA LỖI CHỌN NHẦM INDEX WINPE (NGUYÊN NHÂN THẬT CỦA "XUẤT LẠI VẪN KHÔNG BOOTABLE")
+--------------------------------------------------------------------------------
+Bản v0.7.7 đã dừng đúng chốt an toàn: xuất lại WinPE với /Bootable
+xong, kiểm chứng lại vẫn báo "WIM Bootable : No" nên dừng TRƯỚC
+đăng ký BCD — máy an toàn, Windows cũ nguyên vẹn.
+
+Đọc lại file log install-20261117-1335.log mới thấy gốc rễ: trong
+boot.wim của ISO mod này, index 1 mới là "Microsoft Windows PE",
+còn index 2 là "Microsoft Windows Setup". Từ v0.7.6 tới v0.7.7 tool
+đã chọn index theo quy ước vị trí ("index 2 là WinPE") nên toàn bộ
+chuỗi mount → inject qsu_start.cmd → xuất lại /Bootable đều làm
+trên ảnh Setup, không phải ảnh WinPE — cờ bootable vì thế không bao
+giờ gắn đúng chỗ (đây cũng là lý do v0.7.6 boot lỗi 0xc000000e).
+
+v0.7.8 chọn index theo TÊN ảnh: ưu tiên index có tên chứa
+"Windows PE" và không chứa "Setup"; không có tên phân biệt được thì
+rơi về index 1 (boot.wim chuẩn: index 1 là WinPE). Log sẽ ghi rõ
+tên ảnh đã chọn, ví dụ: chọn index 1 (tên ảnh 'Microsoft Windows
+PE (amd64)' là WinPE thật...).
+
+Kỳ vọng lần chạy tới trên cùng ISO mod: log chọn index 1, mount +
+inject vào đúng ảnh WinPE, xuất lại /Bootable rồi kiểm chứng đạt
+"WIM Bootable : Yes", đăng ký BCD và máy reboot vào WinPE cài thật.
+Chốt chặn an toàn giữ nguyên: kiểm chứng không đạt vẫn dừng trước
+BCD, không mời khởi động lại.
+
+LƯU Ý MÁY ẢO: máy test hiện tại là Hyper-V Generation 1 (Legacy).
+Muốn test đường UEFI thì tạo máy Generation 2 mới (không chuyển
+đổi được Gen 1 → Gen 2), và nếu cài Windows 11 chuẩn làm máy nền
+thì nhớ bật TPM ảo trong Settings → Security → Enable Trusted
+Platform Module (kèm Secure Boot, template Microsoft Windows) —
+không bật, bộ cài Windows 11 sẽ chặn ở bước "This PC can't run
+Windows 11". 2 vCPU trở lên.
+
+MỚI TRONG v0.7.7 — SỬA LỖI BOOT MANAGER 0xc000000e (WIM MẤT CỜ BOOTABLE)
+--------------------------------------------------------------------------------
+Bản v0.7.6 đã staging trọn vẹn lần đầu tiên: chép sources xong,
+mount WinPE + inject xong, đăng ký BCD xong, máy reboot vào entry
+một lần — nhưng Windows Boot Manager báo:
+
+    Status: 0xc000000e — "A required device isn't connected or
+    can't be accessed."
+
+và WinPE không hề nạp (đĩa đích không bị đụng vào — an toàn).
+
+File log cài đặt của chính lần chạy đó (install-20261117-1335.log)
+cho thấy MỌI lệnh BCD đều thành công và các phần tử BCD đúng
+nguyên văn công thức ramdisk. Lỗi thật nằm ở header của file
+WinPE: chi tiết DISM /Get-WimInfo của index 2 trong boot.wim của
+ISO mod báo "WIM Bootable : No" và header WIM không mang "Boot
+Index" nào — bản mod đã đóng gói lại boot.wim và làm mất cờ
+bootable (boot.wim của bản mod này còn khác build với install.wim).
+Boot Manager mở được file trên ổ Data nhưng không thấy ảnh boot
+bên trong để nạp. Bản này sửa:
+
+- Sau khi inject WinPE, wizard KIỂM CHỨNG cờ bootable bằng
+  DISM /Get-WimInfo (ghi nguyên văn vào log). Nếu WIM chưa
+  bootable, wizard tự xuất lại index WinPE bằng
+  DISM /Export-Image ... /Bootable /Compress:Max rồi thay tên
+  thành winpe.wim và kiểm chứng lại; kiểm chứng không đạt thì
+  dừng bằng thông báo đọc được TRƯỚC khi đăng ký BCD và trước
+  khi mời reboot. WIM đã bootable sẵn thì bỏ qua bước này (log
+  ghi rõ đường đã đi).
+- boot.sdi: thứ tự dự phòng nay xoay theo firmware — máy UEFI
+  lấy bản trong thư mục Boot\DVD\EFI của Windows đang chạy
+  trước, máy Legacy lấy bản PCAT trước (bản cũ luôn lấy PCAT
+  trước, kể cả trên máy UEFI). Log ghi rõ biến thể đã nạp.
+- Dò firmware nay dùng HAI API độc lập (GetFirmwareType +
+  trick biến môi trường firmware) và ghi giá trị thô vào log
+  quét + log cài đặt, kèm một dòng đối chiếu {fwbootmgr} lúc
+  đăng ký BCD — phán quyết UEFI/Legacy từ nay có bằng chứng
+  trong log.
+- Sau khi đăng ký BCD, wizard dump toàn bộ `bcdedit /enum all`
+  nguyên văn vào log cài đặt và đối chiếu từng phần tử (chế độ
+  chẩn đoán, chỉ ghi log).
+
+CA TEST QUYẾT ĐỊNH: chạy lại kịch bản cũ (Cài mới -> Xoá toàn bộ
+ổ đĩa -> nhập serial -> Yes) trên DESKTOP-J8LPB75. Kỳ vọng: log
+có các dòng "Kiểm chứng WIM: ..." và "Kiểm chứng đạt: winpe.wim
+sau chuẩn hoá BÁO BOOTABLE", staging chạy hết, máy reboot vào
+WinPE và engine bắt đầu cài thật.
+
+MỚI TRONG v0.7.6 — SỬA LỖI DISM KHÔNG MOUNT ĐƯỢC WINPE (0xC1510111)
+--------------------------------------------------------------------------------
+Bản v0.7.5 đã chạy qua bước boot.sdi nhưng dừng ở bước mount WinPE
+bằng hộp thoại khó hiểu: "DISM mount WinPE thất bại
+(Ok(Some(-1051655919)))". File log cài đặt ghi lại lời của chính
+DISM: "Error: 0xc1510111 — You do not have permissions to mount
+and modify this image. Verify that you have Read/Write
+permissions..."
+
+Nguyên nhân THẬT (đã xác nhận từ log, không phải lỗi nén ảnh):
+winpe.wim được chép từ ISO đang mount — mọi file chép từ đĩa ISO
+đều mang thuộc tính READ-ONLY (chỉ đọc) và bản chép vào staging
+giữ nguyên thuộc tính đó. DISM không chịu mount để SỬA một file
+chỉ đọc nên từ chối ngay. Bản này sửa tận gốc:
+
+- Sau khi chép từ ISO vào staging, wizard tự xoá thuộc tính
+  read-only trên toàn bộ cây sources và trên winpe.wim, rồi kiểm
+  lại lần nữa ngay trước khi mount (kể cả file staging có sẵn từ
+  lần chạy trước). Log ghi rõ đã chuẩn hoá thuộc tính trên bao
+  nhiêu file.
+- Mọi thông điệp lỗi của lệnh ngoài (DISM, bcdedit, manage-bde,
+  pnputil) nay hiện dạng đọc được: mã thoát dạng thập phân + hex
+  kèm dòng lỗi của chính công cụ — không còn ký tự lạ kiểu
+  Ok(Some(...)).
+- Trước khi mount, wizard ghi vào log toàn bộ kết quả
+  DISM /Get-WimInfo của winpe.wim và lý do chọn index WinPE đó.
+- Nếu mount bản gốc vẫn thất bại vì ảnh thật sự không mount
+  được (nén đặc biệt/layout lạ), wizard tự xuất (export) index
+  WinPE sang WIM mới nén chuẩn rồi mount bản đó; bản xuất xong
+  được đổi tên lại thành winpe.wim nên các bước sau (BCD, engine
+  WinPE) không thay đổi gì.
+
+CA TEST QUYẾT ĐỊNH: chạy lại kịch bản cũ (Cài mới → Xoá toàn bộ
+ổ đĩa → nhập serial → Yes). Kỳ vọng: trong log có dòng "Đã xoá
+thuộc tính read-only của winpe.wim", bước mount WinPE qua được,
+quá trình chuẩn bị chạy hết tới đăng ký BCD và hỏi khởi động
+lại. Nếu còn dừng ở đâu, hộp thoại nay hiện rõ mã lỗi + dòng
+lỗi của chính DISM — chụp hộp thoại đó gửi lại là đủ chẩn đoán.
+
+MỚI TRONG v0.7.5 — SỬA LỖI "ISO THIẾU sources\boot.sdi"
+--------------------------------------------------------------------------------
+Bản v0.7.4 đã chạy thật trên máy: quá trình chuẩn bị cài chạy tới
+khoảng 50% rồi dừng bằng hộp thoại lỗi đọc được (đúng hành vi mới):
+"ISO thiếu sources\boot.sdi — không thể tạo ramdisk WinPE." Bộ ISO
+đang dùng là bản mod (Windows11-Pro-HDD4G) — các bản mod thường lược
+bỏ boot.sdi khỏi thư mục sources, trong khi wizard trước đây chỉ tìm
+boot.sdi ở đúng một chỗ đó.
+
+boot.sdi chỉ là file SDI ramdisk dùng chung của Microsoft (mọi bản
+Windows chuẩn đều có sẵn trong máy), nên bản này thêm chuỗi tìm dự
+phòng — thử lần lượt, vị trí nào dùng được sẽ ghi rõ trong log:
+1. sources\boot.sdi trong ISO (như cũ)
+2. \boot.sdi ở gốc đĩa ISO
+3. C:\Windows\Boot\DVD\PCAT\boot.sdi của Windows đang chạy
+4. C:\Windows\Boot\DVD\EFI\boot.sdi của Windows đang chạy
+5. <ổ OS>:\Recovery\WindowsRE\boot.sdi (thư mục WinRE, nếu có)
+
+Không tìm thấy ở cả 5 vị trí thì vẫn dừng TRƯỚC mọi thao tác phá
+huỷ, và hộp thoại lỗi liệt kê toàn bộ vị trí đã thử để gửi về chẩn
+đoán tiếp. boot.wim vẫn bắt buộc lấy từ ISO (không thay thế) —
+thiếu boot.wim vẫn báo lỗi như cũ.
+
+KIỂM TRA QUYẾT ĐỊNH: chạy lại đúng kịch bản cũ (Cài mới → Xoá toàn
+bộ ổ đĩa → nhập serial → Yes). Kỳ vọng: quá trình chạy qua mốc 50%,
+log có dòng "boot.sdi: dùng ..." cho biết file được lấy từ vị trí
+nào, và đi tiếp tới các bước WinPE/BCD/reboot.
+
+MỚI TRONG v0.7.4 — ĐÃ TÌM RA GỐC LỖI "BẤM YES XONG CHƯƠNG TRÌNH THOÁT"
+--------------------------------------------------------------------------------
+Nhờ file log anh gửi (ba lần chạy, file install-*.log đều chỉ có
+đúng MỘT dòng rồi dừng), nguyên nhân thật đã được xác định chính
+xác — không phải do cửa sổ bị khuất như phỏng đoán ở v0.7.3:
+
+Ngay sau khi bấm Yes, wizard chép phần chẩn đoán ổ đĩa vào file
+log. Dòng header ghi vào file thành công, nhưng thao tác đẩy dòng
+log lên màn hình đã vô tình kích hoạt việc vẽ lại giao diện NGAY
+GIỮA lúc wizard còn đang giữ khoá dữ liệu — hai thao tác giành
+nhau cùng một dữ liệu khiến chương trình sập tức thì, không kịp
+hiện bất kỳ thông báo nào, và luồng cài đặt chưa từng được khởi
+động. Ba lần chạy đều chết ở đúng điểm này nên triệu chứng giống
+hệt nhau.
+
+Bản này sửa tận gốc điểm giành khoá đó, đồng thời gia cố thêm:
+- Mọi thao tác ghi log không còn giữ khoá dữ liệu nữa; phần vẽ
+  lại giao diện tự bỏ qua nếu dữ liệu đang bận (vẽ bù ở lần cập
+  nhật kế tiếp).
+- Toàn bộ thao tác sau nút Bắt đầu được bọc lớp bắt lỗi: bất kỳ
+  sự cố nội bộ nào cũng hiện thành HỘP THOẠI LỖI đọc được, không
+  còn khả năng thoát im lặng.
+- File log cài đặt có các dòng mốc "[step] ..." ghi từng bước đã
+  qua (logger ok → diag ok → spawn ok → bắt đầu cài đặt) — nếu
+  còn dừng ở đâu, dòng cuối của file log chỉ đúng bước đó.
+- File CaiDatWinTuDong-panic.log (hộp đen) nay được ghi THÊM một
+  bản sao trong thư mục QSU-Logs trên ổ Data — cùng chỗ với các
+  file log anh vẫn gửi, khỏi phải tìm cạnh file exe.
+
+KIỂM TRA QUYẾT ĐỊNH: chạy lại đúng kịch bản cũ (Cài mới → Xoá
+toàn bộ ổ đĩa → nhập serial → Yes). Kỳ vọng: file install-*.log
+lần này chạy tiếp qua các dòng [Đĩa]..., "[step] diag ok",
+"[step] spawn ok", "=== Bắt đầu quá trình cài đặt ===" và thanh
+tiến độ chạy. Nếu còn dừng, gửi file install-*.log mới nhất +
+CaiDatWinTuDong-panic.log trong QSU-Logs trên ổ Data.
+
+MỚI TRONG v0.7.3 — SỬA LỖI "BẤM YES XONG KHÔNG CÓ HÀNH ĐỘNG GÌ" Ở WIZARD CÀI WIN
+--------------------------------------------------------------------------------
+Triệu chứng ngoài thực địa (v0.7.2): đi hết wizard tới hộp xác nhận
+cuối của cài mới xoá toàn bộ ổ đĩa, bấm "Yes" xong không thấy hành
+động gì, cửa sổ như biến mất. Đã truy vết toàn bộ đường chạy sau
+xác nhận trong mã nguồn: mọi bước staging đều có xử lý lỗi hiện hộp
+thoại rõ ràng, không tồn tại đường nào tự thoát im lặng. Hai nguyên
+nhân/hiểm hoạ thật đã được xử lý tận gốc trong bản này:
+
+1) VÙNG TIẾN ĐỘ BỊ KHUẤT KHỎI MÀN HÌNH (nguyên nhân khớp nhất):
+   cửa sổ wizard cao 1102px, trong khi cửa sổ session điều khiển
+   từ xa thường thấp hơn — thanh tiến độ, ô log và nhãn trạng thái
+   nằm ở ĐÁY cửa sổ nên bị khuất; staging thực ra vẫn chạy nhưng
+   người dùng không thấy bất kỳ phản hồi nào. Nay: ngay khi bấm
+   Yes, nhãn trạng thái đổi tức thì ("Đã xác nhận — đang bắt
+   đầu...") và cửa sổ TỰ DỊCH LÊN để đáy cửa sổ nằm trọn trong
+   màn hình; quá trình kết thúc (xong hoặc lỗi) cửa sổ tự trở về
+   vị trí cũ. Trong lúc cài, hãy để ý thanh tiến độ + ô log ở đáy
+   cửa sổ: % tăng dần và log chạy liên tục là quá trình đang chạy.
+2) CHỐT CỨNG CHỐNG CHẾT ÂM THẦM: toàn bộ luồng staging nay được
+   bọc bắt lỗi toàn diện — bất kỳ sự cố nội bộ bất ngờ nào cũng
+   biến thành hộp thoại lỗi đọc được + dòng log + mở khoá lại nút
+   bấm, không bao giờ đứng im vô thời hạn. Kèm "hộp đen": nếu
+   chương trình gặp sự cố nghiêm trọng, chi tiết được ghi vào
+   file CaiDatWinTuDong-panic.log CẠNH file exe wizard — khi gặp
+   lỗi lạ, hãy gửi file đó kèm ảnh chụp màn hình để chẩn đoán.
+
+Kiểm tra sau khi cài thử bản này: bấm Yes ở hộp xác nhận → cửa sổ
+dịch lên, thanh tiến độ chạy 1% → 3% → 10% (sao lưu driver) → 18%
+→ 22%... (copy bộ cài) — nếu dừng ở % nào kèm hộp thoại lỗi, chụp
+lại hộp thoại đó; nếu cửa sổ biến mất bất thường, gửi file
+CaiDatWinTuDong-panic.log trong thư mục modules.
+
+MỚI TRONG v0.7.2 — MẬT KHẨU ADMIN TUỲ CHỌN + LOG QUÉT LƯU NGAY RA FILE
+--------------------------------------------------------------------------------
+1) Mật khẩu tài khoản admin khi cài mới là TUỲ CHỌN (áp dụng cho cả
+wizard Cài Đặt Win Tự Động và module Cài Đặt Win=WinPE):
+- Để trống CẢ HAI ô mật khẩu = tài khoản admin KHÔNG có mật khẩu.
+  Đây là lựa chọn hợp lệ cho triển khai hàng loạt: cài xong máy tự
+  đăng nhập (AutoLogon) bình thường, người dùng cuối tự đặt mật
+  khẩu của mình sau. autounattend.xml khi đó bỏ hẳn phần tử mật
+  khẩu — Windows Setup xử lý như tài khoản không mật khẩu chuẩn.
+- Điền một ô mà để trống ô kia, hoặc hai ô không khớp → vẫn bị
+  chặn như trước.
+- Hộp xác nhận trước khi cài ghi rõ dòng: "Tài khoản <tên>: KHÔNG
+  mật khẩu — người dùng tự đặt mật khẩu sau khi cài" (hoặc "có đặt
+  mật khẩu" nếu có điền). File log cài đặt cũng ghi dòng "Tài
+  khoản admin: không đặt mật khẩu (theo lựa chọn)" — giá trị mật
+  khẩu vẫn không bao giờ vào log, stage.json vẫn không chứa mật
+  khẩu như trước.
+- Nhãn ô mật khẩu nay ghi rõ "(để trống = không đặt mật khẩu)".
+
+2) Log quét hệ thống được lưu ra file NGAY khi quét xong:
+- Mỗi lần quét (kể cả bấm "Quét lại"), wizard ghi toàn bộ kết quả
+  quét — gồm mọi dòng chẩn đoán "[Đĩa]" của cả hai đường liệt kê
+  đĩa — ra file <ổ Data>:\QSU-Logs\wizard-scan-<thời gian>.log
+  (chưa chọn được ổ Data hoặc ghi lỗi thì ghi cạnh file exe
+  wizard). Đường dẫn file hiện trong ô log của wizard.
+- Nhờ vậy ca "không liệt kê được đĩa" không còn bị mất bằng
+  chứng: trước đây chẩn đoán chỉ vào file log khi BẮT ĐẦU cài,
+  mà lỗi liệt kê đĩa lại khiến không bắt đầu cài được. Khi gặp
+  lỗi, hãy gửi file wizard-scan-*.log mới nhất để chẩn đoán.
+
+MỚI TRONG v0.7.1 — SỬA LỖI "KHÔNG LIỆT KÊ ĐƯỢC ĐĨA" Ở CHẾ ĐỘ XOÁ TOÀN BỘ Ổ ĐĨA
+--------------------------------------------------------------------------------
+Bản v0.7 trên một số máy thật cho danh sách đĩa vật lý TRỐNG ở chế
+độ "Xoá toàn bộ ổ đĩa" (điển hình: máy một đĩa, ổ C là Windows cũ,
+ổ E chứa dữ liệu/bộ cài). Nguyên nhân: hàm liệt kê đĩa cũ chỉ tính
+một đĩa là "tồn tại" khi đọc được dung lượng qua đúng một IOCTL
+(IOCTL_DISK_GET_LENGTH_INFO) — driver lưu trữ nào từ chối IOCTL đó
+(RAID/RST, đầu đọc thẻ, một số controller) là cả đĩa biến mất, và
+mọi lỗi đều bị nuốt im lặng nên không chẩn đoán được.
+
+Đã sửa ở v0.7.1:
+- Liệt kê đĩa hai đường, hợp nhất: (1) IOCTL — mở được handle
+  PhysicalDrive là tính đĩa tồn tại, dung lượng đọc lỗi thì suy từ
+  tổng phân vùng, quét đủ 16 số đĩa không dừng sớm; (2) dự phòng
+  PowerShell Get-Disk (JSON) và diskpart (list disk + detail disk)
+  khi đường 1 thiếu đĩa hoặc thiếu serial. Mọi lỗi IOCTL nay đều
+  ghi vào log wizard kèm mã GetLastError (các dòng bắt đầu bằng
+  "[Đĩa]") và chép vào file log khi bắt đầu cài.
+- Danh sách đĩa đích nay hiện MỌI đĩa tìm thấy: đĩa không được
+  chọn làm đích xoá có ghi rõ lý do ngay trên dòng chọn — "BỊ CẤM:
+  chứa ổ dữ liệu/staging X:", "BỊ CẤM: không đọc được serial ổ
+  đĩa"... Đĩa chứa Windows đang chạy (ổ C cũ) KHÔNG bị cấm ở
+  wizard — wipe chạy trong WinPE, đó là đích cài lại bình thường.
+  Chốt cứng duy nhất vẫn là đĩa chứa ổ dữ liệu/staging.
+- Thêm dòng gợi ý ngay dưới ô chọn đĩa: chế độ này xoá theo Ổ ĐĨA
+  VẬT LÝ, không theo ký tự ổ; ổ C và ổ dữ liệu chung một đĩa vật
+  lý thì dùng "Giữ nguyên phân vùng dữ liệu" hoặc boot WinPE từ
+  USB với nguồn cài trên USB.
+- Không liệt kê được đĩa nào ở CẢ hai đường thì giao diện ghi rõ
+  "Không liệt kê được ổ đĩa vật lý nào — xem log" thay vì để ô
+  chọn trống.
+
+Cách test lại trên máy đã gặp lỗi: mở wizard → Cài mới từ xa →
+"Xoá toàn bộ ổ đĩa, chia lại từ đầu" → ô chọn đĩa phải hiện đĩa
+vật lý (máy một đĩa sẽ hiện đĩa đó kèm dòng BỊ CẤM vì chứa ổ dữ
+liệu E: — đó là đúng thiết kế, muốn xoá cả đĩa đó thì boot WinPE
+từ USB với nguồn cài trên USB). Nếu vẫn trống, gửi lại ảnh chụp
+kèm các dòng log "[Đĩa]..." trong ô log của wizard.
+
+MỚI TRONG v0.7 — CÀI MỚI HOÀN TOÀN: XOÁ TOÀN BỘ Ổ ĐĨA, CHIA LẠI TỪ ĐẦU
+----------------------------------------------------------------------
+Theo yêu cầu của bạn: trước đây đường "Cài mới" chỉ format phân vùng
+Windows và GIỮ NGUYÊN cấu trúc phân vùng cũ. Nay có thêm chế độ đích
+là TOÀN BỘ MỘT Ổ ĐĨA VẬT LÝ: xoá sạch mọi phân vùng trên đĩa đó rồi
+chia lại từ đầu theo chuẩn. Chế độ giữ nguyên phân vùng vẫn là MẶC
+ĐỊNH — chỉ khi bạn chủ động chọn "Xoá toàn bộ ổ đĩa, chia lại từ đầu"
+thì chế độ mới này mới chạy.
+
+Cách dùng:
+- Trong wizard Cài Đặt Win Tự Động (chế độ Cài mới): dưới hai nút
+  chọn chế độ có thêm lựa chọn phân vùng: "Giữ nguyên phân vùng dữ
+  liệu (mặc định)" hoặc "Xoá toàn bộ ổ đĩa, chia lại từ đầu". Chọn
+  tuỳ chọn thứ hai sẽ hiện thêm: danh sách ĐĨA VẬT LÝ (số đĩa,
+  model, serial, dung lượng), danh sách MỌI phân vùng hiện có trên
+  đĩa đã chọn, và ô bắt buộc NHẬP SERIAL của đĩa đích để xác nhận.
+- Trong module Cài Đặt Win=WinPE (chạy trong WinPE): danh sách đích
+  có thêm các dòng "TOÀN BỘ Ổ ĐĨA" (một dòng cho mỗi đĩa vật lý).
+  Chọn dòng đó rồi bấm cài — công cụ bắt nhập đúng serial của ĐĨA
+  mới cho chạy, giống cơ chế nhập serial khi format.
+
+Bố cục đĩa sau khi chia lại:
+- UEFI/GPT: EFI 260MB (FAT32) → MSR 16MB → Windows (NTFS, phần còn
+  lại trừ 600MB) → Recovery 600MB (NTFS, đúng type GUID + thuộc
+  tính phân vùng khôi phục chuẩn). Sau khi giải Windows, công cụ
+  copy WinRE (winre.wim) từ bản Windows mới vào phân vùng Recovery
+  và đăng ký bằng reagentc — máy có môi trường khôi phục như cài
+  chuẩn của Microsoft.
+- BIOS/MBR: System Reserved 100MB (active) → Windows (NTFS) →
+  Recovery 600MB.
+Sau đó mọi bước giữ nguyên như cài mới thường: DISM apply image,
+inject driver offline, autounattend (tên máy/tài khoản/AutoLogon),
+copy thư mục custom, bcdboot trỏ vào phân vùng boot MỚI, ghi log.
+
+CÁC CHỐT AN TOÀN (không có cách bỏ qua):
+1. Đĩa chứa ổ Data/staging (luồng wizard) hoặc chứa chính công cụ /
+   nguồn cài đặt (luồng WinPE) KHÔNG BAO GIỜ được làm đích xoá:
+   wizard từ chối ngay khi bấm Bắt đầu; module WinPE đánh dấu đĩa
+   đó là BỊ CẤM (ô ghi đè "ổ bị loại trừ" không áp dụng cho đích
+   đĩa); engine trong WinPE kiểm tra lại lần cuối — nếu đĩa đích
+   chứa ổ Data thì dừng hẳn, không đụng vào đĩa.
+   Hệ quả thực tế: máy CHỈ CÓ MỘT Ổ ĐĨA (staging và đích cài nằm
+   chung một đĩa) thì chế độ này bị từ chối — đúng thiết kế, vì
+   xoá đĩa đó là tự phá bộ staging đang dùng để cài.
+2. Bắt buộc nhập đúng SERIAL phần cứng của đĩa đích; giao diện liệt
+   kê mọi phân vùng trên đĩa kèm cảnh báo xoá toàn bộ trước khi cho
+   tiếp tục; bảng tóm tắt xác nhận cuối ghi rõ chế độ + danh sách
+   phân vùng sẽ mất.
+3. Đĩa được nhận diện bằng serial, không bằng số thứ tự: ngay trước
+   khi chạy diskpart chia lại, engine đối chiếu lại serial thật của
+   đĩa — lệch là dừng, chưa đụng gì vào đĩa.
+4. Đĩa đích phải từ 25GB trở lên và đọc được serial; không đạt là
+   bị từ chối từ giao diện.
+
+CẢNH BÁO MẤT DỮ LIỆU: chế độ này XOÁ VĨNH VIỄN mọi phân vùng trên
+đĩa đích — kể cả các phân vùng dữ liệu nằm cùng đĩa với Windows
+(ví dụ ổ D: nằm chung đĩa vật lý với ổ C: cũng mất). Chỉ dùng khi
+chắc chắn đĩa đích không còn dữ liệu cần giữ, hoặc đã sao lưu xong.
+Ổ Data chứa staging/log nằm ở ĐĨA KHÁC thì không bị ảnh hưởng.
+
+MỚI TRONG v0.6 — MODULE CÀI ĐẶT WIN=WINPE
+------------------------------------------
+Nút "Cài Đặt Win=WinPE" nay đã có module riêng (trước đây bấm vào
+chỉ báo "Chưa có module"). Đây là trình cài Windows TƯƠNG TÁC chạy
+bên trong WinPE — khác với luồng tự động của wizard Cài Đặt Win
+Tự Động (luồng đó đóng gói sẵn rồi máy tự làm trong WinPE, kỹ thuật
+viên không có mặt). Module này dành cho lúc bạn đang đứng tại máy:
+boot USB WinPE, mở CaiDatWinWinPE.exe từ ổ dữ liệu/USB rồi cài.
+
+Cách hoạt động:
+- Tự nhận diện môi trường: trong WinPE thì hiện giao diện cài đặt;
+  trong Windows thường chỉ hiện mục "Chuẩn bị" để chép sẵn công cụ
+  ra USB/ổ dữ liệu (kèm WinPEInstall.exe nếu có) cho lần dùng sau.
+- Mục 1 NGUỒN: chọn file .iso (cần WinPE có PowerShell để mount —
+  nếu không có, công cụ báo rõ và hướng dẫn chọn trực tiếp file
+  sources\install.wim) hoặc chọn thẳng install.wim/.esd/.swm.
+  Danh sách phiên bản đọc bằng DISM như wizard.
+- Mục 2 ĐÍCH: liệt kê phân vùng bằng Win32 API (không dùng WMI) +
+  đối chiếu chéo diskpart và lệnh vol; hiện nhãn/dung lượng/serial
+  và nội dung hiện có (có Windows cũ? có dữ liệu người dùng?).
+  Ổ chứa chính công cụ và ổ chứa nguồn bị LOẠI TRỪ mặc định — muốn
+  chọn phải bật ô ghi đè riêng kèm cảnh báo. Ổ RAM X: của WinPE
+  không làm đích.
+- Mục 3 TUỲ CHỌN: Format (mặc định TẮT; bật thì phải NHẬP ĐÚNG
+  SERIAL của ổ đích mới cho cài), thư mục driver inject offline,
+  autounattend (tên máy + tài khoản admin + AutoLogon, cùng bản
+  sinh của wizard), thư mục custom cạnh exe được copy nguyên trạng
+  vào ProgramData\QSU\custom của Windows mới.
+- Thực thi: kiểm tra lại serial ổ đích ngay trước khi ghi (lệch là
+  dừng), format (nếu chọn) → DISM apply image (hiện % tiến độ) →
+  inject driver → ghi autounattend → copy custom → bcdboot
+  UEFI/BIOS. Lỗi ở bước nào dừng và báo đúng bước đó. Log đầy đủ
+  nằm ở <ổ chứa nguồn>:\QSU-Logs\winpe-manual-*.log. Nút "Khởi
+  động lại" chỉ bật sau khi cài thành công toàn bộ.
+
+MỚI TRONG v0.5 — GIAO DIỆN CHUẨN WINDOWS
+------------------------------------------
+Giao diện chuẩn Windows sáng, chữ lớn dễ đọc — chức năng không đổi.
+
+Theo phản hồi của bạn (giao diện tối tự vẽ khó đọc), toàn bộ công cụ —
+launcher và cả 8 module — đã bỏ hẳn lớp sơn tối tự vẽ (nút vẽ tay,
+nền tối, chữ trắng trên nền đen) và chuyển về giao diện Windows
+chuẩn: nền sáng mặc định của hệ thống, chữ đen, nút bấm và danh sách
+dùng đúng kiểu Windows. Cỡ chữ được tăng lên rõ rệt (chữ nội dung
+~11pt, tiêu đề ~14pt in đậm), nút bấm cao tối thiểu 32px, khoảng
+cách giữa các phần tử thoáng hơn, cửa sổ mỗi module cũng lớn hơn
+một chút. Mọi chức năng, thao tác và file log giữ nguyên 100% như
+v0.4 — chỉ thay cách trình bày.
+
+Lưu ý khi test bản này: mở thử launcher + vài module xem chữ có rõ,
+có bị cắt dòng ở các nhãn dài không; nếu Windows đang để tỉ lệ
+phóng 125% thì kiểm tra thêm ở tỉ lệ đó. Hai chỗ trình bày thay đổi
+đáng chú ý: (1) nhãn cảnh báo trong module Tắt BitLocker và nhãn
+kết luận kiểm tra trong wizard Cài Đặt Win trước đây có màu riêng
+(vàng/xanh/đỏ), nay hiện bằng màu chữ mặc định — nội dung chữ vẫn
+giữ nguyên ý nghĩa; (2) các nút chọn chế độ trong wizard Cài Đặt
+Win thể hiện trạng thái bằng ký hiệu ●/○ trong chữ của nút như cũ.
+
+MỚI TRONG v0.4 — TUỲ CHỈNH WINDOWS
+-----------------------------------
+Module ưu tiên số 2 của bạn, nay đã xây xong bằng Rust. Vì script gốc
+bị Enigma Protector mã hoá (chưa dump được danh sách tweak chính xác
+của bản gốc), danh mục tinh chỉnh của bản rebuild được biên soạn theo
+catalogue chuẩn cộng đồng: Sophia Script for Windows (farag2, MIT —
+công cụ tinh chỉnh Windows được bảo trì nghiêm túc nhất hiện nay),
+đối chiếu thêm winutil (MIT). Có ghi công trong nút "Giới thiệu" của
+module. Sau này có dump bộ nhớ, em sẽ đối chiếu bổ sung các tweak đặc
+thù của bản gốc nếu có.
+
+Nội dung: 49 tinh chỉnh chia 5 nhóm + 1 nhóm gỡ ứng dụng:
+- Quyền riêng tư & Telemetry (9): tắt DiagTrack, mã quảng cáo, lịch
+  sử hoạt động, trải nghiệm tuỳ biến, gợi ý ứng dụng/quảng cáo, theo
+  dõi ứng dụng đã mở, thu thập chữ viết/gõ phím, tác vụ CEIP, tác vụ
+  thu thập tương thích ứng dụng.
+- Giao diện & Explorer (11): hiện đuôi file, hiện file ẩn, hiện file
+  hệ thống, mở Explorer vào This PC, chế độ tối, tắt Widgets, căn trái
+  taskbar Win 11, thu gọn ô tìm kiếm, tắt trong suốt, ô tick chọn file,
+  đường dẫn đầy đủ trên thanh tiêu đề.
+- Hiệu năng (9): Game Mode, tắt ghi hình nền Game DVR, gói nguồn
+  Ultimate Performance, bỏ độ trễ ứng dụng khởi động, ưu tiên hiệu
+  năng cho hiệu ứng hình ảnh, mở menu tức thì, tắt Power Throttling,
+  tăng tốc GPU (HAGS), tắt tăng tốc chuột.
+- Hệ thống (11): đường dẫn dài, NumLock khi khởi động, thông báo
+  trạng thái chi tiết, thông số BSOD, không tự khởi động lại sau cập
+  nhật khi có người dùng, hiện phiên bản Windows trên Desktop, tắt
+  AutoRun, tắt Trợ giúp từ xa, không tự mở lại ứng dụng sau reboot,
+  rút ngắn thời gian chờ tắt máy, tắt Fast Startup.
+- Menu ngữ cảnh & Tính năng (9): tắt Cortana, tắt Bing trong Start,
+  tắt Copilot, menu chuột phải đầy đủ kiểu Win 10 trên Win 11, ẩn
+  Meet Now, tắt Tin tức & thời tiết Win 10, tắt Search Highlights,
+  ẩn Chat Teams, ẩn Task View.
+- Gỡ ứng dụng rác (Appx): liệt kê các gói Store trong danh sách tuyển
+  chọn 27 gói ĐANG CÀI trên máy (Tin tức Bing, Solitaire, Skype Store,
+  Clipchamp...) và gỡ cho NGƯỜI DÙNG HIỆN TẠI — cài lại được từ
+  Microsoft Store. Các gói có thể đang được dùng thật (Phone Link,
+  Xbox, Mail & Lịch...) được đánh dấu "Cần cân nhắc". Công cụ CHỦ
+  ĐÍCH không gỡ gói provisioned (gói gốc theo máy).
+
+Cách dùng an toàn:
+- Mỗi tinh chỉnh hiện TRẠNG THÁI THẬT đọc từ hệ thống (Đã áp dụng /
+  Chưa áp dụng / Không rõ) và đều có nút HOÀN TÁC về mặc định Windows.
+- Áp dụng từng mục (chọn rồi bấm Áp dụng, hoặc nhấp đúp), hoặc tick
+  nhiều mục rồi áp dụng/hoàn tác hàng loạt. Có tìm kiếm không dấu.
+- Trước lần áp dụng ĐẦU TIÊN của mỗi phiên, công cụ hỏi có tạo điểm
+  khôi phục hệ thống không (nên chọn Có). Có nút "Tạo điểm khôi phục"
+  riêng ở góc trên.
+- Mọi thao tác đều ghi vào TuyChinh_Log.txt cạnh file exe.
+- Một số tinh chỉnh cần đăng xuất/khởi động lại Explorer hoặc khởi
+  động lại máy mới thấy hiệu quả (menu chuột phải cổ điển, HAGS...).
+
+MỚI TRONG v0.3 — 6 MODULE
+-------------------------
+1. Backup/Restore Driver: quét toàn bộ driver bên thứ ba bằng WMI
+   (Win32_PnPSignedDriver), lọc theo 6 nhóm thiết bị (Graphics / Audio /
+   Network / Storage / Input / Other), tuỳ chọn chỉ hiện driver không
+   phải Microsoft (mặc định bật), tìm kiếm bỏ dấu. Backup bằng
+   pnputil /export-driver vào thư mục con theo tên file INF; Restore
+   cài lại mọi file .inf trong thư mục backup (pnputil /add-driver)
+   rồi quét lại thiết bị; có nút Xuất HTML danh sách driver.
+   Log: DriverTool_Log.txt cạnh file exe.
+2. Tắt BitLocker: hiện trạng thái mã hoá của mọi ổ cố định; chọn ổ rồi
+   bấm tắt — công cụ chạy manage-bde -off và theo dõi % giải mã theo
+   thời gian thực. Có cảnh báo rõ trước khi tắt. Giải mã chạy nền
+   trong Windows, đóng công cụ không ảnh hưởng.
+   Log: Bitlocker_Log.txt cạnh file exe.
+3. Sao Lưu/Quản lý Wifi: liệt kê hồ sơ Wifi đã lưu, xuất các hồ sơ đã
+   tick ra thư mục tuỳ chọn KÈM mật khẩu (để mang sang máy khác), nhập
+   lại hồ sơ từ thư mục chứa file .xml, và xem mật khẩu đã lưu ngay
+   trong công cụ. Log: WifiTool_Log.txt cạnh file exe.
+4. Dọn Rác Máy Tính: quét dung lượng từng mục TRƯỚC (Temp người dùng,
+   Temp Windows, Thùng rác, cache Windows Update, cache hình thu nhỏ /
+   biểu tượng, cache Chrome + Edge theo từng hồ sơ, file Delivery
+   Optimization), chỉ tick sẵn các mục an toàn; bấm Dọn rác sẽ có hộp
+   xác nhận liệt kê mục + tổng dung lượng. KHÔNG bao giờ đụng tới
+   Downloads / Documents. Log: DonRac_Log.txt cạnh file exe.
+5. Quản Lý Update Windows: hiện trạng thái 3 dịch vụ wuauserv /
+   UsoSvc / BITS; Bật cập nhật tự động (khôi phục mặc định Windows +
+   gỡ chính sách chặn), Tắt cập nhật (dừng + vô hiệu hoá dịch vụ +
+   NoAutoUpdate=1 — đảo ngược được bằng nút Bật), Kiểm tra cập nhật
+   ngay (mở trang Cài đặt Windows Update), Đặt lại Windows Update
+   (đăng ký lại các DLL chuẩn + khởi động lại dịch vụ, dùng khi
+   Windows Update báo lỗi). Log: UpdateTool_Log.txt cạnh file exe.
+6. Phím Tắt BIOS: bảng tra phím vào BIOS / Boot Menu của 16 hãng
+   (Dell, HP, Lenovo, Asus, Acer, MSI, Gigabyte, ASRock, Apple,
+   Surface, Toshiba, Samsung, Sony VAIO, Fujitsu, Intel NUC, LG),
+   có ô tìm kiếm bỏ dấu.
+
+CHƯA CÓ TRONG v0.6
+------------------
+- Khoảng 22 nút còn lại: đang xây theo từng đợt tiếp theo.
+- Danh sách tweak RIÊNG của bản gốc Tuỳ Chỉnh Windows vẫn chờ đối
+  chiếu bằng memory dump (cách 2 bạn sẽ cấp máy test sau) — bản v0.5
+  dùng catalogue chuẩn Sophia Script như đã nói ở trên, không chờ nữa.
+
+MODULE CÀI ĐẶT WIN TỰ ĐỘNG — ĐÃ LÀM ĐƯỢC
+----------------------------------------
+- Kiểm tra tiền đề: phiên bản Windows hiện tại, UEFI/Legacy + GPT/MBR,
+  trạng thái BitLocker, dung lượng trống, nguồn điện/pin, key OEM trong BIOS.
+- Tự nhận diện ổ Data bằng file marker .qsu_data_drive (không đoán theo
+  ký tự ổ). Mọi log nằm ở <Data>:\QSU-Logs\, backup driver ở
+  <Data>:\QSU-DriverBackup\.
+- Nguồn ISO: tự quét *.iso trên các ổ dữ liệu, chọn file thủ công, hoặc tải
+  từ kho online của bạn (xem settings.json bên dưới). File tải về có resume
+  khi đứt mạng và BẮT BUỘC kiểm SHA-256 — bản ghi kho thiếu SHA-256 sẽ bị
+  từ chối tải.
+- Đọc danh sách phiên bản (edition) trong ISO bằng DISM, tự chọn edition
+  trùng với Windows đang chạy; chặn cài đè nếu build ISO thấp hơn build
+  hiện tại.
+- Cài đè (giữ ứng dụng + dữ liệu): chạy setup.exe của ISO, tự theo dõi
+  tiến độ trong log Panther ngay trên giao diện.
+- Cài mới từ xa (qua WinPE): đóng gói bộ cài vào <Data>:\QSU-Stage, đăng
+  ký BCD cho máy tự boot vào WinPE đúng MỘT lần; trong WinPE máy tự format
+  ĐÚNG phân vùng OS (đối chiếu serial ổ, sai là dừng), apply image, inject
+  driver, rồi tự khởi động vào Windows mới với autounattend (ngôn ngữ
+  vi-VN, múi giờ SE Asia Standard Time, bỏ qua toàn bộ màn hình OOBE, tạo
+  tài khoản admin + tự đăng nhập lần đầu theo thông tin bạn nhập ở wizard).
+  Ổ Data không bao giờ bị đụng tới.
+
+CẤU HÌNH (settings.json)
+------------------------
+Module cài đặt chạy hoàn toàn bằng giá trị mặc định nếu không có cấu hình.
+Muốn dùng kho ISO online / WinPE riêng / thư mục driver lưu trữ riêng:
+copy settings.example.json thành settings.json đặt CẠNH file
+modules\CaiDatWinTuDong.exe rồi sửa:
+  catalogueUrl       URL file JSON danh mục ISO của bạn, dạng
+                     {"images":[{"name":"...","edition":"...",
+                     "url":"...","size":123,"sha256":"..."}]}
+  winpeWimPath       Đường dẫn file WinPE .wim riêng (để trống = dùng
+                     boot.wim trong ISO)
+  storageDriversPath Thư mục driver lưu trữ (IRST...) inject khi cài mới
+  downloadFolder / logsFolder / stagingFolder: tên thư mục trên ổ Data.
+
+THƯ MỤC "custom" — PAYLOAD TỰ DO CỦA BẠN
+---------------------------------------
+Nếu bạn tạo thư mục tên "custom" CẠNH file CaiDatWinTuDong.exe, toàn bộ
+nội dung trong đó được sao nguyên trạng vào bản Windows mới tại
+C:\ProgramData\QSU\custom (cả hai đường cài đè và cài mới). Công cụ KHÔNG
+đọc hiểu và KHÔNG tự chạy nội dung này — bạn tự đặt script/công cụ của
+mình vào và tự chạy sau khi Windows mới lên.
+
+CHỦ ĐÍCH KHÔNG CÓ TRONG BẢN NÀY
+-------------------------------
+- Không có agent hậu cài: công cụ KHÔNG tự cài ứng dụng âm thầm
+  (UltraViewer, Chrome...) ở lần đăng nhập đầu tiên, KHÔNG lưu sẵn mật
+  khẩu truy cập từ xa trong file cấu hình cài đặt. Việc cài phần mềm sau
+  khi Windows lên do bạn tự làm (hoặc dùng thư mục custom ở trên).
+- Không kích hoạt Windows/Office kiểu KMS/crack — chỉ dùng key chính
+  hãng / key OEM / bản quyền số như Windows Setup mặc định.
+- Không cổng key bản quyền, không telemetry, không tự cài chứng chỉ gốc,
+  không tự thêm ngoại lệ Defender, không tự cập nhật từ GitHub của tác
+  giả bản gốc.
+
+LƯU Ý TEST
+----------
+- Chế độ CÀI MỚI HOÀN TOÀN (MỚI ở v0.7) mới biên dịch sạch, CHƯA
+  chạy thử trên máy thật — đây là chế độ phá huỷ mạnh nhất của bộ
+  công cụ, chỉ test trên MÁY THỬ / đĩa thừa. Gợi ý test theo thứ tự:
+  (1) MÁY 2 Ổ ĐĨA: ổ Data/staging ở đĩa 1, đích xoá là đĩa 2 — chạy
+  wizard đường Cài mới + chọn "Xoá toàn bộ ổ đĩa": kiểm tra danh
+  sách phân vùng của đĩa 2 hiện đủ, nhập SAI serial phải bị chặn,
+  nhập đúng mới qua; để máy tự reboot vào WinPE chạy hết; sau khi
+  vào Windows mới, mở Disk Management kiểm tra bố cục (EFI 260MB /
+  MSR 16MB / Windows / Recovery 600MB) và kiểm tra WinRE: thư mục
+  Recovery\WindowsRE trên phân vùng Recovery phải có Winre.wim,
+  chạy `reagentc /info` xem trạng thái; ổ Data ở đĩa 1 phải còn
+  nguyên. (2) MÁY 1 Ổ ĐĨA: staging và Windows nằm chung một đĩa —
+  wizard PHẢI từ chối chế độ xoá toàn bộ (báo đĩa đích chứa ổ
+  Data); thử tương tự trong module WinPE: dòng đĩa chứa công cụ/
+  nguồn phải ghi BỊ CẤM và không chọn cài được. (3) Trong WinPE,
+  thử rút/cắm thêm một USB giữa lúc chọn đích và lúc bấm cài —
+  tầng thực thi đối chiếu lại serial, lệch là dừng an toàn.
+  (4) Test cả máy Legacy BIOS nếu có (bố cục MBR: System Reserved
+  100MB active + Windows + Recovery 600MB). (5) Chạy lại đường Cài
+  mới GIỮ NGUYÊN PHÂN VÙNG (mặc định) một lần để chắc chắn hành vi
+  cũ không đổi. Chụp màn hình + gửi kèm file log trong QSU-Logs
+  nếu có lỗi.
+- Module Cài Đặt Win=WinPE (MỚI ở v0.6) mới biên dịch sạch, CHƯA
+  chạy thử trong WinPE thật. Gợi ý test trên MÁY THỬ với USB WinPE:
+  (1) mở module trong Windows thường trước — phải thấy chế độ
+  Chuẩn bị, chép thử công cụ ra USB; (2) boot WinPE từ USB đó, mở
+  module từ USB — phải tự nhận diện WinPE và hiện giao diện cài;
+  (3) kiểm tra danh sách phân vùng: ký tự/nhãn/serial có khớp lệnh
+  `vol` và diskpart không, ổ chứa công cụ + ổ chứa nguồn có bị
+  đánh dấu LOẠI TRỪ không; (4) nạp thử một ISO (nếu WinPE có
+  PowerShell) và một file install.wim trực tiếp — danh sách phiên
+  bản phải đọc được; (5) cài thử vào một phân vùng phụ trống: thử
+  KHÔNG format trước, rồi thử có format (phải nhập serial); (6)
+  sau khi cài xong, nút Khởi động lại bật — reboot phải vào được
+  Windows mới với đúng tên máy/tài khoản đã nhập; (7) kiểm tra log
+  ở <ổ nguồn>:\QSU-Logs\. Chụp màn hình lỗi (nếu có) gửi lại cho em.
+- Bản v0.5 chỉ đổi GIAO DIỆN (xem mục MỚI TRONG v0.5 ở trên): ưu
+  tiên mở launcher và từng module kiểm tra độ dễ đọc, chữ có bị cắt
+  ở nhãn dài không, và kiểm tra thêm ở tỉ lệ phóng Windows 125%
+  nếu máy test đang dùng. Chức năng giữ nguyên như v0.4 nên không
+  cần test lại logic, trừ khi phát hiện nút/ô nào hiển thị lệch vị
+  trí thì chụp màn hình gửi lại cho em.
+- Module Tuỳ Chỉnh Windows (từ v0.4) cũng mới biên dịch sạch, CHƯA chạy
+  thử trên máy Windows thật. Gợi ý test an toàn: mở module xem trạng
+  thái 49 tinh chỉnh có khớp thực tế không → bấm "Tạo điểm khôi phục"
+  → áp dụng thử 1 tinh chỉnh an toàn (Hiện đuôi file) rồi Hoàn tác →
+  mở nhóm Gỡ ứng dụng rác xem danh sách gói có đúng không (chưa cần
+  gỡ thật) → thử tắt tác vụ CEIP và gói Ultimate Performance nếu là
+  máy bàn. Chụp màn hình lỗi (nếu có) gửi lại cho em.
+- Cả 6 module của v0.3 cũng CHƯA chạy thử trên máy Windows thật. Gợi ý
+  thứ tự test an toàn: Phím Tắt BIOS (chỉ xem) → Sao Lưu Wifi (xuất thử
+  ra thư mục tạm) → Backup/Restore Driver (quét + xuất HTML trước,
+  backup thử 1-2 driver) → Dọn Rác (quét dung lượng, dọn thử mục Temp)
+  → Quản Lý Update (xem trạng thái, bấm Kiểm tra cập nhật) → Tắt
+  BitLocker (chỉ test trên máy thử có ổ phụ đã bật BitLocker, vì giải
+  mã là thao tác thật và lâu).
+- Module cài đặt: đây là bản build đầu tiên: mới biên dịch sạch, CHƯA
+  chạy thử trọn vẹn trên máy Windows thật. Hãy test trên MÁY THỬ (không
+  phải máy đang làm việc), ưu tiên test đường Cài đè trước.
+- Trước khi bấm TIẾN HÀNH CÀI ĐẶT, wizard luôn hiện bảng tóm tắt để xác
+  nhận; với đường Cài mới, sau khi máy reboot vào WinPE thì không huỷ
+  được nữa.
+- Nếu giao diện hiển thị lạ sau khi cập nhật bản mới, không áp dụng ở đây
+  (đây là ứng dụng desktop, không phải web).
