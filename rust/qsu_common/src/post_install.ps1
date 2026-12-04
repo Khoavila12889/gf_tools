@@ -246,11 +246,22 @@ function Invoke-PostInstall {
         Start-UltraViewerDesktop
         $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root 'PostInstall-status.json') -Encoding UTF8
         if(@($results | Where-Object {$_.status -eq 'failed'}).Count -eq 0) {
+            # Completion sequence (v0.7.39): everything installed ->
+            # clear the downloaded-installer cache -> write the final
+            # log lines -> send the completion report to Telegram +
+            # Zalo relay. The cache is $script:Cache (Installers); the
+            # Telegram outbox and the status file live in Root and are
+            # NOT touched, and manual apps are already extracted into
+            # Manual\<Id>, so clearing the cache loses nothing.
+            try {
+                Get-ChildItem -LiteralPath $script:Cache -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                Write-SetupLog 'Installer cache cleared after completion'
+            } catch {Write-SetupLog 'Could not clear installer cache'}
+            Write-SetupLog 'All applications processed (installed silently or prepared for manual install). No forced restart.'
             $notified=$false
             try {$notified=Send-SetupNotification $results}catch{Write-SetupLog 'Telegram worker failed; application setup remains complete'}
             try {if(Get-Command Send-RelaySetupNotification -ErrorAction SilentlyContinue){$null=Send-RelaySetupNotification $results}}catch{Write-SetupLog 'Relay notification worker failed'}
             if($notified){Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue}
-            Write-SetupLog 'All applications processed (installed silently or prepared for manual install). No forced restart.'
         } else {
             Write-SetupLog 'Some applications failed; retry pending. Other completed installations are preserved.'
             if($attempt -ge 11){

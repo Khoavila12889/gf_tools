@@ -3320,9 +3320,37 @@ fn exec_clean(
         }
     }
 
-    if let Err(e) = qsu_common::post_install::copy_host_telegram_config(&stage_dir) {
-        fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
-        return;
+    // --- Cấu hình Telegram cho máy mới (v0.7.39): wizard TỰ SINH
+    // Telegram.json vào staging từ Bot Token + Chat ID trong chính
+    // cấu hình thông báo của nó. Trước đây bước này chỉ SAO CHÉP một
+    // file Telegram.json phải tồn tại sẵn (script configure-telegram.ps1
+    // tạo tay cạnh .exe hoặc trong ProgramData của máy chạy wizard) —
+    // chạy wizard từ USB thì file đó không đi kèm, sao chép lặng lẽ
+    // bỏ qua, máy mới thiếu Telegram.json và PostInstall bỏ qua luôn
+    // tin hoàn tất cài đặt (log chỉ ghi "Telegram not configured") —
+    // ca thực địa khoa-2 ngày 2026-12-04. Nay: wizard có cấu hình thì
+    // tự sinh file; không có mới rơi về sao chép file sẵn; cả hai đều
+    // không có thì CẢNH BÁO rõ trong log staging thay vì lặng lẽ.
+    if settings.notify_enabled {
+        match qsu_common::post_install::write_telegram_config(
+            &stage_dir,
+            &settings.telegram_bot_token,
+            &settings.telegram_chat_id,
+        ) {
+            Ok(true) => log.line("[Cơ chế] Thông báo (v0.7.39): đã sinh Telegram.json cho máy mới từ cấu hình Telegram của wizard — cài xong, máy mới sẽ tự gửi tin hoàn tất cài đặt về Telegram."),
+            Ok(false) => match qsu_common::post_install::copy_host_telegram_config(&stage_dir) {
+                Ok(true) => log.line("[Cơ chế] Thông báo (v0.7.39): cấu hình Telegram trong wizard trống hoặc không hợp lệ — đã dùng Telegram.json có sẵn cạnh wizard hoặc trong ProgramData của máy chạy wizard."),
+                Ok(false) => log.line("CẢNH BÁO: không chuẩn bị được Telegram.json cho máy mới (wizard chưa nhập Bot Token + Chat ID, cũng không có Telegram.json có sẵn) — máy mới sẽ KHÔNG gửi tin hoàn tất cài đặt về Telegram. Ca cài vẫn tiếp tục."),
+                Err(e) => {
+                    fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
+                    return;
+                }
+            },
+            Err(e) => {
+                fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
+                return;
+            }
+        }
     }
     // [Cơ chế] (v0.7.24): dòng đầu ca staging ghi rõ hồ sơ triển
     // khai — hai ca test v0.7.21/v0.7.22 chạy nhầm hồ sơ STANDARD
