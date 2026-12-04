@@ -6430,19 +6430,20 @@ fn on_preflight(app: &Rc<App>, pf: Preflight) {
         app.inp_computer.set_text(&sys::computer_name());
     }
     if app.inp_user.text().is_empty() {
-        // (v0.7.36) %USERNAME% trong WinPE ngoại (boot USB kiểu
-        // Anhdv) là "SYSTEM" — tên Windows CẤM đặt cho tài khoản cục
-        // bộ; nạp thẳng vào ô tài khoản thì bản Windows mới sẽ
-        // không tạo được admin nào để đăng nhập (thực địa
-        // 2026-12-03). Tên môi trường không hợp lệ thì rơi về
-        // "Admin"; kiểm tra chặn cứng lần nữa ở bước staging.
-        let env_user = std::env::var("USERNAME").unwrap_or_default();
-        let prefill = if valid_admin_user(&env_user) {
-            env_user.trim().to_string()
-        } else {
-            "Admin".to_string()
-        };
-        app.inp_user.set_text(&prefill);
+        // (v0.7.40) BỎ nguồn tự điền %USERNAME% của máy chạy wizard
+        // (cơ chế thêm ở v0.7.36). Thực địa 2026-12-04, HAI ca liên
+        // tiếp cùng vấp: máy "khoa-2" (buổi sáng) và máy "demo"
+        // (buổi trưa) — wizard chạy trên máy có user hiện tại là
+        // "licen" nên ô tài khoản lặng lẽ thành "licen", trong khi
+        // người cài chỉ đặt TÊN MÁY ("khoa"/"demo"); máy mới tạo
+        // tài khoản "licen", người cài remote bằng tên mình đặt
+        // thì trượt cả hai ca. Tên user của MÁY CHẠY WIZARD không
+        // có ý nghĩa gì với tài khoản của MÁY ĐÍCH. Nay ô tài
+        // khoản luôn khởi đầu "Admin" — cố định, giống nhau trên
+        // mọi máy chạy wizard; muốn tên khác thì gõ thẳng vào ô.
+        // Chặn cứng tên không hợp lệ vẫn giữ ở bước staging
+        // (valid_admin_user).
+        app.inp_user.set_text("Admin");
     }
     {
         let m = app.model.borrow();
