@@ -182,6 +182,104 @@ fn format_os_partition(log: &Arc<Logger>, letter: char) -> bool {
 /// Trích phần trăm từ một segment output của DISM (dạng
 /// "[==== 82.0% ====]" hoặc "82.0%") — None nếu segment không mang
 /// phần trăm hợp lệ 0..=100.
+/// (v0.7.42) TẮT HẲN Windows Update trên bản Windows mới — ghi
+/// thẳng vào registry OFFLINE ngay trong WinPE, trước lần boot đầu
+/// tiên, cho cả hai hồ sơ STANDARD + CORE. Anh Khoa chốt
+/// 2026-12-04: "Tắt hẳn, kỹ thuật chủ động bật khi cần" — ca thực
+/// địa máy "demo" cùng ngày cho thấy Windows Update của bản mới tự
+/// chạy trong cửa sổ đăng nhập đầu và khởi động lại máy giữa lúc
+/// hậu cài (máy mất Tailscale từ 11:14, tin hoàn tất không về).
+/// Hai lớp: (1) policy `NoAutoUpdate = 1` trong hive SOFTWARE —
+/// Windows Update không tự kiểm tra/tải/cài ở mọi pha (kể cả bước
+/// kiểm tra update của OOBE); (2) `Start = 4` (Disabled) cho
+/// wuauserv + UsoSvc + WaaSMedicSvc trong hive SYSTEM — Medic là
+/// dịch vụ chuyên tự bật lại Windows Update nên phải tắt cùng,
+/// thiếu nó thì "tắt hẳn" không bền. Mọi lệnh qua `reg.exe` của
+/// chính WinPE, đọc lại để kiểm chứng khi hive còn nạp. Lỗi ở bước
+/// nào thì ghi CẢNH BÁO rõ trong log cài đặt và cài đặt VẪN TIẾP
+/// TỤC — một tuỳ chọn phụ không được phép chặn cả ca cài; kỹ thuật
+/// nhìn log là biết Windows Update đã tắt thật hay chưa.
+fn disable_windows_update_offline(log: &Arc<Logger>, os_root: &str) {
+    let reg = {
+        let sr = std::env::var("SystemRoot").unwrap_or_else(|_| "X:\\Windows".to_string());
+        let p = Path::new(&sr).join("System32").join("reg.exe");
+        if p.exists() {
+            p.to_string_lossy().into_owned()
+        } else {
+            "reg".to_string()
+        }
+    };
+    let run = |args: &[&str]| -> bool {
+        match cmd::run_logged(log, &reg, args) {
+            Ok(out) => out.code == Some(0),
+            Err(_) => false,
+        }
+    };
+    let config_dir = Path::new(os_root).join("Windows").join("System32").join("config");
+    let mut done: Vec<&str> = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+
+    // --- Lớp 1: policy NoAutoUpdate trong hive SOFTWARE ---
+    let soft = config_dir.join("SOFTWARE").to_string_lossy().into_owned();
+    if run(&["load", "HKLM\\QSU_OFF_SOFT", &soft]) {
+        let au = "HKLM\\QSU_OFF_SOFT\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU";
+        let added = run(&["add", au, "/v", "NoAutoUpdate", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        let verified = added
+            && match cmd::run_capture(&reg, &["query", au, "/v", "NoAutoUpdate"]) {
+                Ok(out) => out.stdout.contains("0x1"),
+                Err(_) => false,
+            };
+        if verified {
+            done.push("policy NoAutoUpdate=1");
+        } else {
+            failed.push("policy NoAutoUpdate");
+        }
+        let _ = run(&["unload", "HKLM\\QSU_OFF_SOFT"]);
+    } else {
+        failed.push("nạp hive SOFTWARE");
+    }
+
+    // --- Lớp 2: vô hiệu dịch vụ trong hive SYSTEM ---
+    let sys_hive = config_dir.join("SYSTEM").to_string_lossy().into_owned();
+    if run(&["load", "HKLM\\QSU_OFF_SYS", &sys_hive]) {
+        let mut svc_ok = 0usize;
+        let mut svc_total = 0usize;
+        for cs in ["ControlSet001", "ControlSet002"] {
+            let probe = format!("HKLM\\QSU_OFF_SYS\\{}\\Services\\wuauserv", cs);
+            let cs_exists = matches!(cmd::run_capture(&reg, &["query", &probe]),
+                Ok(out) if out.code == Some(0));
+            if !cs_exists {
+                continue;
+            }
+            for svc in ["wuauserv", "UsoSvc", "WaaSMedicSvc"] {
+                svc_total += 1;
+                let key = format!("HKLM\\QSU_OFF_SYS\\{}\\Services\\{}", cs, svc);
+                if run(&["add", &key, "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f"]) {
+                    svc_ok += 1;
+                }
+            }
+        }
+        if svc_total > 0 && svc_ok == svc_total {
+            done.push("vô hiệu wuauserv/UsoSvc/WaaSMedicSvc");
+        } else {
+            failed.push("vô hiệu dịch vụ Update");
+        }
+        let _ = run(&["unload", "HKLM\\QSU_OFF_SYS"]);
+    } else {
+        failed.push("nạp hive SYSTEM");
+    }
+
+    if failed.is_empty() {
+        log.line("[Cơ chế] Windows Update (v0.7.42): đã TẮT HẲN trên bản Windows mới trước lần boot đầu (policy NoAutoUpdate=1 + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc) — máy mới không tự kiểm tra/tải/cài update ở bất kỳ pha nào; kỹ thuật chủ động bật lại khi cần.");
+    } else {
+        log.line(&format!(
+            "[Cơ chế] CẢNH BÁO (v0.7.42): tắt Windows Update offline CHƯA trọn vẹn — xong: [{}]; lỗi: [{}]. Cài đặt vẫn tiếp tục; kiểm tra lại Windows Update trên máy mới sau khi cài.",
+            done.join(", "),
+            failed.join(", ")
+        ));
+    }
+}
+
 fn parse_dism_percent(seg: &str) -> Option<u32> {
     let pct_pos = seg.rfind('%')?;
     let before = &seg[..pct_pos];
@@ -687,6 +785,9 @@ fn run(ui: &ProgressUi) -> i32 {
 
     // --- Unattend + agent hậu cài vào bản Windows mới ---
     ui.set_phase("Đang chuẩn bị cấu hình khởi động đầu tiên", 84);
+    // (v0.7.42) Tắt hẳn Windows Update trên bản Windows mới —
+    // ghi registry offline TRƯỚC lần boot đầu, cả hai hồ sơ.
+    disable_windows_update_offline(&log, &os_root);
     let panther = Path::new(&os_root).join("Windows").join("Panther");
     if let Err(e) = std::fs::create_dir_all(&panther) {
         log.line(&format!("LỖI: Không tạo được thư mục Panther: {}", e));

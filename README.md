@@ -7,7 +7,7 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.41** — bản chốt trên nhánh `final`
+**Phiên bản hiện tại: v0.7.42** — bản chốt trên nhánh `final`
 (nhánh maintain về sau); xem lịch sử chi tiết trong
 [BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
 trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
@@ -41,6 +41,7 @@ liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md
   (ví dụ backend tự văng về trạng thái chưa đăng nhập — đã gặp thực
   địa 2026-12-02) thì tự join lại, người tại chỗ không phải làm gì.
   Đã đóng gói, chờ kiểm chứng thực địa.
+- **Máy mới tắt hẳn Windows Update ngay từ WinPE (v0.7.42):** theo chốt của anh Khoa (04/12/2026) — engine ghi registry offline vào bản Windows mới trước lần boot đầu: policy `NoAutoUpdate = 1` + vô hiệu ba dịch vụ `wuauserv`/`UsoSvc`/`WaaSMedicSvc`, nên máy mới không tự kiểm tra/tải/cài update ở bất kỳ pha nào (kể cả bước update của OOBE và cửa sổ hậu cài — nghi phạm làm ca demo đứt chuỗi). Kỹ thuật chủ động bật lại khi cần (cách bật lại ghi trong HUONG-DAN). Đã đóng gói, chờ ca cài mới kiểm chứng.
 - **Wizard mở là dùng ngay, không quét lúc khởi động (v0.7.41):** trước đây mỗi lần mở wizard là nó chạy hết lượt quét tiền đề (liệt kê đĩa, firmware, BitLocker, quét ISO mọi ổ) mới dùng được. Nay khởi động **không chạy tiến trình kiểm tra nào** — cửa sổ mở là thao tác được ngay (cấu hình thông báo, QR); lượt quét chỉ tự chạy khi chọn ISO để cài hoặc bấm "Quét lại", và nút cài vẫn chỉ bật khi đã quét xong như cũ. Bộ công cụ vốn không có cơ chế tự kiểm tra cập nhật nào. Đã đóng gói, chờ mở thử wizard kiểm chứng.
 - **Ô tài khoản không còn tự điền theo máy chạy wizard (v0.7.40):** thực địa 04/12/2026 hai ca liên tiếp (máy "khoa-2" và máy "demo") đều ra tài khoản `licen` dù người cài chỉ đặt tên máy — vì wizard tự nạp %USERNAME% của máy đang chạy nó (user "licen") vào ô tài khoản. Nay ô tài khoản luôn khởi đầu **"Admin"**, cố định trên mọi máy chạy wizard; muốn tên khác thì gõ thẳng vào ô. Đã đóng gói, chờ ca cài mới kiểm chứng tài khoản máy mới khớp đúng ô đã điền.
 - **Máy mới tự có cấu hình Telegram + trình tự hoàn tất hậu cài (v0.7.39):** thực địa 04/12/2026 máy cài xong, hậu cài chạy đủ nhưng không có tin hoàn tất — máy mới thiếu `Telegram.json` vì chuỗi hậu cài chỉ nhận file này bằng đường sao chép một file phải tạo tay sẵn bên máy chạy wizard (chạy từ USB là mất). Nay wizard **tự sinh Telegram.json vào bộ cài từ Bot Token + Chat ID trong tab Thông báo của chính nó** (không cần chạy script chuẩn bị nào; thiếu cấu hình thì log staging cảnh báo rõ thay vì lặng lẽ). Đồng thời trình tự hoàn tất trong PostInstall chốt lại: cài xong hết → **xoá cache bộ cài đã tải** (thư mục Installers) → ghi log chốt → **gửi báo hoàn tất lên Telegram + Zalo**. Đã đóng gói, chờ ca cài mới để kiểm chứng tin SETUP_COMPLETED.
