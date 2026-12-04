@@ -14,12 +14,16 @@ function Get-AppCatalogue {
     # — ca thuc dia 03/12/2026 tai dung file chinh hang nhung bi chan o
     # buoc doi chieu SHA256. Moi Hash phai du 64 ky tu hex (co unit test
     # trong post_install.rs canh giu).
+    # v0.7.43: file dem cua VLC doi ten VLC.exe -> VLCSetup.exe —
+    # bo cai VLC tu nhan dien tien trinh dang chay theo ten file,
+    # file dem trung ten vlc.exe khien no tuong VLC dang mo va tu
+    # dong o che do im lang (ca thuc dia may "vila" 04/12/2026).
     @(
         @{ Id='UltraViewer'; File='UltraViewer.exe'; Url='https://www.ultraviewer.net/en/UltraViewer_setup_6.6_en.exe'; Publisher='(DucFabulous|Duc Fabulous|UltraViewer)'; Hash=''; Paths=@('UltraViewer\UltraViewer_Desktop.exe','UltraViewer\UltraViewer.exe'); Args=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') },
         @{ Id='Chrome'; File='Chrome.msi'; Url='https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi'; Publisher='Google (LLC|Inc)'; Hash=''; Paths=@('Google\Chrome\Application\chrome.exe'); Args=@() },
         @{ Id='7-Zip'; File='7zip.exe'; Url='https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe'; Publisher=''; Hash='9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'; Paths=@('7-Zip\7z.exe'); Args=@('/S') },
         @{ Id='Notepad++'; File='NotepadPlusPlus.exe'; Url='https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe'; Publisher=''; Hash='CE3267F5C4E7E42F847E00F4B20234DA6150647203033CDDE34A69593EFC3152'; Paths=@('Notepad++\notepad++.exe'); Args=@('/S') },
-        @{ Id='VLC'; File='VLC.exe'; Url='https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe'; Publisher=''; Hash='9742689A50E96DDC04D80CEFF046B28DA2BEEFD617BE18166F8C5E715EC60C59'; Paths=@('VideoLAN\VLC\vlc.exe'); Args=@('/S') },
+        @{ Id='VLC'; File='VLCSetup.exe'; Url='https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe'; Publisher=''; Hash='9742689A50E96DDC04D80CEFF046B28DA2BEEFD617BE18166F8C5E715EC60C59'; Paths=@('VideoLAN\VLC\vlc.exe'); Args=@('/S') },
         @{ Id='SumatraPDF'; File='SumatraPDF.exe'; Url='https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64-install.exe'; Publisher=''; Hash='2BE4A27B83830EA07C6671C3557673D509544E5F70FC6B2DC8CC4388B302C1F2'; Paths=@('SumatraPDF\SumatraPDF.exe'); Args=@('-s','-install') },
         @{ Id='UniKey'; File='UniKey.zip'; Url='https://www.unikey.org/assets/release/unikey46RC2-230919-win64.zip'; Publisher=''; Hash='667B8D31B0D85FDC2CA17D54C4EAB870BA7269063C1DD53ACEC7897A97AF04E3'; Paths=@(); Args=@(); Manual=$true; CheckFile='UniKeyNT.exe' }
     )
@@ -214,6 +218,8 @@ function Invoke-PostInstall {
     try {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
+        # Dong dau phien ban o dau log (chuoi nay phai khop qsu_common::VERSION trong rust/qsu_common/src/lib.rs)
+        Write-SetupLog 'QSU Utility Rebuild v0.7.43 - PostInstall'
         Write-SetupLog ('Starting automatic application setup: '+((Get-AppCatalogue | ForEach-Object {$_.Id}) -join ', '))
         Restore-StagedWifiProfiles
         # FirstLogonCommands is elevated. Retry under this same admin account,

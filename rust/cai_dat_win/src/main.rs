@@ -3943,8 +3943,9 @@ NẾU WINPE KHÔNG LÊN ĐƯỢC
 /// trình duyệt file tích hợp / chống kẹt nút, và dọn cờ đổi
 /// mật khẩu trong autounattend của v0.7.19; các mục sau v0.7.19
 /// xem file markdown — mới nhất là đường vào sau cài
-/// (Remote Desktop + Tailscale) của v0.7.30, mục 22). Bản sao
-/// dạng markdown: docs/co_che_v0.7.30.md.
+/// (Remote Desktop + Tailscale) của v0.7.30, mục 22; đóng dấu
+/// phiên bản của v0.7.43, mục 23). Bản sao dạng markdown:
+/// docs/co_che_v0.7.43.md.
 const TAI_LIEU_TEXT: &str = r#"TÀI LIỆU CƠ CHẾ — CÀI MỚI QUA WINPE (cơ chế của bản build hiện tại)
 
 Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài mới từ xa (qua WinPE)". Quá trình gồm hai giai đoạn: chuẩn bị (staging) chạy trong Windows hiện tại bằng wizard này, và cài thật chạy trong WinPE bằng engine WinPEInstall.exe.
@@ -4082,8 +4083,13 @@ Từ v0.7.27 wizard có thêm tab "Thông báo": kỹ thuật viên bật thông
 - Điều kiện RDP được tính ngay ở wizard và nói rõ trước khi bắt đầu: bản Windows đích thuộc họ Home (Edition "Core*" hoặc tên chứa "Home") không làm RDP host được nên bỏ qua RDP; tài khoản admin để trống mật khẩu thì RDP không đăng nhập qua mạng được nên cũng bỏ qua RDP — cả hai trường hợp đều cảnh báo ngay trên giao diện và nhắc lại trong hộp xác nhận cuối (Tailscale vẫn áp dụng nếu có auth key). Auth key chứa ký tự ngoài chữ/số và các dấu - _ . : bị chặn ngay ở wizard.
 - Luồng dữ liệu và kỷ luật bí mật: stage.json chỉ mang ba cờ reentryEnabled / reentryRdp / reentryTailscale. Auth key KHÔNG vào stage.json, KHÔNG vào log, KHÔNG vào báo cáo — wizard ghi key vào file riêng reentry.key trong thư mục staging; engine trong WinPE đọc file đó, nhúng key duy nhất vào script Reentry.cmd rồi xoá file staging (ghi đè rỗng trước khi xoá, cùng cách xử lý file Wi-Fi XML chứa mật khẩu).
 - Engine (áp dụng cho cả hồ sơ STANDARD lẫn CORE): sinh Reentry.cmd vào ProgramData\QSU của Windows mới (ACL chỉ SYSTEM + Administrators) và nối một dòng call vào Windows\Setup\Scripts\SetupComplete.cmd — cùng bề mặt hợp nhất với khối khôi phục Wi-Fi và SetupComplete tối thiểu của hồ sơ CORE, không thay thế chúng. Lỗi ở bước này chỉ ghi cảnh báo vào log, không làm hỏng ca cài.
-- Reentry.cmd chạy một lần ở cuối giai đoạn setup (tài khoản SYSTEM): bật Remote Desktop (fDenyTSConnections = 0, GIỮ NGUYÊN NLA UserAuthentication = 1, dịch vụ TermService đặt tự khởi động, mở nhóm tường lửa Remote Desktop bằng tên rule chuẩn RemoteDesktop*) khi cờ RDP bật; cài Tailscale im lặng từ bộ cài *tailscale*.msi/.exe trong ProgramData\QSU\custom (nếu có) rồi chạy tailscale up --authkey <key> --hostname <tên máy wizard đặt> --unattended, thử lại tối đa 10 lần chờ mạng; ghi hai dòng trạng thái "RDP: ..." và "Tailscale: ..." vào ReentryReport.txt trong thư mục log trên ổ Data (tìm ổ bằng marker .qsu_data_drive) và một bản trong ProgramData\QSU; cuối cùng TỰ XOÁ chính nó (script chứa auth key) dù các bước thành công hay thất bại. Mọi lệnh trong script đều nuốt output — auth key không xuất hiện trong bất kỳ log hay báo cáo nào.
-- Giới hạn: không có bộ cài Tailscale trong thư mục custom thì bước Tailscale bỏ qua (báo cáo ghi rõ); auth key hết hạn hoặc máy chưa có mạng thì join tailnet thất bại, báo cáo ghi rõ, quá trình cài vẫn hoàn tất bình thường. Cơ chế này không đụng vào cơ chế hậu cài UltraViewer/Chrome/7-Zip hiện có và không thu thập hay gửi bất kỳ thông tin đăng nhập nào của người dùng cuối."#;
+- Reentry.cmd chạy một lần ở cuối giai đoạn setup (tài khoản SYSTEM): bật Remote Desktop (fDenyTSConnections = 0, GIỮ NGUYÊN NLA UserAuthentication = 1, dịch vụ TermService đặt tự khởi động, mở nhóm tường lửa Remote Desktop bằng tên rule chuẩn RemoteDesktop*) khi cờ RDP bật; cài Tailscale im lặng từ bộ cài *tailscale*.msi/.exe trong ProgramData\QSU\custom (nếu có); cài thêm sremote từ bộ cài *sremote*.msi/.exe trong custom (nếu có — đường remote dự phòng khi máy đích không có RDP host, v0.7.43; chỉ có file .zip thì ghi vào báo cáo chứ không tự cài) rồi chạy tailscale up --authkey <key> --hostname <tên máy wizard đặt> --unattended, thử lại tối đa 10 lần chờ mạng; ghi các dòng trạng thái "RDP: ...", "Tailscale: ..." và "SRemote: ..." vào ReentryReport.txt trong thư mục log trên ổ Data (tìm ổ bằng marker .qsu_data_drive) và một bản trong ProgramData\QSU; cuối cùng TỰ XOÁ chính nó (script chứa auth key) dù các bước thành công hay thất bại. Mọi lệnh trong script đều nuốt output — auth key không xuất hiện trong bất kỳ log hay báo cáo nào.
+- Giới hạn: không có bộ cài Tailscale trong thư mục custom thì bước Tailscale bỏ qua (báo cáo ghi rõ); auth key hết hạn hoặc máy chưa có mạng thì join tailnet thất bại, báo cáo ghi rõ, quá trình cài vẫn hoàn tất bình thường. Cơ chế này không đụng vào cơ chế hậu cài UltraViewer/Chrome/7-Zip hiện có và không thu thập hay gửi bất kỳ thông tin đăng nhập nào của người dùng cuối.
+
+23. ĐÓNG DẤU PHIÊN BẢN (v0.7.43)
+
+- Từ v0.7.43, mọi bề mặt của bộ công cụ đều đóng dấu phiên bản lấy từ MỘT hằng số chung trong thư viện dùng chung qsu_common: tiêu đề cửa sổ và dòng log đầu tiên của wizard này, chân màn hình tiến trình và dòng log đầu tiên của engine WinPE, tiêu đề launcher, và dòng đầu của log hậu cài (PostInstall.log). Mọi ảnh chụp màn hình hay đoạn log gửi về đều đọc ra ngay bản build đang chạy, không phải suy luận gián tiếp như trước.
+- Cùng bản: tên file của bộ cài VLC trong thư mục đệm của hậu cài đổi từ VLC.exe thành VLCSetup.exe. Bộ cài VLC tự nhận diện tiến trình đang chạy theo tên file: file đệm trùng tên khiến nó tưởng VLC đang mở và tự kết thúc ở chế độ im lặng dù chưa cài gì (ca thực địa máy "vila" 04/12/2026). Đổi tên file đệm — nội dung bộ cài và mã băm kiểm chứng không đổi."#;
 
 // ---------------------------------------------------------------------------
 // Trạng thái giao diện (luồng UI) + dựng cửa sổ
@@ -4384,10 +4390,14 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
 
     // --- Cửa sổ ---
     let mut window = Default::default();
+    let window_title = format!(
+        "Cài Đặt Windows Tự Động — Utility Rebuild v{}",
+        qsu_common::VERSION
+    );
     nwg::Window::builder()
         .size((1036, 812))
         .position((120, 30))
-        .title("Cài Đặt Windows Tự Động — Utility Rebuild")
+        .title(&window_title)
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
         .build(&mut window)
         .expect("window");
@@ -8123,6 +8133,14 @@ fn main() {
     // chọn ISO để cài (start_edition_load) hoặc khi bấm "Quét
     // lại"; nút TIẾN HÀNH vẫn chỉ bật khi đã có kết quả quét +
     // danh sách phiên bản ISO như cũ, nên luồng cài không đổi.
+    push_log(
+        &app.shared,
+        &app.notice.sender(),
+        &format!(
+            "Utility Rebuild v{} — wizard Cài Đặt Windows Tự Động.",
+            qsu_common::VERSION
+        ),
+    );
     push_log(
         &app.shared,
         &app.notice.sender(),

@@ -541,7 +541,7 @@ mod window {
 
                 // Credit ở chân màn hình.
                 let mut r = RECT { left: 40, top: h - 44, right: w - 40, bottom: h - 12 };
-                text(hdc, fonts.small, col_small(), "Utility Rebuild", &mut r, single);
+                text(hdc, fonts.small, col_small(), &format!("Utility Rebuild v{}", qsu_common::VERSION), &mut r, single);
             });
             EndPaint(hwnd, &ps);
         }

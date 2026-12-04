@@ -299,10 +299,11 @@ fn build_ui() -> (nwg::Window, Rc<AppState>) {
 
     // --- Cửa sổ chính ---
     let mut window = Default::default();
+    let window_title = format!("Utility Rebuild v{}", qsu_common::VERSION);
     nwg::Window::builder()
         .size((1120, 900))
         .position((200, 120))
-        .title("Utility Rebuild")
+        .title(&window_title)
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
         .build(&mut window)
         .expect("window");
@@ -331,7 +332,7 @@ fn build_ui() -> (nwg::Window, Rc<AppState>) {
     };
 
     // --- Header (toạ độ chuẩn: tiêu đề (16,8), phụ đề (16,40)) ---
-    let _lbl_title = add_label("Utility Rebuild", font_title, (16, 8), (560, 30));
+    let _lbl_title = add_label(&format!("Utility Rebuild v{}", qsu_common::VERSION), font_title, (16, 8), (560, 30));
     let _lbl_sub = add_label(
         "Chọn công cụ để bắt đầu công việc",
         font_normal,

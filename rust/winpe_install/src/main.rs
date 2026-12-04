@@ -314,7 +314,10 @@ fn main() {
     // diện, không ảnh hưởng luồng cài đặt hay dòng console.
     let ui = ProgressUi::start();
     ui.set_phase("Đang khởi động engine cài đặt", 0);
-    progress::mirror_line("=== QSU WinPEInstall v0.7.30 — engine cài đặt trong WinPE ===");
+    progress::mirror_line(&format!(
+        "=== QSU WinPEInstall v{} — engine cài đặt trong WinPE ===",
+        qsu_common::VERSION
+    ));
     let code = run(&ui);
     if code == 0 {
         std::process::exit(0);
@@ -395,7 +398,10 @@ fn run(ui: &ProgressUi) -> i32 {
             }
         })),
     ));
-    log.line("=== WinPEInstall bắt đầu ===");
+    log.line(&format!(
+        "=== WinPEInstall bắt đầu — Utility Rebuild v{} ===",
+        qsu_common::VERSION
+    ));
     log.line(&format!("Ổ Data: {} (serial stage ghi: {})", data_letter, cfg.data_volume_serial));
     log.line(&format!(
         "Image: {} index {} ({})",

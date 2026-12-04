@@ -12,9 +12,17 @@
 //!   2. Cài Tailscale im lặng từ thư mục `custom` đã được đưa
 //!      vào ProgramData\QSU của Windows mới, rồi chạy
 //!      `tailscale up --authkey ... --hostname <tên máy>` —
-//!      CHỈ khi có auth key (cờ `reentry_tailscale`).
-//!   3. Ghi hai dòng trạng thái vào báo cáo hoàn tất trên ổ
-//!      Data (và một bản trong ProgramData\QSU).
+//!      CHỈ khi có auth key (cờ `reentry_tailscale`). Cùng
+//!      bước này (v0.7.43, theo chốt của anh): cài thêm
+//!      sremote từ `custom` (glob *sremote*.msi/*.exe, chạy
+//!      im lặng đúng mẫu bộ cài Tailscale; chỉ có file .zip
+//!      thì ghi báo cáo là không tự cài, không giải nén) —
+//!      đường remote dự phòng khi máy đích không có RDP host
+//!      (ảnh Lite); sremote bind tailnet nên cài sau bộ cài
+//!      Tailscale và trước lệnh join.
+//!   3. Ghi các dòng trạng thái (RDP / Tailscale / sremote)
+//!      vào báo cáo hoàn tất trên ổ Data (và một bản trong
+//!      ProgramData\QSU).
 //!   4. TỰ XOÁ chính nó (script chứa auth key) dù các bước
 //!      trên thành công hay thất bại.
 //!
@@ -136,6 +144,7 @@ pub fn build_script(
     l.push(format!("set \"QSU_HOST={}\"", host));
     l.push("set \"RDP_STATUS=khong ap dung (wizard khong cho phep: ban Home hoac mat khau admin trong)\"".to_string());
     l.push("set \"TS_STATUS=khong ap dung (khong co auth key)\"".to_string());
+    l.push("set \"SR_STATUS=khong ap dung (khong co auth key)\"".to_string());
     if rdp {
         l.push("rem --- 1. Bat Remote Desktop (giu nguyen NLA) + nhom tuong lua + dich vu ---".to_string());
         l.push("reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 0 /f >nul 2>&1".to_string());
@@ -154,6 +163,23 @@ pub fn build_script(
         l.push("if not exist \"%TS_EXE%\" (".to_string());
         l.push("  for %%F in (\"%ProgramData%\\QSU\\custom\\*tailscale*.exe\") do \"%%~fF\" /quiet >nul 2>&1".to_string());
         l.push(")".to_string());
+        // Cài sremote (v0.7.43, theo chốt của anh 2026-12-04):
+        // cùng thư mục custom, cùng mẫu chạy im lặng như bộ cài
+        // Tailscale ở trên — đường remote dự phòng khi máy đích
+        // không có RDP host (ảnh Lite cắt sẵn). sremote bind
+        // tailnet (cổng 2209) nên cài SAU bộ cài Tailscale và
+        // TRƯỚC lệnh join ở dưới. Không có bước kiểm chứng sau
+        // cài (không rõ đường dẫn/CLI của sremote) — trạng thái
+        // chỉ ghi đã chạy bộ cài hay chưa, đúng kỷ luật của
+        // bước RDP ở trên. Chỉ có file .zip thì KHÔNG giải nén:
+        // ghi rõ vào báo cáo để kỹ thuật xử lý tay.
+        l.push("rem --- 2a. Cai sremote tu ProgramData\\QSU\\custom (neu co bo cai) - duong remote khi khong qua RDP ---".to_string());
+        l.push("set \"SR_STATUS=bo qua - khong tim thay bo cai sremote trong ProgramData\\QSU\\custom\"".to_string());
+        l.push("set \"SR_FOUND=\"".to_string());
+        l.push("for %%F in (\"%ProgramData%\\QSU\\custom\\*sremote*.msi\") do (msiexec /i \"%%~fF\" /quiet /norestart >nul 2>&1 & set \"SR_FOUND=1\")".to_string());
+        l.push("for %%F in (\"%ProgramData%\\QSU\\custom\\*sremote*.exe\") do (\"%%~fF\" /quiet >nul 2>&1 & set \"SR_FOUND=1\")".to_string());
+        l.push("if defined SR_FOUND (set \"SR_STATUS=da cai sremote tu ProgramData\\QSU\\custom\")".to_string());
+        l.push("if not defined SR_FOUND for %%F in (\"%ProgramData%\\QSU\\custom\\*sremote*.zip\") do set \"SR_STATUS=tim thay file zip sremote trong custom nhung khong tu cai - chi cai tu bo cai .msi/.exe\"".to_string());
         l.push("if exist \"%TS_EXE%\" (".to_string());
         l.push("  sc config Tailscale start= auto >nul 2>&1".to_string());
         l.push("  net start Tailscale >nul 2>&1".to_string());
@@ -203,6 +229,10 @@ pub fn build_script(
         ">> \"%ProgramData%\\QSU\\{}\" echo Tailscale: %TS_STATUS%",
         REPORT_FILE_NAME
     ));
+    l.push(format!(
+        ">> \"%ProgramData%\\QSU\\{}\" echo SRemote: %SR_STATUS%",
+        REPORT_FILE_NAME
+    ));
     l.push("for %%D in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (".to_string());
     l.push("  if exist \"%%D:\\.qsu_data_drive\" (".to_string());
     l.push(format!(
@@ -219,6 +249,10 @@ pub fn build_script(
     ));
     l.push(format!(
         "    >> \"%%D:\\{}\\{}\" echo Tailscale: %TS_STATUS%",
+        logs, REPORT_FILE_NAME
+    ));
+    l.push(format!(
+        "    >> \"%%D:\\{}\\{}\" echo SRemote: %SR_STATUS%",
         logs, REPORT_FILE_NAME
     ));
     l.push("  )".to_string());
@@ -408,6 +442,28 @@ mod tests {
         assert!(s.contains("ip -4"));
         let s2 = build_script(true, None, "DESKTOP-ABC", "QSU-Logs");
         assert!(!s2.contains("schtasks /Create"));
+    }
+
+    #[test]
+    fn script_installs_sremote_with_tailscale_step() {
+        // v0.7.43: sremote đi cùng bước Tailscale — glob trong
+        // custom cho cả .msi/.exe, .zip chỉ ghi báo cáo; báo cáo
+        // có dòng SRemote; thứ tự: cài Tailscale -> cài sremote
+        // -> join tailnet.
+        let s = build_script(true, Some("tskey-auth-TESTKEY123"), "DESKTOP-ABC", "QSU-Logs");
+        assert!(s.contains("*sremote*.msi"));
+        assert!(s.contains("*sremote*.exe"));
+        assert!(s.contains("*sremote*.zip"));
+        assert!(s.contains("SRemote: %SR_STATUS%"));
+        let ts_install = s.find("*tailscale*.exe").unwrap();
+        let sr_install = s.find("*sremote*.msi").unwrap();
+        let join = s.find("up --authkey").unwrap();
+        assert!(ts_install < sr_install && sr_install < join);
+        // Không có auth key = không có bước Tailscale = không
+        // cài sremote (chỉ còn dòng trạng thái mặc định).
+        let s2 = build_script(true, None, "DESKTOP-ABC", "QSU-Logs");
+        assert!(!s2.contains("sremote"));
+        assert!(s2.contains("SRemote: %SR_STATUS%"));
     }
 
     #[test]
