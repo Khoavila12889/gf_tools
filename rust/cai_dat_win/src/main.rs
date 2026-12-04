@@ -4240,6 +4240,9 @@ struct Model {
     /// Token dùng một lần nhận qua quét QR Zalo Relay (v0.7.29).
     paired_once_token: String,
     busy_ed: bool,
+    /// Một lượt quét tiền đề đang chạy (v0.7.41) — chống kích hoạt
+    /// trùng khi quét nay chạy theo nhu cầu thay vì lúc khởi động.
+    scan_running: bool,
     running: bool,
     last_clean: bool,
     log_rendered: usize,
@@ -5071,6 +5074,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             pair_code: qsu_common::notify::generate_pair_code(),
             paired_once_token: String::new(),
             busy_ed: false,
+            scan_running: false,
             running: false,
             last_clean: false,
             log_rendered: 0,
@@ -6342,6 +6346,28 @@ fn persist_scan_log(app: &Rc<App>, pf: &Preflight) {
     });
 }
 
+/// Kích hoạt lượt quét tiền đề THEO NHU CẦU (v0.7.41): wizard không
+/// còn quét lúc khởi động nữa. `force = true` (nút "Quét lại") luôn
+/// quét lại kể cả đã có kết quả; `force = false` (đường chọn ISO)
+/// chỉ quét khi chưa có kết quả. Cờ `scan_running` chống kích hoạt
+/// trùng trong lúc một lượt quét đang chạy; `on_preflight` hạ cờ
+/// khi kết quả về.
+fn ensure_preflight(app: &Rc<App>, force: bool) {
+    {
+        let mut m = app.model.borrow_mut();
+        if m.scan_running || (!force && m.preflight.is_some()) {
+            return;
+        }
+        m.scan_running = true;
+    }
+    push_log(
+        &app.shared,
+        &app.notice.sender(),
+        "Đang quét hệ thống (giai đoạn 0 — kiểm tra tiền đề)...",
+    );
+    spawn_preflight(app.shared.clone(), app.notice.sender());
+}
+
 fn on_preflight(app: &Rc<App>, pf: Preflight) {
     app.l_os.set_text(&format!(
         "Ổ Cài Windows (OS): {}: — {} {} (build {}) — trống {}",
@@ -6404,6 +6430,7 @@ fn on_preflight(app: &Rc<App>, pf: Preflight) {
         let mut m = app.model.borrow_mut();
         m.data_letter = default_data;
         m.disk_diag = pf.disk_diag.clone();
+        m.scan_running = false;
         m.preflight = Some(pf);
     }
     // Ổ Data đã biết ngay từ lúc quét xong: hộp đen panic ghi thêm
@@ -6523,6 +6550,11 @@ fn start_edition_load(app: &Rc<App>, iso: PathBuf) {
             _ => None,
         }
     };
+    // (v0.7.41) Chọn ISO để cài là điểm đầu tiên THẬT SỰ cần dữ
+    // liệu quét tiền đề — kích hoạt quét theo nhu cầu tại đây (chạy
+    // song song với đọc phiên bản; nút TIẾN HÀNH chỉ bật khi cả
+    // hai đã xong như cũ).
+    ensure_preflight(app, false);
     spawn_load_editions(app.shared.clone(), app.notice.sender(), iso, prev);
 }
 
@@ -7117,7 +7149,7 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 nwg::stop_thread_dispatch();
             } else if handle == app.btn_rescan.handle {
                 push_log(&app.shared, &app.notice.sender(), "Đang quét lại hệ thống...");
-                spawn_preflight(app.shared.clone(), app.notice.sender());
+                ensure_preflight(app, true);
             } else if handle == app.btn_browse.handle {
                 on_browse(app);
             } else if handle == app.btn_fetch.handle {
@@ -8085,12 +8117,17 @@ fn main() {
     }
     nwg::init().expect("Không khởi tạo được native-windows-gui");
     let (_window, app) = build_ui();
+    // (v0.7.41) KHÔNG quét hệ thống lúc khởi động nữa — mở wizard
+    // là dùng ngay (cấu hình thông báo, QR... không cần dữ liệu
+    // quét). Lượt quét tiền đề chạy THEO NHU CẦU: tự kích hoạt khi
+    // chọn ISO để cài (start_edition_load) hoặc khi bấm "Quét
+    // lại"; nút TIẾN HÀNH vẫn chỉ bật khi đã có kết quả quét +
+    // danh sách phiên bản ISO như cũ, nên luồng cài không đổi.
     push_log(
         &app.shared,
         &app.notice.sender(),
-        "Đang quét hệ thống (giai đoạn 0 — kiểm tra tiền đề)...",
+        "Sẵn sàng. Wizard không quét hệ thống lúc khởi động — quét sẽ tự chạy khi chọn ISO cài đặt (hoặc bấm 'Quét lại').",
     );
-    spawn_preflight(app.shared.clone(), app.notice.sender());
     nwg::dispatch_thread_events();
 }
 
