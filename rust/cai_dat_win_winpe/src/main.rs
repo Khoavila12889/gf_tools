@@ -159,6 +159,55 @@
 //!   đĩa, trình duyệt file và logic cài đặt giữ nguyên từng
 //!   dòng so với v0.7.44. Ca lỗi vẫn MỞ, chờ log .45 của lần
 //!   chạy thực địa tiếp theo.
+//!
+//! v0.7.46 (BẢN CHẨN ĐOÁN #3 — chỉ thêm log, KHÔNG đổi hành vi):
+//! - LOG THỰC ĐỊA của bản .45 (WinPE Anhdv, 05/12/2026, phiên
+//!   11:07) chốt thêm một tầng: probe sau build_ui cho thấy
+//!   cửa sổ chính + mọi nút chính visible=true/enabled=true
+//!   (btn_reboot khoá là đúng thiết kế), win_browser ẩn đúng
+//!   thiết kế; khởi động + liệt kê khoẻ (~760 ms). Trong
+//!   phiên có 52 sự kiện nhấn/thả chuột tới cửa sổ nhưng
+//!   btn_click = 0 ở MỌI nhịp tim và KHÔNG cú nhấn nào khớp
+//!   một nút bấm — các cú nhấn khớp được chỉ rơi vào ô nhập
+//!   đường dẫn driver (inp_driver) và một nhãn
+//!   (lbl_source_info), còn lại là "unmatched" (nền cửa sổ).
+//!   Tức cú bấm rơi vào nền/control không-phải-nút, không
+//!   rơi vào vùng trúng của nút nào, dù nút hiện và mở.
+//!   Câu hỏi còn mở: VÌ SAO — lệch toạ độ (vị trí vẽ khác
+//!   vị trí trúng), một control khác chồng lên nút, hay
+//!   hình chữ nhật thật của nút bị dời đi. Bản .45 chưa ghi
+//!   toạ độ cú nhấn lẫn hình chữ nhật của control nên chưa
+//!   phân định được; bản .46 bịt đúng điểm mù đó.
+//! - TOẠ ĐỘ CÚ NHẤN: mọi dòng mouse_down/mouse_up (cả hai
+//!   handler, qua hàm diag_log_event chung) nay kèm
+//!   at=(x,y) trong hệ toạ độ client của cửa sổ gốc chứa
+//!   control đích. NWG 1.0.13 KHÔNG đính toạ độ vào
+//!   OnMousePress (MousePressEvent chỉ là enum bốn biến
+//!   thể; EventData không có payload cho sự kiện này) nên
+//!   toạ độ được tính bằng Win32 tại thời điểm sự kiện:
+//!   GetCursorPos → ScreenToClient trên cửa sổ gốc
+//!   (GetAncestor GA_ROOT) — hàm diag_press_point.
+//! - BẢNG RECTS: sau build_ui và ở cuối mỗi refresh(), ghi
+//!   hình chữ nhật client-relative (x, y, w, h — một dòng
+//!   "rect: <tên> ..." cho mỗi control) của 8 nút chính +
+//!   btn_prep_refresh/btn_confirm_format, inp_source,
+//!   inp_driver, lst_targets (ListView danh sách đích),
+//!   lbl_source_info, kèm kích thước client của cửa sổ
+//!   chính — hàm diag_dump_rects, đọc hình học bằng
+//!   GetWindowRect + ScreenToClient. Cách đối chiếu: at=
+//!   của cú bấm nằm NGOÀI rect của nút nó nhắm tới nhưng
+//!   đúng chỗ nút hiện trên màn hình = lệch toạ độ
+//!   vẽ/trúng; at= nằm TRONG rect của một control khác =
+//!   control đó chồng lên nút; rect của nút tự nó nằm lệch
+//!   khỏi vị trí thiết kế = hình học của nút bị dời.
+//! - DPI: một dòng GetDpiForWindow của cửa sổ chính lúc
+//!   khởi động (hàm diag_log_dpi) — loại trừ/khẳng định
+//!   nghi phạm scale DPI làm toạ độ vẽ và toạ độ trúng
+//!   lệch nhau.
+//! - Mọi điểm ghi của v0.7.44/.45 giữ nguyên (gồm bảng đếm
+//!   theo loại trong nhịp tim và probe). Hành vi giữ
+//!   nguyên từng dòng so với v0.7.45. Ca lỗi vẫn MỞ, chờ
+//!   log .46 của lần chạy thực địa tiếp theo.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -177,7 +226,7 @@ use qsu_common::log::Logger;
 use qsu_common::settings::Settings;
 use qsu_common::sys;
 use winapi::shared::minwindef::{DWORD, HKEY};
-use winapi::shared::windef::{HWND, RECT};
+use winapi::shared::windef::{HWND, POINT, RECT};
 use winapi::um::fileapi::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
 };
@@ -185,8 +234,9 @@ use winapi::um::winbase::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE,
 use winapi::um::winnt::KEY_READ;
 use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW};
 use winapi::um::winuser::{
-    GetClientRect, GetWindowLongPtrW, InvalidateRect, IsWindowEnabled, IsWindowVisible,
-    SetWindowLongPtrW, ES_PASSWORD, ES_READONLY, GWL_STYLE,
+    GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetWindowLongPtrW, GetWindowRect,
+    InvalidateRect, IsWindowEnabled, IsWindowVisible, ScreenToClient, SetWindowLongPtrW,
+    ES_PASSWORD, ES_READONLY, GA_ROOT, GWL_STYLE,
 };
 
 const GB: u64 = 1_073_741_824;
@@ -216,6 +266,16 @@ const GB: u64 = 1_073_741_824;
 //   phím, đóng cửa sổ. OnMouseMove/OnPaint chỉ đếm, không
 //   ghi dòng. Không ghi ký tự OnChar; không ghi mã phím khi
 //   control đích là ô mật khẩu.
+// - (v0.7.46) Dòng nhấn/thả chuột ghi thêm TOẠ ĐỘ at=(x,y)
+//   trong hệ client của cửa sổ gốc chứa control đích (hàm
+//   diag_press_point — GetCursorPos + ScreenToClient, vì
+//   OnMousePress của NWG 1.0.13 không mang toạ độ); bảng
+//   RECTS (hàm diag_dump_rects) ghi hình chữ nhật client
+//   của các control chính sau build_ui + ở cuối mỗi
+//   refresh, cùng hệ toạ độ với at= — đối chiếu hai thứ là
+//   biết cú bấm rơi vào đâu so với vùng trúng của nút. Kèm
+//   một dòng DPI của cửa sổ chính lúc khởi động (hàm
+//   diag_log_dpi). Vẫn CHỈ ghi mốc, không đổi hành vi.
 static DIAG_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static DIAG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -491,6 +551,158 @@ fn diag_probe_visibility(window: &nwg::Window, app: &App) {
     ));
 }
 
+/// (v0.7.46) HWND của cửa sổ gốc (top-level) chứa các control
+/// chính — leo bằng GetAncestor(GA_ROOT) từ một control chính
+/// bất kỳ (App không giữ handle của cửa sổ chính; các control
+/// lồng trong các Frame nên phải leo tới gốc). Mọi toạ độ
+/// client trong nhật ký .46 đều quy về cửa sổ này.
+fn diag_main_hwnd(app: &App) -> Option<HWND> {
+    let hwnd = app.btn_close.handle.hwnd()?;
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.is_null() {
+            None
+        } else {
+            Some(root)
+        }
+    }
+}
+
+/// (v0.7.46) Toạ độ con trỏ tại thời điểm sự kiện nhấn/thả
+/// chuột, đổi về hệ client của cửa sổ gốc chứa control đích
+/// (cửa sổ chính với handle_event, cửa sổ trình duyệt file
+/// với handle_browser_event) — cùng hệ với bảng rects của
+/// diag_dump_rects nên đối chiếu trực tiếp được. Đường lấy
+/// toạ độ: NWG 1.0.13 KHÔNG đính toạ độ vào OnMousePress —
+/// MousePressEvent chỉ là enum bốn biến thể (nút chuột +
+/// nhấn/thả), EventData không có payload cho sự kiện này —
+/// nên tính bằng Win32 ngay tại thời điểm xử lý sự kiện:
+/// GetCursorPos (toạ độ màn hình) → ScreenToClient trên
+/// cửa sổ gốc (GetAncestor GA_ROOT từ hwnd của control
+/// đích). Handler chạy ngay khi sự kiện được lấy khỏi hàng
+/// đợi nên con trỏ còn nguyên ở điểm nhấn/thả. Trả None khi
+/// một lời gọi Win32 lỗi — dòng log khi đó giữ nguyên dạng
+/// như bản .45 (không kèm at=).
+fn diag_press_point(handle: &nwg::ControlHandle) -> Option<(i32, i32)> {
+    let hwnd = handle.hwnd()?;
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.is_null() {
+            return None;
+        }
+        let mut pt: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        if ScreenToClient(root, &mut pt) == 0 {
+            return None;
+        }
+        Some((pt.x, pt.y))
+    }
+}
+
+/// (v0.7.46) DPI của cửa sổ chính, ghi một lần lúc khởi
+/// động: GetDpiForWindow (96 = 100%, 120 = 125%, 144 =
+/// 150%; 0 = đọc lỗi). Mọi toạ độ rect/at= trong log đều
+/// là pixel vật lý trong hệ client của cửa sổ; dòng này
+/// cho biết hệ số scale của môi trường chạy để loại trừ
+/// hoặc khẳng định nghi phạm lệch toạ độ do DPI.
+fn diag_log_dpi(app: &App) {
+    match diag_main_hwnd(app) {
+        Some(root) => {
+            let dpi = unsafe { GetDpiForWindow(root) };
+            diag_log(&format!(
+                "dpi: cua-so-chinh GetDpiForWindow={} (96=100%, 120=125%, 144=150%; 0=doc loi)",
+                dpi
+            ));
+        }
+        None => diag_log("dpi: khong-tim-duoc-cua-so-chinh"),
+    }
+}
+
+/// (v0.7.46) Bảng HÌNH CHỮ NHẬT của các control chính, quy
+/// về hệ toạ độ client của cửa sổ chính — cùng hệ với toạ
+/// độ at=(x,y) của các dòng nhấn/thả chuột: đối chiếu một
+/// cú bấm với rect của từng nút là biết nó rơi vào trong
+/// vùng trúng của nút, rơi lệch ra ngoài, hay rơi lên một
+/// control khác chồng lên nút. Cách đọc hình học:
+/// GetWindowRect (toạ độ màn hình) → ScreenToClient trên
+/// cửa sổ chính cho góc trên-trái; w/h là hiệu hai cạnh.
+/// Gọi sau build_ui và ở cuối mỗi refresh() — refresh là
+/// nơi bố cục có thể đổi (hiện/ẩn cụm chuẩn bị, hàng xác
+/// nhận format…). CHỈ đọc hình học, không đổi bất kỳ
+/// trạng thái nào. lst_targets là ListView danh sách
+/// phân vùng/đĩa đích.
+fn diag_dump_rects(app: &App, when: &str) {
+    let Some(root) = diag_main_hwnd(app) else {
+        diag_log(&format!("rects ({}): khong-tim-duoc-cua-so-chinh", when));
+        return;
+    };
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetClientRect(root, &mut rc) != 0 {
+            diag_log(&format!(
+                "rects ({}): cua-so-chinh client_w={} client_h={}",
+                when,
+                rc.right - rc.left,
+                rc.bottom - rc.top
+            ));
+        } else {
+            diag_log(&format!("rects ({}): cua-so-chinh loi-doc-client-rect", when));
+        }
+    }
+    for (name, h) in [
+        ("btn_browse_source", &app.btn_browse_source.handle),
+        ("btn_load_source", &app.btn_load_source.handle),
+        ("btn_refresh_vols", &app.btn_refresh_vols.handle),
+        ("btn_browse_driver", &app.btn_browse_driver.handle),
+        ("btn_start", &app.btn_start.handle),
+        ("btn_reboot", &app.btn_reboot.handle),
+        ("btn_close", &app.btn_close.handle),
+        ("btn_prepare", &app.btn_prepare.handle),
+        ("btn_prep_refresh", &app.btn_prep_refresh.handle),
+        ("btn_confirm_format", &app.btn_confirm_format.handle),
+        ("inp_source", &app.inp_source.handle),
+        ("inp_driver", &app.inp_driver.handle),
+        ("lst_targets", &app.lst_targets.handle),
+        ("lbl_source_info", &app.lbl_source_info.handle),
+    ] {
+        diag_rect_line(root, name, h);
+    }
+}
+
+/// Một dòng rect của diag_dump_rects: "rect: <tên> x=<..>
+/// y=<..> w=<..> h=<..>" — x/y là góc trên-trái trong hệ
+/// client của cửa sổ chính.
+fn diag_rect_line(root: HWND, name: &str, handle: &nwg::ControlHandle) {
+    let Some(hwnd) = handle.hwnd() else {
+        diag_log(&format!("rect: {} khong-co-hwnd", name));
+        return;
+    };
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            diag_log(&format!("rect: {} loi-doc-rect", name));
+            return;
+        }
+        let mut pt: POINT = std::mem::zeroed();
+        pt.x = rc.left;
+        pt.y = rc.top;
+        if ScreenToClient(root, &mut pt) == 0 {
+            diag_log(&format!("rect: {} loi-doi-toa-do", name));
+            return;
+        }
+        diag_log(&format!(
+            "rect: {} x={} y={} w={} h={}",
+            name,
+            pt.x,
+            pt.y,
+            rc.right - rc.left,
+            rc.bottom - rc.top
+        ));
+    }
+}
+
 /// (v0.7.45) Ghi LOẠI sự kiện + control đích danh ở đầu mỗi
 /// handler. Chỉ các loại trong danh sách chẩn đoán mới ghi
 /// dòng; OnMouseMove/OnPaint và các loại còn lại chỉ được
@@ -501,15 +713,30 @@ fn diag_probe_visibility(window: &nwg::Window, app: &App) {
 /// = sự kiện không tới được cửa sổ module. Kỷ luật bí mật:
 /// KHÔNG ghi ký tự của OnChar; KHÔNG ghi mã phím khi control
 /// đích là ô mật khẩu inp_pw1/inp_pw2.
+/// (v0.7.46) Các dòng mouse_down/mouse_up kèm thêm toạ độ
+/// at=(x,y) (hàm diag_press_point) — log .45 cho thấy các
+/// cú nhấn KHÔNG khớp nút nào; toạ độ + bảng rects của
+/// diag_dump_rects cho biết chúng thực ra rơi vào đâu.
 fn diag_log_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: nwg::ControlHandle) {
     let name = || diag_control_name(app, &handle);
     let tag: String = match evt {
-        nwg::Event::OnMousePress(mp) => match mp {
-            nwg::MousePressEvent::MousePressLeftDown => "mouse_down_left".to_string(),
-            nwg::MousePressEvent::MousePressLeftUp => "mouse_up_left".to_string(),
-            nwg::MousePressEvent::MousePressRightDown => "mouse_down_right".to_string(),
-            nwg::MousePressEvent::MousePressRightUp => "mouse_up_right".to_string(),
-        },
+        nwg::Event::OnMousePress(mp) => {
+            let base = match mp {
+                nwg::MousePressEvent::MousePressLeftDown => "mouse_down_left",
+                nwg::MousePressEvent::MousePressLeftUp => "mouse_up_left",
+                nwg::MousePressEvent::MousePressRightDown => "mouse_down_right",
+                nwg::MousePressEvent::MousePressRightUp => "mouse_up_right",
+            };
+            // (v0.7.46) Kèm toạ độ cú nhấn at=(x,y) trong hệ
+            // client của cửa sổ gốc chứa control đích — đối
+            // chiếu trực tiếp với bảng rects của
+            // diag_dump_rects. Không đọc được toạ độ thì giữ
+            // nguyên dạng dòng của bản .45.
+            match diag_press_point(&handle) {
+                Some((x, y)) => format!("{} at=({},{})", base, x, y),
+                None => base.to_string(),
+            }
+        }
         nwg::Event::OnButtonClick => "button_click".to_string(),
         nwg::Event::OnButtonDoubleClick => "button_double_click".to_string(),
         nwg::Event::OnWindowClose => "window_close".to_string(),
@@ -3000,6 +3227,11 @@ fn refresh(app: &Rc<App>) {
         }
         set_busy_ui(app);
     }
+    // (v0.7.46) Bảng rect ở cuối mỗi refresh: bố cục sau
+    // refresh này là bố cục người dùng đang nhìn khi bấm
+    // tiếp — đối chiếu at= của cú bấm với bảng gần nhất
+    // trước nó.
+    diag_dump_rects(app, "sau refresh");
     diag_log("refresh: RA");
 }
 
@@ -4055,6 +4287,11 @@ fn main() {
     // build_ui: cửa sổ chính, từng nút bấm, cửa sổ trình
     // duyệt file — đọc thẳng Win32, chỉ đọc không đổi.
     diag_probe_visibility(&_window, &app);
+    // (v0.7.46) DPI của cửa sổ chính + bảng rect đầu tiên —
+    // mốc hình học gốc để đối chiếu các cú bấm trong phiên
+    // (log .45: 52 cú nhấn chuột, 0 cú khớp nút nào).
+    diag_log_dpi(&app);
+    diag_dump_rects(&app, "sau build_ui");
     push_log(
         &app.shared,
         &app.notice.sender(),
