@@ -304,6 +304,10 @@ fn parse_dism_percent(seg: &str) -> Option<u32> {
 }
 
 fn main() {
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc (log
+    // cài đặt riêng của engine trên ổ Data giữ nguyên).
+    qsu_common::log::unified_init("WinPEInstall");
     // CONSOLE LÀ BỀ MẶT TIẾN TRÌNH CHÍNH (v0.7.18): engine được
     // qsu_start.cmd chạy thẳng trong console của launcher — bảo
     // đảm stdout bám đúng console đó trước khi in bất cứ chữ nào.

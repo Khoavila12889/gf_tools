@@ -724,6 +724,9 @@ fn refresh(app: &Rc<App>) {
 }
 
 fn main() {
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc.
+    qsu_common::log::unified_init("DonRacMayTinh");
     if !sys::is_admin() {
         if sys::relaunch_as_admin() {
             return;

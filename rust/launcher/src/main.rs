@@ -482,6 +482,9 @@ fn build_ui() -> (nwg::Window, Rc<AppState>) {
 }
 
 fn main() {
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc.
+    qsu_common::log::unified_init("UtilityRebuild");
     nwg::init().expect("Không khởi tạo được native-windows-gui");
     let (_window, _state) = build_ui();
     nwg::dispatch_thread_events();

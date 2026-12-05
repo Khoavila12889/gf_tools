@@ -208,10 +208,66 @@
 //!   theo loại trong nhịp tim và probe). Hành vi giữ
 //!   nguyên từng dòng so với v0.7.45. Ca lỗi vẫn MỞ, chờ
 //!   log .46 của lần chạy thực địa tiếp theo.
+//!
+//! v0.7.47 (BẢN SỬA LỖI — dựng lại cấu trúc sự kiện theo
+//! wizard + NHẬT KÝ THỐNG NHẤT cho cả bộ công cụ):
+//! - LOG THỰC ĐỊA của bản .46 (WinPE Anhdv, 05/12/2026,
+//!   phiên 11:23) khép lại vòng chẩn đoán: DPI = 96 (100%,
+//!   không scale), bảng rect ổn định và đúng thiết kế ở mọi
+//!   lần refresh, và toạ độ các cú nhấn rơi ĐÚNG vào trong
+//!   rect của nút đích — (738,113) trong btn_browse_source,
+//!   (891,111) trong btn_load_source, (844,339) trong
+//!   btn_refresh_vols, (785,658) trong btn_start, (891,689)
+//!   và (912,702) trong btn_close, (814,294) trong danh sách
+//!   đích — nhưng MỌI cú nhấn vẫn tới handler với handle
+//!   không khớp một control nào ("unmatched") và
+//!   OnButtonClick không bao giờ phát sinh. Tức hit-testing
+//!   của Windows giao cú bấm cho một cửa sổ KHÔNG PHẢI nút
+//!   (nền cửa sổ chính hoặc một cửa sổ phủ) dù nút hiện, mở
+//!   khoá và đúng vị trí. (Riêng các cú nhấn vào btn_reboot
+//!   đang bị khoá hiện "unmatched" là đúng bản chất Win32 —
+//!   cửa sổ bị vô hiệu bị bỏ qua khi hit-test.)
+//! - ĐỐI CHIẾU CODE với wizard CaiDatWinTuDong — module
+//!   chạy bình thường trong CÙNG phiên WinPE đó (chọn được
+//!   chế độ, mở được dropdown, gõ được chữ): wizard có MỘT
+//!   cửa sổ top-level + MỘT full_bind_event_handler (closure
+//!   bọc catch_unwind) + KHÔNG dùng nwg::Frame. Module này
+//!   khác wizard ở đúng ba điểm cấu trúc: (1) HAI cửa sổ
+//!   top-level với HAI full_bind_event_handler (cửa sổ
+//!   chính + cửa sổ trình duyệt file riêng); (2) NĂM
+//!   nwg::Frame phủ kín mọi cụm control — mỗi Frame là một
+//!   cửa sổ con thật (class NWG_FRAME, WS_EX_CONTROLPARENT)
+//!   phủ đúng vùng chứa các nút, mà bảng tra tên chẩn đoán
+//!   của các bản .44–.46 KHÔNG hề chứa các Frame lẫn cửa
+//!   sổ chính, nên cú bấm rơi vào Frame cũng hiện
+//!   "unmatched" y hệt rơi vào nền cửa sổ — log không phân
+//!   biệt được hai nơi nhận đó; (3) closure handler không
+//!   bọc catch_unwind như wizard.
+//! - SỬA theo đúng mẫu wizard (anh chốt: "dựa vào module
+//!   đó mà xử lý"): trình duyệt file thôi là cửa sổ
+//!   top-level — bảy control của nó chuyển thành PANEL con
+//!   của chính cửa sổ chính (mở thì ẩn các cụm chính, đóng
+//!   thì khôi phục hiển thị theo chế độ), toàn module còn
+//!   MỘT cửa sổ + MỘT handler duy nhất (sự kiện của panel
+//!   được handle_event rẽ nhánh theo handle sang thân xử
+//!   lý trình duyệt), closure bọc catch_unwind như
+//!   finish_build của wizard; năm Frame chỉ còn vai trò
+//!   trang trí và bị đẩy xuống ĐÁY z-order (HWND_BOTTOM)
+//!   ngay sau khi dựng giao diện. Bảng tra tên chẩn đoán
+//!   từ bản này gọi được tên cửa sổ chính và cả năm Frame
+//!   — nếu còn cú bấm nào bị một cửa sổ phủ nuốt, log sẽ
+//!   ghi đúng tên nó thay vì "unmatched".
+//! - NHẬT KÝ THỐNG NHẤT (quy định của anh 05/12/2026: "tất
+//!   cả module đều ra 1 log"): module này thôi ghi ra file
+//!   riêng CaiDatWinWinPE.log — toàn bộ điểm ghi chẩn đoán
+//!   của .44–.46 giữ nguyên nhưng ghi qua logger dùng
+//!   chung qsu_common::log vào MỘT file UtilityRebuild.log
+//!   ở thư mục gốc của bộ công cụ, mỗi dòng gắn thẻ
+//!   [CaiDatWinWinPE]. Mọi module khác trong gói cũng mở
+//!   cùng file đó và ghi dòng tiêu đề phiên của mình.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
@@ -276,8 +332,12 @@ const GB: u64 = 1_073_741_824;
 //   biết cú bấm rơi vào đâu so với vùng trúng của nút. Kèm
 //   một dòng DPI của cửa sổ chính lúc khởi động (hàm
 //   diag_log_dpi). Vẫn CHỈ ghi mốc, không đổi hành vi.
-static DIAG_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-static DIAG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+// - (v0.7.47) File đích đổi: diag_log GIỜ ghi qua logger
+//   THỐNG NHẤT qsu_common::log (file UtilityRebuild.log ở
+//   thư mục gốc của bộ công cụ, mỗi dòng gắn thẻ module) —
+//   xem mục v0.7.47 ở đầu file. Mọi điểm ghi giữ nguyên;
+//   mốc thời gian + số ms trôi qua do logger chung cấp
+//   (mốc 0 là lúc diag_init chạy, tức đầu main như trước).
 static DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// Soi của Model::running cho luồng nhịp tim (Model nằm trong
 /// RefCell của luồng UI — luồng nền không chạm vào được). Các
@@ -314,33 +374,15 @@ fn diag_count_event(evt: &nwg::Event) {
     c.fetch_add(1, Ordering::SeqCst);
 }
 
-fn diag_elapsed_ms() -> u128 {
-    DIAG_T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
-}
-
-/// Giờ hệ thống dạng HH:MM:SS.mmm (GetLocalTime — cùng nguồn với
-/// qsu_common::log::now_string, thêm phần mili-giây).
-fn diag_clock() -> String {
-    unsafe {
-        let mut st: winapi::um::minwinbase::SYSTEMTIME = std::mem::zeroed();
-        winapi::um::sysinfoapi::GetLocalTime(&mut st);
-        format!(
-            "{:02}:{:02}:{:02}.{:03}",
-            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-        )
-    }
-}
-
-/// Ghi một dòng nhật ký chẩn đoán + flush ngay. Nuốt mọi lỗi ghi —
-/// nhật ký không bao giờ được phép làm hỏng luồng chính.
+/// Ghi một dòng nhật ký chẩn đoán. Từ v0.7.47 dòng này đi qua
+/// logger THỐNG NHẤT của qsu_common (file UtilityRebuild.log ở
+/// thư mục gốc của bộ công cụ, tiền tố giờ + ms trôi qua + thẻ
+/// [CaiDatWinWinPE] do logger cấp, flush sau từng dòng) — trước
+/// v0.7.47 module tự ghi file CaiDatWinWinPE.log cạnh exe bằng
+/// đúng định dạng đó. Logger nuốt mọi lỗi ghi — nhật ký không
+/// bao giờ được phép làm hỏng luồng chính.
 fn diag_log(msg: &str) {
-    let line = format!("[{} +{}ms] {}", diag_clock(), diag_elapsed_ms(), msg);
-    if let Ok(mut g) = DIAG_FILE.lock() {
-        if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "{}", line);
-            let _ = f.flush();
-        }
-    }
+    qsu_common::log::unified_line(msg);
 }
 
 /// Thu gọn nội dung nhiều dòng thành một dòng cho log chẩn đoán
@@ -358,23 +400,16 @@ fn diag_oneline(s: &str) -> String {
     }
 }
 
-/// Mở file log (append) cạnh exe + ghi dòng tiêu đề phiên. Gọi
-/// càng sớm trong main() càng tốt; lỗi mở file thì nhật ký im
-/// lặng vô hiệu (diag_log thành no-op) chứ không chặn module.
-fn diag_init(exe_dir: &Path) {
-    DIAG_T0.get_or_init(Instant::now);
-    let path = exe_dir.join("CaiDatWinWinPE.log");
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        if let Ok(mut g) = DIAG_FILE.lock() {
-            *g = Some(f);
-        }
-    }
-    diag_log(&format!(
-        "===== CaiDatWinWinPE v{} — PHIÊN MỚI (pid {}) — log: {} =====",
-        qsu_common::VERSION,
-        std::process::id(),
-        path.display()
-    ));
+/// Khởi tạo nhật ký chẩn đoán = mở log THỐNG NHẤT của cả bộ
+/// công cụ (qsu_common::log::unified_init tự ghi dòng tiêu đề
+/// phiên kèm tên module + phiên bản + pid + đường dẫn file).
+/// Gọi càng sớm trong main() càng tốt; lỗi mở file thì nhật ký
+/// im lặng vô hiệu (diag_log thành no-op) chứ không chặn
+/// module. Tham số exe_dir giữ cho chữ ký cũ — đường dẫn file
+/// nay do logger chung quyết định (thư mục gốc của bộ công cụ),
+/// không còn cạnh exe như bản .44–.46.
+fn diag_init(_exe_dir: &Path) {
+    qsu_common::log::unified_init("CaiDatWinWinPE");
 }
 
 /// Sinh luồng nhịp tim (xem kỷ luật ở đầu khối). Chạy tới khi
@@ -414,8 +449,13 @@ fn diag_spawn_heartbeat(shared: SharedRef) {
 
 /// (v0.7.45) Tên control mà một sự kiện trúng — so handle với
 /// các handle đã biết trong App; không khớp thì ghi
-/// "unmatched" (nhãn/khung/nền cửa sổ…). Chỉ dùng cho dòng
-/// log chẩn đoán, không ảnh hưởng xử lý sự kiện.
+/// "unmatched". (v0.7.47: bảng tra NAY chứa cả cửa sổ chính
+/// "cua-so-chinh" và năm Frame nhóm "grp_*" — các bản
+/// .44–.46 không chứa chúng nên cú bấm rơi vào Frame cũng
+/// hiện "unmatched" y hệt nền cửa sổ; từ .47, "unmatched"
+/// chỉ còn là các nhãn rời không giữ trong App — nhãn tiêu
+/// đề nhóm, nhãn header — và các handle lạ khác.) Chỉ dùng
+/// cho dòng log chẩn đoán, không ảnh hưởng xử lý sự kiện.
 fn diag_control_name(app: &App, handle: &nwg::ControlHandle) -> &'static str {
     if handle == &app.btn_close.handle {
         "btn_close"
@@ -479,8 +519,18 @@ fn diag_control_name(app: &App, handle: &nwg::ControlHandle) -> &'static str {
         "txt_log"
     } else if handle == &app.bar.handle {
         "bar"
-    } else if handle == &app.win_browser.handle {
-        "win_browser"
+    } else if handle == &app.window_handle {
+        "cua-so-chinh"
+    } else if handle == &app.grp_source.handle {
+        "grp_source"
+    } else if handle == &app.grp_edition.handle {
+        "grp_edition"
+    } else if handle == &app.grp_target.handle {
+        "grp_target"
+    } else if handle == &app.grp_setup.handle {
+        "grp_setup"
+    } else if handle == &app.grp_progress.handle {
+        "grp_progress"
     } else if handle == &app.notice.handle {
         "notice"
     } else if handle == &app.lbl_source_info.handle {
@@ -511,8 +561,9 @@ fn diag_control_name(app: &App, handle: &nwg::ControlHandle) -> &'static str {
 /// cửa sổ trình duyệt file ẩn — loại trừ khả năng control bị
 /// ẩn/vô hiệu hoá mà phía NWG vẫn tưởng là mở. CHỈ đọc trạng
 /// thái, không đổi bất kỳ trạng thái nào. Ghi chú trong dòng:
-/// win_browser ẩn lúc đầu là đúng thiết kế (chỉ hiện khi bấm
-/// "Chọn file..."); btn_confirm_format ẩn lúc đầu cũng đúng
+/// Panel trình duyệt file ẩn lúc đầu là đúng thiết kế (chỉ
+/// hiện khi bấm "Chọn file...") — dòng probe của nó soi nút
+/// Chọn đại diện; btn_confirm_format ẩn lúc đầu cũng đúng
 /// (chỉ hiện khi tới bước xác nhận format).
 fn diag_probe_visibility(window: &nwg::Window, app: &App) {
     fn st(h: &nwg::ControlHandle) -> String {
@@ -546,8 +597,8 @@ fn diag_probe_visibility(window: &nwg::Window, app: &App) {
         diag_log(&format!("probe: {} {}", name, st(h)));
     }
     diag_log(&format!(
-        "probe: win_browser (trinh-duyet-file, an luc dau la dung thiet ke) {}",
-        st(&app.win_browser.handle)
+        "probe: panel-trinh-duyet-file (btn_bchoose dai dien, an luc dau la dung thiet ke) {}",
+        st(&app.btn_bchoose.handle)
     ));
 }
 
@@ -666,6 +717,14 @@ fn diag_dump_rects(app: &App, when: &str) {
         ("inp_driver", &app.inp_driver.handle),
         ("lst_targets", &app.lst_targets.handle),
         ("lbl_source_info", &app.lbl_source_info.handle),
+        // (v0.7.47) Thêm rect của năm Frame nhóm: đối chiếu
+        // thẳng vùng phủ của Frame với vùng của các nút nằm
+        // trong nó — phần hình học trung tâm của ca lỗi bấm.
+        ("grp_source", &app.grp_source.handle),
+        ("grp_edition", &app.grp_edition.handle),
+        ("grp_target", &app.grp_target.handle),
+        ("grp_setup", &app.grp_setup.handle),
+        ("grp_progress", &app.grp_progress.handle),
     ] {
         diag_rect_line(root, name, h);
     }
@@ -2305,6 +2364,13 @@ struct Model {
     /// (đường dẫn đầy đủ, là thư mục?)
     browser_entries: Vec<(PathBuf, bool)>,
     browser_drives: Vec<char>,
+    // --- Danh sách handle theo cụm hiển thị (v0.7.47) ---
+    // Gom ở build_ui để apply_mode_visibility/browser_show
+    // dùng chung một nguồn (trước .47 hai vòng lặp hiện/ẩn
+    // nằm chết trong build_ui, panel trình duyệt không có
+    // đường khôi phục hiển thị).
+    install_handles: Vec<nwg::ControlHandle>,
+    prep_handles: Vec<nwg::ControlHandle>,
 }
 
 struct App {
@@ -2354,8 +2420,13 @@ struct App {
     txt_log: nwg::TextBox,
     lbl_status: nwg::Label,
     btn_close: nwg::Button,
-    // --- Trình duyệt file tích hợp (v0.7.19) ---
-    win_browser: nwg::Window,
+    /// Handle của cửa sổ chính — giữ để nhật ký chẩn đoán gọi
+    /// được tên "cua-so-chinh" cho sự kiện rơi vào chính cửa
+    /// sổ (v0.7.47; các bản trước không phân biệt được nó với
+    /// các Frame trong dòng "unmatched").
+    window_handle: nwg::ControlHandle,
+    // --- Trình duyệt file tích hợp (v0.7.19; từ v0.7.47 là
+    // PANEL con của cửa sổ chính, không còn cửa sổ riêng) ---
     lbl_btitle: nwg::Label,
     lst_bdrives: nwg::ListBox<String>,
     lbl_bpath: nwg::Label,
@@ -2681,52 +2752,51 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     let mut notice = Default::default();
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
-    // --- Cửa sổ trình duyệt file TÍCH HỢP (v0.7.19) ---
-    // Cửa sổ Win32 thường do module tự sở hữu — không phụ thuộc
-    // hộp thoại file của Windows (không mở được trong WinPE
+    // --- Trình duyệt file TÍCH HỢP (v0.7.19) ---
+    // Trình duyệt tự sở hữu của module — không phụ thuộc hộp
+    // thoại file của Windows (không mở được trong WinPE
     // BHT/Anhdv). Ban đầu ẨN; mở khi bấm "Chọn file..." hoặc
     // "Duyệt..." (xem browser_open).
-    let mut win_browser = Default::default();
-    nwg::Window::builder()
-        .size((720, 520))
-        .position((200, 110))
-        .title("Chọn file — trình duyệt tích hợp")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX)
-        .build(&mut win_browser)
-        .expect("browser window");
-    qsu_common::ui::set_window_icon(&win_browser);
+    // (v0.7.47) Từ bản này trình duyệt KHÔNG còn là cửa sổ
+    // top-level riêng (win_browser, bản .19–.46) mà là PANEL
+    // gồm bảy control con của CHÍNH cửa sổ chính — đúng mẫu
+    // một cửa sổ/một handler của wizard (xem mục v0.7.47 ở
+    // đầu file). Toạ độ = gốc panel (140,120) + toạ độ tương
+    // đối như trong cửa sổ 720x520 cũ; panel được tạo SAU
+    // mọi control chính nên nằm trên cùng trong vùng của nó,
+    // và chỉ hiện khi mở (lúc đó các cụm chính đã ẩn).
     let mut lbl_btitle = Default::default();
     nwg::Label::builder()
         .text("Chọn file nguồn cài đặt (.iso / .wim / .esd / .swm)")
         .font(Some(f_section))
-        .parent(&win_browser)
+        .parent(&window)
         .build(&mut lbl_btitle)
         .expect("browser title");
-    lbl_btitle.set_position(16, 10);
+    lbl_btitle.set_position(156, 130);
     lbl_btitle.set_size(688, 24);
     let mut lst_bdrives = Default::default();
-    nwg::ListBox::builder().parent(&win_browser).build(&mut lst_bdrives).expect("browser drives");
-    lst_bdrives.set_position(16, 40);
+    nwg::ListBox::builder().parent(&window).build(&mut lst_bdrives).expect("browser drives");
+    lst_bdrives.set_position(156, 160);
     lst_bdrives.set_size(688, 56);
     let mut lbl_bpath = Default::default();
-    nwg::Label::builder().text("").font(Some(f_mono)).parent(&win_browser).build(&mut lbl_bpath).expect("browser path");
-    lbl_bpath.set_position(16, 104);
+    nwg::Label::builder().text("").font(Some(f_mono)).parent(&window).build(&mut lbl_bpath).expect("browser path");
+    lbl_bpath.set_position(156, 224);
     lbl_bpath.set_size(688, 20);
     let mut lst_bentries = Default::default();
-    nwg::ListBox::builder().parent(&win_browser).build(&mut lst_bentries).expect("browser entries");
-    lst_bentries.set_position(16, 128);
+    nwg::ListBox::builder().parent(&window).build(&mut lst_bentries).expect("browser entries");
+    lst_bentries.set_position(156, 248);
     lst_bentries.set_size(688, 284);
     let mut btn_bup = Default::default();
-    nwg::Button::builder().text("Lên một cấp").font(Some(f_button)).parent(&win_browser).build(&mut btn_bup).expect("browser up");
-    btn_bup.set_position(16, 424);
+    nwg::Button::builder().text("Lên một cấp").font(Some(f_button)).parent(&window).build(&mut btn_bup).expect("browser up");
+    btn_bup.set_position(156, 544);
     btn_bup.set_size(150, 38);
     let mut btn_bchoose = Default::default();
-    nwg::Button::builder().text("Chọn").font(Some(f_button)).parent(&win_browser).build(&mut btn_bchoose).expect("browser choose");
-    btn_bchoose.set_position(372, 424);
+    nwg::Button::builder().text("Chọn").font(Some(f_button)).parent(&window).build(&mut btn_bchoose).expect("browser choose");
+    btn_bchoose.set_position(512, 544);
     btn_bchoose.set_size(160, 38);
     let mut btn_bcancel = Default::default();
-    nwg::Button::builder().text("Huỷ").font(Some(f_button)).parent(&win_browser).build(&mut btn_bcancel).expect("browser cancel");
-    btn_bcancel.set_position(548, 424);
+    nwg::Button::builder().text("Huỷ").font(Some(f_button)).parent(&window).build(&mut btn_bcancel).expect("browser cancel");
+    btn_bcancel.set_position(688, 544);
     btn_bcancel.set_size(156, 38);
 
     let (settings, settings_err) = Settings::load(&exe_dir);
@@ -2778,7 +2848,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         txt_log,
         lbl_status,
         btn_close,
-        win_browser,
+        window_handle: window.handle.clone(),
         lbl_btitle,
         lst_bdrives,
         lbl_bpath,
@@ -2808,6 +2878,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
             browser_dir: PathBuf::new(),
             browser_entries: Vec::new(),
             browser_drives: Vec::new(),
+            install_handles: Vec::new(),
+            prep_handles: Vec::new(),
         }),
         shared,
     });
@@ -2865,16 +2937,16 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.lbl_prep_result.handle.clone(),
         lbl_prep_note.handle.clone(),
     ];
-    for h in &install_handles {
-        set_ctrl_visible(h, in_winpe);
+    // (v0.7.47) Hai danh sách handle theo cụm được cất vào
+    // Model để apply_mode_visibility dùng lại mỗi khi panel
+    // trình duyệt đóng — trước .47 vòng lặp hiện/ẩn theo chế
+    // độ chỉ tồn tại một lần tại đây trong build_ui.
+    {
+        let mut m = app.model.borrow_mut();
+        m.install_handles = install_handles;
+        m.prep_handles = prep_handles;
     }
-    for h in &prep_handles {
-        set_ctrl_visible(h, !in_winpe);
-    }
-    // Hàng xác nhận serial chỉ hiện khi đang chờ xác nhận format
-    set_ctrl_visible(&app.lbl_serial.handle, false);
-    set_ctrl_visible(&app.inp_serial.handle, false);
-    set_ctrl_visible(&app.btn_confirm_format.handle, false);
+    apply_mode_visibility(&app);
     app.btn_reboot.set_enabled(false);
     if !in_winpe {
         // Chế độ chuẩn bị: đưa vùng trạng thái + log xuống dưới
@@ -2886,19 +2958,137 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.txt_log.set_size(952, 120);
     }
 
-    // Trình duyệt file tích hợp: ẩn cho tới khi được mở.
-    set_ctrl_visible(&app.win_browser.handle, false);
+    // Panel trình duyệt file: ẩn cho tới khi được mở.
+    set_browser_panel_visible(&app, false);
 
+    // (v0.7.47) Đẩy năm Frame nhóm xuống ĐÁY thứ tự z-order:
+    // Frame chỉ còn là khung trang trí — mọi control tương
+    // tác phải nằm trên nó trong thứ tự hit-test của
+    // Windows, bất kể thứ tự tạo hay đặc thù môi trường.
+    for h in [
+        &app.grp_source.handle,
+        &app.grp_edition.handle,
+        &app.grp_target.handle,
+        &app.grp_setup.handle,
+        &app.grp_progress.handle,
+    ] {
+        if let Some(hwnd) = h.hwnd() {
+            unsafe {
+                winapi::um::winuser::SetWindowPos(
+                    hwnd,
+                    winapi::um::winuser::HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    winapi::um::winuser::SWP_NOMOVE
+                        | winapi::um::winuser::SWP_NOSIZE
+                        | winapi::um::winuser::SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    // (v0.7.47) MỘT handler duy nhất cho toàn bộ cửa sổ —
+    // đúng mẫu wizard CaiDatWinTuDong (finish_build của
+    // wizard): một cửa sổ top-level, một
+    // full_bind_event_handler, closure bọc catch_unwind để
+    // panic trong handler không unwind qua biên FFI của
+    // wndproc (các lớp bắt panic bên trong handler vẫn ghi
+    // hộp đen như cũ). Sự kiện của panel trình duyệt file —
+    // nay là control con của chính cửa sổ này — được
+    // handle_event rẽ nhánh theo handle như mọi control
+    // khác; không còn cửa sổ top-level thứ hai, không còn
+    // handler thứ hai.
     let handler = app.clone();
     nwg::full_bind_event_handler(&window.handle, move |evt, data, handle| {
-        handle_event(&handler, evt, &data, handle);
-    });
-    let handler_b = app.clone();
-    nwg::full_bind_event_handler(&app.win_browser.handle, move |evt, data, handle| {
-        handle_browser_event(&handler_b, evt, &data, handle);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_event(&handler, evt, &data, handle);
+        }));
     });
 
     (window, app)
+}
+
+/// (v0.7.47) Áp hiển thị theo chế độ hiện tại: cụm cài đặt
+/// hiện trong WinPE, cụm chuẩn bị hiện trong Windows
+/// thường, hàng xác nhận serial chỉ hiện khi đang chờ xác
+/// nhận (pending_plan có mặt). Dùng ở cuối build_ui và mỗi
+/// khi panel trình duyệt đóng (khôi phục lại đúng trạng
+/// thái trước khi panel mở).
+fn apply_mode_visibility(app: &Rc<App>) {
+    let (in_winpe, serial_waiting) = {
+        let m = app.model.borrow();
+        (m.in_winpe, m.pending_plan.is_some())
+    };
+    let m = app.model.borrow();
+    for h in &m.install_handles {
+        set_ctrl_visible(h, in_winpe);
+    }
+    for h in &m.prep_handles {
+        set_ctrl_visible(h, !in_winpe);
+    }
+    drop(m);
+    set_ctrl_visible(&app.lbl_serial.handle, serial_waiting);
+    set_ctrl_visible(&app.inp_serial.handle, serial_waiting);
+    set_ctrl_visible(&app.btn_confirm_format.handle, serial_waiting);
+}
+
+/// (v0.7.47) Hiện/ẩn bảy control của panel trình duyệt file.
+fn set_browser_panel_visible(app: &Rc<App>, visible: bool) {
+    for h in [
+        &app.lbl_btitle.handle,
+        &app.lst_bdrives.handle,
+        &app.lbl_bpath.handle,
+        &app.lst_bentries.handle,
+        &app.btn_bup.handle,
+        &app.btn_bchoose.handle,
+        &app.btn_bcancel.handle,
+    ] {
+        set_ctrl_visible(h, visible);
+    }
+}
+
+/// (v0.7.47) Mở panel trình duyệt: ẩn toàn bộ cụm chính
+/// (cài đặt + chuẩn bị + hàng serial + trạng thái/log) rồi
+/// hiện panel — trong lúc panel mở, vùng cửa sổ chỉ còn
+/// panel là thao tác được, như cửa sổ riêng trước đây.
+fn browser_show(app: &Rc<App>) {
+    {
+        let m = app.model.borrow();
+        for h in &m.install_handles {
+            set_ctrl_visible(h, false);
+        }
+        for h in &m.prep_handles {
+            set_ctrl_visible(h, false);
+        }
+    }
+    set_ctrl_visible(&app.lbl_serial.handle, false);
+    set_ctrl_visible(&app.inp_serial.handle, false);
+    set_ctrl_visible(&app.btn_confirm_format.handle, false);
+    set_ctrl_visible(&app.lbl_status.handle, false);
+    set_ctrl_visible(&app.txt_log.handle, false);
+    set_browser_panel_visible(app, true);
+}
+
+/// (v0.7.47) Đóng panel trình duyệt: ẩn panel, hiện lại
+/// trạng thái/log và khôi phục hiển thị theo chế độ.
+fn browser_hide(app: &Rc<App>) {
+    set_browser_panel_visible(app, false);
+    set_ctrl_visible(&app.lbl_status.handle, true);
+    set_ctrl_visible(&app.txt_log.handle, true);
+    apply_mode_visibility(app);
+}
+
+/// (v0.7.47) Sự kiện thuộc về panel trình duyệt file?
+/// handle_event dùng để rẽ nhánh sang thân xử lý trình
+/// duyệt (trước .47 là handler riêng của cửa sổ thứ hai).
+fn is_browser_handle(app: &App, handle: &nwg::ControlHandle) -> bool {
+    handle == &app.lst_bdrives.handle
+        || handle == &app.lst_bentries.handle
+        || handle == &app.btn_bup.handle
+        || handle == &app.btn_bchoose.handle
+        || handle == &app.btn_bcancel.handle
 }
 
 // ---------------------------------------------------------------------------
@@ -4018,11 +4208,9 @@ fn browser_open(app: &Rc<App>, mode: BrowserMode) {
     } else {
         "Chọn file nguồn cài đặt (.iso / .wim / .esd / .swm)"
     });
-    app.win_browser.set_text(if mode == BrowserMode::DriverFolder {
-        "Chọn thư mục driver — trình duyệt tích hợp"
-    } else {
-        "Chọn file nguồn — trình duyệt tích hợp"
-    });
+    // (v0.7.47) Panel không còn tiêu đề cửa sổ riêng — nhãn
+    // tiêu đề của panel (lbl_btitle, đặt ngay trên) mang
+    // luôn nội dung này như trước.
     // Thư mục bắt đầu: thư mục chứa đường dẫn đang có trong ô
     // tương ứng; không có thì thư mục chứa chính module.
     let start = {
@@ -4048,8 +4236,8 @@ fn browser_open(app: &Rc<App>, mode: BrowserMode) {
         m.browser_dir = start;
     }
     browser_fill(app);
-    set_ctrl_visible(&app.win_browser.handle, true);
-    diag_log("browser_open: đã hiện cửa sổ trình duyệt (ShowWindow SW_SHOW)");
+    browser_show(app);
+    diag_log("browser_open: đã hiện panel trình duyệt trong cửa sổ chính");
     app.lst_bentries.set_focus();
     diag_log("browser_open: xong");
 }
@@ -4066,25 +4254,24 @@ fn browser_activate(app: &Rc<App>, idx: usize) {
         app.model.borrow_mut().browser_dir = path;
         browser_fill(app);
     } else {
-        set_ctrl_visible(&app.win_browser.handle, false);
+        browser_hide(app);
         app.inp_source.set_text(&path.to_string_lossy());
         start_load_source(app, path);
     }
 }
 
-fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: nwg::ControlHandle) {
-    DIAG_EVENTS.fetch_add(1, Ordering::SeqCst);
-    // (v0.7.45) Đếm theo LOẠI sự kiện cho bảng đếm của nhịp
-    // tim (mọi sự kiện, kể cả di chuột/vẽ lại).
-    diag_count_event(&evt);
-    // (v0.7.45) Ghi LOẠI sự kiện + control đích danh (chỉ các
-    // loại trong danh sách chẩn đoán mới thành dòng log).
-    diag_log_event(app, evt, data, handle);
+/// Thân xử lý sự kiện của panel trình duyệt file. Từ
+/// v0.7.47 KHÔNG còn là handler riêng của một cửa sổ thứ
+/// hai: handle_event (handler duy nhất của cửa sổ) đã đếm
+/// + ghi chẩn đoán ở đầu rồi rẽ nhánh sang đây theo handle
+/// — thân match giữ nguyên như thời handler riêng
+/// (.19–.46).
+fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, _data: &nwg::EventData, handle: nwg::ControlHandle) {
     match evt {
         nwg::Event::OnButtonClick => {
             if handle == app.btn_bcancel.handle {
                 diag_log("event: CLICK browser_cancel — handler bắt đầu");
-                set_ctrl_visible(&app.win_browser.handle, false);
+                browser_hide(app);
             } else if handle == app.btn_bup.handle {
                 diag_log("event: CLICK browser_up — handler bắt đầu");
                 let parent = {
@@ -4110,7 +4297,7 @@ fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, h
                         }
                     };
                     app.inp_driver.set_text(&chosen.to_string_lossy());
-                    set_ctrl_visible(&app.win_browser.handle, false);
+                    browser_hide(app);
                 } else if let Some(i) = app.lst_bentries.selection() {
                     browser_activate(app, i);
                 }
@@ -4165,6 +4352,14 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
     // (v0.7.45) Ghi LOẠI sự kiện + control đích danh (chỉ các
     // loại trong danh sách chẩn đoán mới thành dòng log).
     diag_log_event(app, evt, data, handle);
+    // (v0.7.47) Panel trình duyệt file dùng chung handler
+    // duy nhất này: rẽ nhánh theo handle sang thân xử lý
+    // của trình duyệt (trước .47 là handler riêng của cửa
+    // sổ top-level thứ hai).
+    if is_browser_handle(app, &handle) {
+        handle_browser_event(app, evt, data, handle);
+        return;
+    }
     match evt {
         nwg::Event::OnNotice => {
             if handle == app.notice.handle {
