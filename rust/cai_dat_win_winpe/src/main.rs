@@ -111,6 +111,54 @@
 //!   lần chạy thực địa sau cho thấy chính xác nó dừng ở đâu.
 //!   Liệt kê ổ đĩa, trình duyệt file và logic cài đặt của bản
 //!   này giữ nguyên từng dòng so với v0.7.43.
+//!
+//! v0.7.45 (BẢN CHẨN ĐOÁN #2 — chỉ thêm log, KHÔNG đổi hành vi):
+//! - Bổ sung cho nhật ký v0.7.44 sau khi có LOG THỰC ĐỊA của
+//!   chính bản .44 (WinPE Anhdv, 05/12/2026): khởi động hoàn
+//!   toàn khoẻ — build_ui 183 ms, liệt kê xong ~1 giây, refresh
+//!   chạy trọn, set_busy_ui MỞ khoá nút, nhịp tim 100+ nhịp với
+//!   busy=false/running=false, không mốc hộp thoại nào từng
+//!   hiện — nhưng bộ đếm sự kiện tăng tới 734 trong ~85 giây
+//!   mà KHÔNG một dòng CLICK nào xuất hiện: không handler nút
+//!   nào (kể cả Đóng) từng chạy trong phiên đó. Bản .44 chỉ
+//!   ĐẾM sự kiện chứ không ghi LOẠI, nên chưa phân định được:
+//!   cú bấm vật lý có tới cửa sổ dưới dạng sự kiện chuột hay
+//!   không, hay tới nơi mà không trở thành OnButtonClick.
+//!   Nghi phạm "hộp thoại modal vô hình" đã CHẾT theo log .44.
+//! - Ghi LOẠI sự kiện, hai lớp bổ trợ nhau: (1) ở đầu
+//!   handle_event/handle_browser_event, hàm diag_log_event
+//!   ghi từng sự kiện thuộc danh sách chẩn đoán KÈM control
+//!   đích danh (khớp handle thì ghi tên control, không khớp
+//!   ghi "unmatched"): nhấn/thả chuột (NWG 1.0.13 gộp thành
+//!   OnMousePress với bốn biến thể LeftDown/LeftUp/
+//!   RightDown/RightUp; KHÔNG có OnMouseDown/OnMouseUp
+//!   riêng), OnButtonClick, OnButtonDoubleClick,
+//!   OnWindowClose, OnNotice, chọn danh sách
+//!   (OnListBoxSelect, OnListBoxDoubleClick,
+//!   OnListViewItemChanged), focus của danh sách đích
+//!   (OnListViewFocus/OnListViewFocusLost) và phím (OnChar,
+//!   OnKeyPress, OnKeyRelease, OnSysKeyPress,
+//!   OnSysKeyRelease, OnKeyEnter, OnKeyEsc); (2) bộ đếm theo
+//!   loại (diag_count_event) cho MỌI sự kiện, nhịp tim ghi
+//!   kèm bảng đếm — đọc một nhịp là biết các sự kiện đã qua
+//!   gồm những loại nào. Sự kiện focus/activate MỨC CỬA SỔ
+//!   thì NWG 1.0.13 KHÔNG phơi ra (chỉ có focus của
+//!   ListView/TreeView) — điểm ghi đó bỏ qua, không tự chế
+//!   wndproc. OnMouseMove và các sự kiện vẽ (OnPaint…) chỉ
+//!   ĐẾM, không ghi từng dòng (tránh ngập log).
+//! - Kỷ luật bí mật của phần ghi mới: KHÔNG ghi ký tự của
+//!   OnChar (chỉ ghi loại sự kiện + control đích); KHÔNG ghi
+//!   mã phím khi control đích là ô mật khẩu inp_pw1/inp_pw2.
+//! - Thêm mốc kiểm tra hiển thị/bật-tắt (probe) ngay sau khi
+//!   dựng giao diện xong: cửa sổ chính, từng nút bấm, và cửa
+//!   sổ trình duyệt file ẩn — đọc thẳng trạng thái Win32
+//!   (IsWindowVisible/IsWindowEnabled) để loại trừ khả năng
+//!   nút bị ẩn/vô hiệu hoá mà NWG vẫn tưởng là mở, và khả
+//!   năng cửa sổ phụ hiện sẵn từ đầu che khuất cửa sổ chính.
+//! - Mọi điểm ghi của v0.7.44 giữ nguyên. Hành vi liệt kê ổ
+//!   đĩa, trình duyệt file và logic cài đặt giữ nguyên từng
+//!   dòng so với v0.7.44. Ca lỗi vẫn MỞ, chờ log .45 của lần
+//!   chạy thực địa tiếp theo.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -137,8 +185,8 @@ use winapi::um::winbase::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE,
 use winapi::um::winnt::KEY_READ;
 use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW};
 use winapi::um::winuser::{
-    GetClientRect, GetWindowLongPtrW, InvalidateRect, SetWindowLongPtrW, ES_PASSWORD,
-    ES_READONLY, GWL_STYLE,
+    GetClientRect, GetWindowLongPtrW, InvalidateRect, IsWindowEnabled, IsWindowVisible,
+    SetWindowLongPtrW, ES_PASSWORD, ES_READONLY, GWL_STYLE,
 };
 
 const GB: u64 = 1_073_741_824;
@@ -161,6 +209,13 @@ const GB: u64 = 1_073_741_824;
 //   dừng → cả tiến trình đã kẹt. Nhịp tim đọc busy bằng try_lock
 //   nên tự nó không bao giờ kẹt theo mutex dùng chung.
 // - CHỈ ghi mốc — không đổi bất kỳ hành vi nào của module.
+// - (v0.7.45) handle_event/handle_browser_event ghi thêm LOẠI
+//   sự kiện + control đích danh ở đầu handler (hàm
+//   diag_log_event, xem mục v0.7.45 ở đầu file): nhấn/thả
+//   chuột, click nút, chọn danh sách, focus danh sách đích,
+//   phím, đóng cửa sổ. OnMouseMove/OnPaint chỉ đếm, không
+//   ghi dòng. Không ghi ký tự OnChar; không ghi mã phím khi
+//   control đích là ô mật khẩu.
 static DIAG_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static DIAG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +223,36 @@ static DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// RefCell của luồng UI — luồng nền không chạm vào được). Các
 /// điểm đặt model.running đều cập nhật biến này cùng lúc.
 static DIAG_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// (v0.7.45) Bộ đếm theo LOẠI sự kiện — bản .44 chỉ có một bộ
+/// đếm chung, nên 734 sự kiện trong log thực địa không cho biết
+/// chúng là loại nào: chuột có nhấn/thả tới cửa sổ không, hay
+/// toàn là di chuột/vẽ lại.
+static DIAG_EV_MOUSE_MOVE: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_MOUSE_PRESS: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_BUTTON_CLICK: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_WINDOW_CLOSE: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_LISTBOX: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_LISTVIEW: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_NOTICE: AtomicU64 = AtomicU64::new(0);
+static DIAG_EV_OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// Tăng bộ đếm của đúng loại sự kiện (gọi ở đầu mọi handler).
+fn diag_count_event(evt: &nwg::Event) {
+    let c = match evt {
+        nwg::Event::OnMouseMove => &DIAG_EV_MOUSE_MOVE,
+        nwg::Event::OnMousePress(_) => &DIAG_EV_MOUSE_PRESS,
+        nwg::Event::OnButtonClick => &DIAG_EV_BUTTON_CLICK,
+        nwg::Event::OnWindowClose => &DIAG_EV_WINDOW_CLOSE,
+        nwg::Event::OnListBoxSelect | nwg::Event::OnListBoxDoubleClick => &DIAG_EV_LISTBOX,
+        nwg::Event::OnListViewItemChanged
+        | nwg::Event::OnListViewClick
+        | nwg::Event::OnListViewDoubleClick => &DIAG_EV_LISTVIEW,
+        nwg::Event::OnNotice => &DIAG_EV_NOTICE,
+        _ => &DIAG_EV_OTHER,
+    };
+    c.fetch_add(1, Ordering::SeqCst);
+}
 
 fn diag_elapsed_ms() -> u128 {
     DIAG_T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
@@ -244,15 +329,226 @@ fn diag_spawn_heartbeat(shared: SharedRef) {
                 Ok(s) => format!("{}", s.busy),
                 Err(_) => "?(mutex đang bị giữ)".to_string(),
             };
+            // (v0.7.45) Nhịp tim ghi thêm bảng đếm theo loại sự
+            // kiện — đọc một nhịp là biết các sự kiện đã qua
+            // gồm những gì (nhấn chuột có tới không, hay toàn
+            // di chuột/vẽ lại).
             diag_log(&format!(
-                "HEARTBEAT #{} events={} busy={} running={}",
+                "HEARTBEAT #{} events={} busy={} running={} [mouse_move={} mouse_press={} btn_click={} win_close={} listbox={} listview={} notice={} other={}]",
                 beat,
                 DIAG_EVENTS.load(Ordering::SeqCst),
                 busy_txt,
-                DIAG_RUNNING.load(Ordering::SeqCst)
+                DIAG_RUNNING.load(Ordering::SeqCst),
+                DIAG_EV_MOUSE_MOVE.load(Ordering::SeqCst),
+                DIAG_EV_MOUSE_PRESS.load(Ordering::SeqCst),
+                DIAG_EV_BUTTON_CLICK.load(Ordering::SeqCst),
+                DIAG_EV_WINDOW_CLOSE.load(Ordering::SeqCst),
+                DIAG_EV_LISTBOX.load(Ordering::SeqCst),
+                DIAG_EV_LISTVIEW.load(Ordering::SeqCst),
+                DIAG_EV_NOTICE.load(Ordering::SeqCst),
+                DIAG_EV_OTHER.load(Ordering::SeqCst)
             ));
         }
     });
+}
+
+/// (v0.7.45) Tên control mà một sự kiện trúng — so handle với
+/// các handle đã biết trong App; không khớp thì ghi
+/// "unmatched" (nhãn/khung/nền cửa sổ…). Chỉ dùng cho dòng
+/// log chẩn đoán, không ảnh hưởng xử lý sự kiện.
+fn diag_control_name(app: &App, handle: &nwg::ControlHandle) -> &'static str {
+    if handle == &app.btn_close.handle {
+        "btn_close"
+    } else if handle == &app.btn_browse_source.handle {
+        "btn_browse_source"
+    } else if handle == &app.btn_load_source.handle {
+        "btn_load_source"
+    } else if handle == &app.btn_refresh_vols.handle {
+        "btn_refresh_vols"
+    } else if handle == &app.btn_prep_refresh.handle {
+        "btn_prep_refresh"
+    } else if handle == &app.btn_browse_driver.handle {
+        "btn_browse_driver"
+    } else if handle == &app.btn_start.handle {
+        "btn_start"
+    } else if handle == &app.btn_confirm_format.handle {
+        "btn_confirm_format"
+    } else if handle == &app.btn_reboot.handle {
+        "btn_reboot"
+    } else if handle == &app.btn_prepare.handle {
+        "btn_prepare"
+    } else if handle == &app.btn_bup.handle {
+        "btn_bup"
+    } else if handle == &app.btn_bchoose.handle {
+        "btn_bchoose"
+    } else if handle == &app.btn_bcancel.handle {
+        "btn_bcancel"
+    } else if handle == &app.lst_editions.handle {
+        "lst_editions"
+    } else if handle == &app.lst_targets.handle {
+        "lst_targets"
+    } else if handle == &app.lst_bdrives.handle {
+        "lst_bdrives"
+    } else if handle == &app.lst_bentries.handle {
+        "lst_bentries"
+    } else if handle == &app.inp_source.handle {
+        "inp_source"
+    } else if handle == &app.inp_driver.handle {
+        "inp_driver"
+    } else if handle == &app.inp_computer.handle {
+        "inp_computer"
+    } else if handle == &app.inp_user.handle {
+        "inp_user"
+    } else if handle == &app.inp_pw1.handle {
+        "inp_pw1"
+    } else if handle == &app.inp_pw2.handle {
+        "inp_pw2"
+    } else if handle == &app.inp_serial.handle {
+        "inp_serial"
+    } else if handle == &app.chk_override.handle {
+        "chk_override"
+    } else if handle == &app.chk_format.handle {
+        "chk_format"
+    } else if handle == &app.chk_unattend.handle {
+        "chk_unattend"
+    } else if handle == &app.chk_core.handle {
+        "chk_core"
+    } else if handle == &app.cmb_prep_drive.handle {
+        "cmb_prep_drive"
+    } else if handle == &app.txt_log.handle {
+        "txt_log"
+    } else if handle == &app.bar.handle {
+        "bar"
+    } else if handle == &app.win_browser.handle {
+        "win_browser"
+    } else if handle == &app.notice.handle {
+        "notice"
+    } else if handle == &app.lbl_source_info.handle {
+        "lbl_source_info"
+    } else if handle == &app.lbl_edition_info.handle {
+        "lbl_edition_info"
+    } else if handle == &app.lbl_target_info.handle {
+        "lbl_target_info"
+    } else if handle == &app.lbl_serial.handle {
+        "lbl_serial"
+    } else if handle == &app.lbl_progress.handle {
+        "lbl_progress"
+    } else if handle == &app.lbl_prep_result.handle {
+        "lbl_prep_result"
+    } else if handle == &app.lbl_status.handle {
+        "lbl_status"
+    } else if handle == &app.lbl_btitle.handle {
+        "lbl_btitle"
+    } else if handle == &app.lbl_bpath.handle {
+        "lbl_bpath"
+    } else {
+        "unmatched"
+    }
+}
+
+/// (v0.7.45) Mốc kiểm tra hiển thị/bật-tắt ngay sau build_ui:
+/// đọc thẳng trạng thái Win32 của cửa sổ chính, từng nút bấm và
+/// cửa sổ trình duyệt file ẩn — loại trừ khả năng control bị
+/// ẩn/vô hiệu hoá mà phía NWG vẫn tưởng là mở. CHỈ đọc trạng
+/// thái, không đổi bất kỳ trạng thái nào. Ghi chú trong dòng:
+/// win_browser ẩn lúc đầu là đúng thiết kế (chỉ hiện khi bấm
+/// "Chọn file..."); btn_confirm_format ẩn lúc đầu cũng đúng
+/// (chỉ hiện khi tới bước xác nhận format).
+fn diag_probe_visibility(window: &nwg::Window, app: &App) {
+    fn st(h: &nwg::ControlHandle) -> String {
+        match h.hwnd() {
+            Some(hwnd) => unsafe {
+                format!(
+                    "visible={} enabled={}",
+                    IsWindowVisible(hwnd) != 0,
+                    IsWindowEnabled(hwnd) != 0
+                )
+            },
+            None => "khong-co-hwnd".to_string(),
+        }
+    }
+    diag_log(&format!(
+        "probe: sau build_ui — cua-so-chinh {}",
+        st(&window.handle)
+    ));
+    for (name, h) in [
+        ("btn_browse_source", &app.btn_browse_source.handle),
+        ("btn_load_source", &app.btn_load_source.handle),
+        ("btn_refresh_vols", &app.btn_refresh_vols.handle),
+        ("btn_browse_driver", &app.btn_browse_driver.handle),
+        ("btn_start", &app.btn_start.handle),
+        ("btn_reboot", &app.btn_reboot.handle),
+        ("btn_close", &app.btn_close.handle),
+        ("btn_prepare", &app.btn_prepare.handle),
+        ("btn_prep_refresh", &app.btn_prep_refresh.handle),
+        ("btn_confirm_format", &app.btn_confirm_format.handle),
+    ] {
+        diag_log(&format!("probe: {} {}", name, st(h)));
+    }
+    diag_log(&format!(
+        "probe: win_browser (trinh-duyet-file, an luc dau la dung thiet ke) {}",
+        st(&app.win_browser.handle)
+    ));
+}
+
+/// (v0.7.45) Ghi LOẠI sự kiện + control đích danh ở đầu mỗi
+/// handler. Chỉ các loại trong danh sách chẩn đoán mới ghi
+/// dòng; OnMouseMove/OnPaint và các loại còn lại chỉ được
+/// ĐẾM (ở đầu handler) chứ không ghi — tránh ngập log. Cách
+/// đọc: có dòng mouse_down/mouse_up trên một nút mà không có
+/// dòng button_click ngay sau = sự kiện chuột tới cửa sổ
+/// nhưng không thành lệnh bấm; không có cả dòng mouse_down
+/// = sự kiện không tới được cửa sổ module. Kỷ luật bí mật:
+/// KHÔNG ghi ký tự của OnChar; KHÔNG ghi mã phím khi control
+/// đích là ô mật khẩu inp_pw1/inp_pw2.
+fn diag_log_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: nwg::ControlHandle) {
+    let name = || diag_control_name(app, &handle);
+    let tag: String = match evt {
+        nwg::Event::OnMousePress(mp) => match mp {
+            nwg::MousePressEvent::MousePressLeftDown => "mouse_down_left".to_string(),
+            nwg::MousePressEvent::MousePressLeftUp => "mouse_up_left".to_string(),
+            nwg::MousePressEvent::MousePressRightDown => "mouse_down_right".to_string(),
+            nwg::MousePressEvent::MousePressRightUp => "mouse_up_right".to_string(),
+        },
+        nwg::Event::OnButtonClick => "button_click".to_string(),
+        nwg::Event::OnButtonDoubleClick => "button_double_click".to_string(),
+        nwg::Event::OnWindowClose => "window_close".to_string(),
+        nwg::Event::OnNotice => "notice".to_string(),
+        nwg::Event::OnListBoxSelect => "listbox_select".to_string(),
+        nwg::Event::OnListBoxDoubleClick => "listbox_double_click".to_string(),
+        nwg::Event::OnListViewItemChanged => "listview_item_changed".to_string(),
+        nwg::Event::OnListViewFocus => "listview_focus".to_string(),
+        nwg::Event::OnListViewFocusLost => "listview_focus_lost".to_string(),
+        // Chỉ ghi loại sự kiện — KHÔNG ghi ký tự đã gõ.
+        nwg::Event::OnChar => "char (không ghi ký tự)".to_string(),
+        nwg::Event::OnKeyEnter => "key_enter".to_string(),
+        nwg::Event::OnKeyEsc => "key_esc".to_string(),
+        nwg::Event::OnKeyPress
+        | nwg::Event::OnKeyRelease
+        | nwg::Event::OnSysKeyPress
+        | nwg::Event::OnSysKeyRelease => {
+            let kind = match evt {
+                nwg::Event::OnKeyPress => "key_press",
+                nwg::Event::OnKeyRelease => "key_release",
+                nwg::Event::OnSysKeyPress => "sys_key_press",
+                _ => "sys_key_release",
+            };
+            let n = name();
+            if n == "inp_pw1" || n == "inp_pw2" {
+                format!("{} (ô mật khẩu — không ghi mã phím)", kind)
+            } else {
+                // Match trực tiếp EventData::OnKey thay vì
+                // data.on_key() (hàm đó panic khi data không
+                // khớp loại).
+                match data {
+                    nwg::EventData::OnKey(k) => format!("{} vk={}", kind, k),
+                    _ => kind.to_string(),
+                }
+            }
+        }
+        _ => return,
+    };
+    diag_log(&format!("event-type: {} control={}", tag, name()));
 }
 
 // ---------------------------------------------------------------------------
@@ -3544,8 +3840,14 @@ fn browser_activate(app: &Rc<App>, idx: usize) {
     }
 }
 
-fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, _data: &nwg::EventData, handle: nwg::ControlHandle) {
+fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: nwg::ControlHandle) {
     DIAG_EVENTS.fetch_add(1, Ordering::SeqCst);
+    // (v0.7.45) Đếm theo LOẠI sự kiện cho bảng đếm của nhịp
+    // tim (mọi sự kiện, kể cả di chuột/vẽ lại).
+    diag_count_event(&evt);
+    // (v0.7.45) Ghi LOẠI sự kiện + control đích danh (chỉ các
+    // loại trong danh sách chẩn đoán mới thành dòng log).
+    diag_log_event(app, evt, data, handle);
     match evt {
         nwg::Event::OnButtonClick => {
             if handle == app.btn_bcancel.handle {
@@ -3625,6 +3927,12 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
     // handler này nhận — nhịp tim đứng yên trong khi người dùng
     // vẫn thao tác = sự kiện không tới được handler.
     DIAG_EVENTS.fetch_add(1, Ordering::SeqCst);
+    // (v0.7.45) Đếm theo LOẠI sự kiện cho bảng đếm của nhịp
+    // tim (mọi sự kiện, kể cả di chuột/vẽ lại).
+    diag_count_event(&evt);
+    // (v0.7.45) Ghi LOẠI sự kiện + control đích danh (chỉ các
+    // loại trong danh sách chẩn đoán mới thành dòng log).
+    diag_log_event(app, evt, data, handle);
     match evt {
         nwg::Event::OnNotice => {
             if handle == app.notice.handle {
@@ -3743,6 +4051,10 @@ fn main() {
     diag_log("main: build_ui — bắt đầu");
     let (_window, app) = build_ui(exe_dir, in_winpe);
     diag_log("main: build_ui — xong");
+    // (v0.7.45) Probe trạng thái hiển thị/bật-tắt ngay sau
+    // build_ui: cửa sổ chính, từng nút bấm, cửa sổ trình
+    // duyệt file — đọc thẳng Win32, chỉ đọc không đổi.
+    diag_probe_visibility(&_window, &app);
     push_log(
         &app.shared,
         &app.notice.sender(),
