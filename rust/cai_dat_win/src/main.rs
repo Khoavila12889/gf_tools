@@ -3944,8 +3944,9 @@ NẾU WINPE KHÔNG LÊN ĐƯỢC
 /// mật khẩu trong autounattend của v0.7.19; các mục sau v0.7.19
 /// xem file markdown — mới nhất là đường vào sau cài
 /// (Remote Desktop + Tailscale) của v0.7.30, mục 22; đóng dấu
-/// phiên bản của v0.7.43, mục 23). Bản sao dạng markdown:
-/// docs/co_che_v0.7.43.md.
+/// phiên bản của v0.7.43, mục 23; nhật ký chẩn đoán của module
+/// WinPE của v0.7.44, mục 24). Bản sao dạng markdown:
+/// docs/co_che_v0.7.44.md.
 const TAI_LIEU_TEXT: &str = r#"TÀI LIỆU CƠ CHẾ — CÀI MỚI QUA WINPE (cơ chế của bản build hiện tại)
 
 Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài mới từ xa (qua WinPE)". Quá trình gồm hai giai đoạn: chuẩn bị (staging) chạy trong Windows hiện tại bằng wizard này, và cài thật chạy trong WinPE bằng engine WinPEInstall.exe.
@@ -4089,7 +4090,14 @@ Từ v0.7.27 wizard có thêm tab "Thông báo": kỹ thuật viên bật thông
 23. ĐÓNG DẤU PHIÊN BẢN (v0.7.43)
 
 - Từ v0.7.43, mọi bề mặt của bộ công cụ đều đóng dấu phiên bản lấy từ MỘT hằng số chung trong thư viện dùng chung qsu_common: tiêu đề cửa sổ và dòng log đầu tiên của wizard này, chân màn hình tiến trình và dòng log đầu tiên của engine WinPE, tiêu đề launcher, và dòng đầu của log hậu cài (PostInstall.log). Mọi ảnh chụp màn hình hay đoạn log gửi về đều đọc ra ngay bản build đang chạy, không phải suy luận gián tiếp như trước.
-- Cùng bản: tên file của bộ cài VLC trong thư mục đệm của hậu cài đổi từ VLC.exe thành VLCSetup.exe. Bộ cài VLC tự nhận diện tiến trình đang chạy theo tên file: file đệm trùng tên khiến nó tưởng VLC đang mở và tự kết thúc ở chế độ im lặng dù chưa cài gì (ca thực địa máy "vila" 04/12/2026). Đổi tên file đệm — nội dung bộ cài và mã băm kiểm chứng không đổi."#;
+- Cùng bản: tên file của bộ cài VLC trong thư mục đệm của hậu cài đổi từ VLC.exe thành VLCSetup.exe. Bộ cài VLC tự nhận diện tiến trình đang chạy theo tên file: file đệm trùng tên khiến nó tưởng VLC đang mở và tự kết thúc ở chế độ im lặng dù chưa cài gì (ca thực địa máy "vila" 04/12/2026). Đổi tên file đệm — nội dung bộ cài và mã băm kiểm chứng không đổi.
+
+24. NHẬT KÝ CHẨN ĐOÁN CỦA MODULE WINPE (v0.7.44)
+
+- Từ v0.7.44, module Cài Windows trong WinPE (CaiDatWinWinPE.exe) tự ghi nhật ký chẩn đoán ra file CaiDatWinWinPE.log nằm ngay cạnh file exe của module. Mỗi lần mở module là một phiên ghi nối tiếp vào cuối file, mở đầu bằng dòng tiêu đề mang số phiên bản; mỗi dòng nhật ký có giờ hệ thống kèm số mili-giây đã trôi qua từ lúc tiến trình bắt đầu, và được đẩy xuống đĩa ngay sau từng dòng — tiến trình có treo cứng thì các dòng đã ghi vẫn còn nguyên để đọc lại.
+- Các mốc được ghi: khởi động và nhận diện môi trường WinPE; dựng giao diện; từng pha của luồng liệt kê ổ đĩa (gồm từng lần gọi diskpart/vol kèm thời lượng và pha liệt kê đĩa vật lý); trạng thái khoá/mở khoá nút bấm; MỌI lần bấm nút — ghi TRƯỚC khi xử lý; các bước mở trình duyệt file tích hợp, gồm thời lượng đọc thông tin của từng ổ đĩa; mọi hộp thoại sắp hiện kèm nội dung rút gọn; lệnh đóng cửa sổ; và một dòng nhịp tim mỗi 2 giây ghi trạng thái bận/đang cài cùng số sự kiện giao diện đã xử lý.
+- Cách đọc khi module đứng hình: dòng mốc cuối cùng trong log chỉ đúng lời gọi đang kẹt. Nhịp tim vẫn chạy tiếp mà dòng mốc đứng yên thì luồng giao diện đang kẹt trong lời gọi đó; nhịp tim cũng dừng thì cả tiến trình đã kẹt. Gửi file CaiDatWinWinPE.log về kèm mô tả hiện tượng — chẩn đoán đi từ log, không đoán qua ảnh chụp màn hình.
+- Bản v0.7.44 là bản CHẨN ĐOÁN THUẦN: chỉ thêm nhật ký, không thay đổi hành vi liệt kê ổ đĩa, trình duyệt file hay logic cài đặt so với v0.7.43. Bối cảnh: ca thực địa 2026-12-05 trong WinPE Anhdv — module hiện đủ giao diện và dòng trạng thái liệt kê xong nhưng không thao tác nào có tác dụng, kể cả nút Đóng; nguyên nhân chính thức chờ file log của lần chạy thực địa tiếp theo."#;
 
 // ---------------------------------------------------------------------------
 // Trạng thái giao diện (luồng UI) + dựng cửa sổ

@@ -90,13 +90,37 @@
 //!   thông tin tài khoản nhãn thẳng cột + ô nhập thẳng hàng,
 //!   hàng nút dưới cùng căn phải với BẮT ĐẦU CÀI ĐẶT là nút
 //!   chính duy nhất. Control ID/logic/luồng chạy giữ nguyên.
+//!
+//! v0.7.44 (BẢN CHẨN ĐOÁN — chỉ thêm log, KHÔNG đổi hành vi):
+//! - NHẬT KÝ RA FILE `CaiDatWinWinPE.log` cạnh exe (xem khối
+//!   "NHẬT KÝ CHẨN ĐOÁN RA FILE" dưới đây): mốc khởi động, từng
+//!   pha liệt kê ổ đĩa (kèm từng lần gọi subprocess diskpart/vol
+//!   và thời lượng), từng lần bấm nút (ghi TRƯỚC khi xử lý), các
+//!   bước mở trình duyệt file tích hợp (kèm thời lượng
+//!   GetVolumeInformationW của từng ổ), hộp thoại sắp hiện, đóng
+//!   cửa sổ, và nhịp tim 2 giây (busy/running + bộ đếm sự kiện
+//!   giao diện). Flush sau MỌI dòng — tiến trình có treo cứng thì
+//!   các dòng đã ghi vẫn nằm trên đĩa; dòng mốc cuối cùng chỉ
+//!   đúng lời gọi đang kẹt.
+//! - Lý do: ca thực địa 2026-12-05 trong WinPE Anhdv Boot
+//!   Premium 25.3 (boot từ USB) — module hiện đủ giao diện và
+//!   dòng trạng thái "Đã liệt kê 6 phân vùng..." nhưng không
+//!   thao tác nào có tác dụng, kể cả nút Đóng (nút set_busy_ui
+//!   không bao giờ khoá). Chẩn đoán qua ảnh chụp/mô tả nhiều
+//!   vòng không chốt được điểm kẹt; anh chốt cơ chế log này để
+//!   lần chạy thực địa sau cho thấy chính xác nó dừng ở đâu.
+//!   Liệt kê ổ đĩa, trình duyệt file và logic cài đặt của bản
+//!   này giữ nguyên từng dòng so với v0.7.43.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use native_windows_gui as nwg;
 use qsu_common::cmd;
@@ -118,6 +142,118 @@ use winapi::um::winuser::{
 };
 
 const GB: u64 = 1_073_741_824;
+
+// ---------------------------------------------------------------------------
+// NHẬT KÝ CHẨN ĐOÁN RA FILE (v0.7.44) — CaiDatWinWinPE.log cạnh exe
+// ---------------------------------------------------------------------------
+// Xem bối cảnh ở đầu file (mục v0.7.44). Kỷ luật của nhật ký này:
+// - File mở ở chế độ NỐI TIẾP (append); mỗi lần mở module là một
+//   phiên mới, mở đầu bằng dòng tiêu đề mang version lấy từ hằng
+//   số chung qsu_common::VERSION.
+// - Mỗi dòng: [HH:MM:SS.mmm +<ms kể từ lúc tiến trình bắt đầu>]
+//   — mốc tương đối cho thấy lời gọi nào ngốn thời gian/chặn đứng.
+// - FLUSH sau MỌI dòng: tiến trình treo cứng thì log vẫn đọc được.
+// - Luồng nhịp tim (heartbeat) riêng, mỗi 2 giây: trạng thái
+//   busy/running + bộ đếm sự kiện giao diện (tăng ở đầu mỗi lần
+//   handle_event/handle_browser_event chạy). Luồng giao diện kẹt
+//   trong một lời gọi → nhịp tim vẫn chạy, dòng mốc đứng yên, và
+//   dòng mốc CUỐI CÙNG chỉ đúng lời gọi đang kẹt. Nhịp tim cũng
+//   dừng → cả tiến trình đã kẹt. Nhịp tim đọc busy bằng try_lock
+//   nên tự nó không bao giờ kẹt theo mutex dùng chung.
+// - CHỈ ghi mốc — không đổi bất kỳ hành vi nào của module.
+static DIAG_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static DIAG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static DIAG_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Soi của Model::running cho luồng nhịp tim (Model nằm trong
+/// RefCell của luồng UI — luồng nền không chạm vào được). Các
+/// điểm đặt model.running đều cập nhật biến này cùng lúc.
+static DIAG_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn diag_elapsed_ms() -> u128 {
+    DIAG_T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
+}
+
+/// Giờ hệ thống dạng HH:MM:SS.mmm (GetLocalTime — cùng nguồn với
+/// qsu_common::log::now_string, thêm phần mili-giây).
+fn diag_clock() -> String {
+    unsafe {
+        let mut st: winapi::um::minwinbase::SYSTEMTIME = std::mem::zeroed();
+        winapi::um::sysinfoapi::GetLocalTime(&mut st);
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+        )
+    }
+}
+
+/// Ghi một dòng nhật ký chẩn đoán + flush ngay. Nuốt mọi lỗi ghi —
+/// nhật ký không bao giờ được phép làm hỏng luồng chính.
+fn diag_log(msg: &str) {
+    let line = format!("[{} +{}ms] {}", diag_clock(), diag_elapsed_ms(), msg);
+    if let Ok(mut g) = DIAG_FILE.lock() {
+        if let Some(f) = g.as_mut() {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Thu gọn nội dung nhiều dòng thành một dòng cho log chẩn đoán
+/// (giới hạn 300 ký tự). Nội dung hộp thoại của module theo thiết
+/// kế sẵn có không chứa mật khẩu.
+fn diag_oneline(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() > 300 {
+        format!("{}…", flat.chars().take(300).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// Mở file log (append) cạnh exe + ghi dòng tiêu đề phiên. Gọi
+/// càng sớm trong main() càng tốt; lỗi mở file thì nhật ký im
+/// lặng vô hiệu (diag_log thành no-op) chứ không chặn module.
+fn diag_init(exe_dir: &Path) {
+    DIAG_T0.get_or_init(Instant::now);
+    let path = exe_dir.join("CaiDatWinWinPE.log");
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut g) = DIAG_FILE.lock() {
+            *g = Some(f);
+        }
+    }
+    diag_log(&format!(
+        "===== CaiDatWinWinPE v{} — PHIÊN MỚI (pid {}) — log: {} =====",
+        qsu_common::VERSION,
+        std::process::id(),
+        path.display()
+    ));
+}
+
+/// Sinh luồng nhịp tim (xem kỷ luật ở đầu khối). Chạy tới khi
+/// tiến trình kết thúc — không cần cơ chế dừng riêng.
+fn diag_spawn_heartbeat(shared: SharedRef) {
+    std::thread::spawn(move || {
+        let mut beat: u64 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            beat += 1;
+            let busy_txt = match shared.try_lock() {
+                Ok(s) => format!("{}", s.busy),
+                Err(_) => "?(mutex đang bị giữ)".to_string(),
+            };
+            diag_log(&format!(
+                "HEARTBEAT #{} events={} busy={} running={}",
+                beat,
+                DIAG_EVENTS.load(Ordering::SeqCst),
+                busy_txt,
+                DIAG_RUNNING.load(Ordering::SeqCst)
+            ));
+        }
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Nhận diện môi trường WinPE
@@ -255,11 +391,13 @@ fn volume_serial_of(letter: char) -> Option<u32> {
 /// CD-ROM/mạng). Serial/nhãn/hệ file từ GetVolumeInformationW —
 /// không phụ thuộc ngôn ngữ hiển thị.
 fn enumerate_volumes() -> Vec<VolumeInfo> {
+    diag_log("enumerate_volumes: bắt đầu");
     let mut out = Vec::new();
     unsafe {
         let mut buf = vec![0u16; 512];
         let n = GetLogicalDriveStringsW(buf.len() as DWORD, buf.as_mut_ptr());
         if n == 0 {
+            diag_log("enumerate_volumes: GetLogicalDriveStringsW trả 0 — không có volume nào");
             return out;
         }
         let mut i = 0usize;
@@ -317,6 +455,7 @@ fn enumerate_volumes() -> Vec<VolumeInfo> {
         }
     }
     out.sort_by_key(|v| v.letter);
+    diag_log(&format!("enumerate_volumes: xong — {} volume", out.len()));
     out
 }
 
@@ -338,7 +477,15 @@ fn diskpart_list_volume() -> Vec<(char, u64)> {
     // luồng liệt kê không bao giờ kết thúc, cờ busy không nhả và
     // toàn bộ nút của module kẹt cứng (thực địa 2026-12-03).
     // Quá hạn thì bỏ qua đối chiếu như mọi lỗi đọc khác.
-    let out = match cmd::run_capture_timeout("diskpart", &["/s", &sp], std::time::Duration::from_secs(20)) {
+    diag_log("subprocess: diskpart (list volume) — bắt đầu, timeout 20s");
+    let t0 = Instant::now();
+    let res = cmd::run_capture_timeout("diskpart", &["/s", &sp], std::time::Duration::from_secs(20));
+    diag_log(&format!(
+        "subprocess: diskpart — kết thúc sau {}ms ({})",
+        t0.elapsed().as_millis(),
+        if res.is_ok() { "ok" } else { "lỗi/timeout — bỏ qua đối chiếu" }
+    ));
+    let out = match res {
         Ok(o) => o,
         Err(_) => return Vec::new(),
     };
@@ -390,7 +537,16 @@ fn vol_serial_of(letter: char) -> Option<String> {
     let arg = format!("{}:", letter);
     // (v0.7.38) Có giới hạn: cùng lý do với diskpart ở trên —
     // bước đối chiếu không được treo luồng liệt kê.
-    let out = cmd::run_capture_timeout("vol", &[&arg], std::time::Duration::from_secs(5)).ok()?;
+    diag_log(&format!("subprocess: vol {} — bắt đầu, timeout 5s", arg));
+    let t0 = Instant::now();
+    let res = cmd::run_capture_timeout("vol", &[&arg], std::time::Duration::from_secs(5));
+    diag_log(&format!(
+        "subprocess: vol {} — kết thúc sau {}ms ({})",
+        arg,
+        t0.elapsed().as_millis(),
+        if res.is_ok() { "ok" } else { "lỗi/timeout" }
+    ));
+    let out = res.ok()?;
     for tok in out.stdout.split_whitespace() {
         let t = tok.trim();
         let bytes = t.as_bytes();
@@ -406,6 +562,7 @@ fn vol_serial_of(letter: char) -> Option<String> {
 
 /// Chạy đối chiếu chéo và trả dòng tóm tắt (ghi log + hiện trạng thái).
 fn cross_check(volumes: &[VolumeInfo]) -> String {
+    diag_log(&format!("cross_check: bắt đầu ({} volume)", volumes.len()));
     let mut notes: Vec<String> = Vec::new();
     // 1) diskpart: ký tự + dung lượng
     let dp = diskpart_list_volume();
@@ -447,7 +604,9 @@ fn cross_check(volumes: &[VolumeInfo]) -> String {
         }
     }
     notes.push(format!("vol: serial khớp {}/{} ổ", ok, total));
-    notes.join(" · ")
+    let summary = notes.join(" · ");
+    diag_log(&format!("cross_check: xong — {}", summary));
+    summary
 }
 
 // ---------------------------------------------------------------------------
@@ -900,23 +1059,45 @@ fn set_progress(shared: &SharedRef, sender: &nwg::NoticeSender, pct: u32, label:
 // Hộp thoại
 // ---------------------------------------------------------------------------
 fn info_box(title: &str, content: &str) {
+    // (v0.7.44) Ghi mốc TRƯỚC khi hộp thoại hiện: hộp thoại modal
+    // mà không thấy/không đóng được là một nghi phạm của ca module
+    // đứng hình — dòng này là dòng mốc cuối trong trường hợp đó.
+    diag_log(&format!(
+        "dialog: info_box SẮP HIỆN title=\"{}\" content=\"{}\"",
+        title,
+        diag_oneline(content)
+    ));
     let p = nwg::MessageParams { title, content, buttons: nwg::MessageButtons::Ok, icons: nwg::MessageIcons::Info };
     nwg::message(&p);
+    diag_log("dialog: info_box đã đóng");
 }
 
 fn error_box(title: &str, content: &str) {
+    diag_log(&format!(
+        "dialog: error_box SẮP HIỆN title=\"{}\" content=\"{}\"",
+        title,
+        diag_oneline(content)
+    ));
     let p = nwg::MessageParams { title, content, buttons: nwg::MessageButtons::Ok, icons: nwg::MessageIcons::Error };
     nwg::message(&p);
+    diag_log("dialog: error_box đã đóng");
 }
 
 fn confirm_box(title: &str, content: &str, warning: bool) -> bool {
+    diag_log(&format!(
+        "dialog: confirm_box SẮP HIỆN title=\"{}\" content=\"{}\"",
+        title,
+        diag_oneline(content)
+    ));
     let p = nwg::MessageParams {
         title,
         content,
         buttons: nwg::MessageButtons::YesNo,
         icons: if warning { nwg::MessageIcons::Warning } else { nwg::MessageIcons::Question },
     };
-    nwg::message(&p) == nwg::MessageChoice::Yes
+    let yes = nwg::message(&p) == nwg::MessageChoice::Yes;
+    diag_log(&format!("dialog: confirm_box đã đóng — chọn {}", if yes { "Yes" } else { "No" }));
+    yes
 }
 
 fn set_edit_style(ctrl_hwnd: Option<HWND>, add_style: u32) {
@@ -944,11 +1125,13 @@ fn lv_insert_row(lv: &nwg::ListView, row: i32, cols: &[String]) {
 // Luồng nền: liệt kê phân vùng + đối chiếu chéo
 // ---------------------------------------------------------------------------
 fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
+    diag_log("spawn_enumerate: được gọi — đặt busy=true, sinh luồng liệt kê");
     {
         shared.lock().unwrap().busy = true;
     }
     set_status(&shared, &sender, "Đang liệt kê phân vùng (Win32 + đối chiếu diskpart/vol)...");
     std::thread::spawn(move || {
+        diag_log("enum-thread: bắt đầu");
         // Bọc bắt lỗi toàn diện như luồng nạp nguồn (v0.7.19):
         // panic trong liệt kê cũng phải nhả `busy`, nếu không
         // mọi nút bấm kẹt cứng tới khi mở lại module.
@@ -956,7 +1139,14 @@ fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
             let vols = enumerate_volumes();
             let summary = cross_check(&vols);
             // Đĩa vật lý cho tuỳ chọn đích "Toàn bộ ổ đĩa" (§6b)
+            diag_log("enum-thread: disk::list_physical_disks — bắt đầu");
+            let t0 = Instant::now();
             let disks = disk::list_physical_disks();
+            diag_log(&format!(
+                "enum-thread: disk::list_physical_disks — xong sau {}ms, {} đĩa",
+                t0.elapsed().as_millis(),
+                disks.len()
+            ));
             (vols, disks, summary)
         }));
         match work {
@@ -967,6 +1157,7 @@ fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
                 s.volumes = Some((vols, disks, summary));
                 s.busy = false;
                 drop(s);
+                diag_log("enum-thread: hoàn tất OK (busy=false) — sắp post notice");
             }
             Err(_) => {
                 push_log(&shared, &sender, "LỖI nội bộ khi liệt kê ổ đĩa (luồng nền bị sập) — bấm \"Quét lại ổ đĩa\" để thử lại.");
@@ -974,9 +1165,11 @@ fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
                 s.busy = false;
                 s.status = Some("Liệt kê ổ đĩa lỗi nội bộ — bấm \"Quét lại ổ đĩa\" để thử lại.".to_string());
                 drop(s);
+                diag_log("enum-thread: PANIC đã bắt bằng catch_unwind (busy=false) — sắp post notice");
             }
         }
         sender.notice();
+        diag_log("enum-thread: đã post notice — luồng kết thúc");
     });
 }
 
@@ -989,11 +1182,13 @@ fn spawn_load_source(
     path: PathBuf,
     prev_mounted: Option<(PathBuf, char)>,
 ) {
+    diag_log(&format!("spawn_load_source: được gọi — path={} — đặt busy=true, sinh luồng nạp nguồn", path.display()));
     {
         shared.lock().unwrap().busy = true;
     }
     set_status(&shared, &sender, &format!("Đang nạp nguồn {}...", path.display()));
     std::thread::spawn(move || {
+        diag_log("load-thread: bắt đầu");
         // Bọc bắt lỗi TOÀN DIỆN (v0.7.19): bất kỳ panic nào trong
         // luồng nền cũng thành một kết quả Err bình thường —
         // `busy` LUÔN được nhả và notice LUÔN được gửi, giao
@@ -1066,7 +1261,9 @@ fn spawn_load_source(
         s.source = Some(result);
         s.busy = false;
         drop(s);
+        diag_log("load-thread: nạp nguồn xong (busy=false) — sắp post notice");
         sender.notice();
+        diag_log("load-thread: đã post notice — luồng kết thúc");
     });
 }
 
@@ -1124,6 +1321,7 @@ struct InstallPlan {
 // Luồng nền: thực thi cài đặt (kỷ luật winpe_install)
 // ---------------------------------------------------------------------------
 fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan) {
+    diag_log("spawn_install: được gọi — đặt busy=true, sinh luồng cài đặt");
     {
         shared.lock().unwrap().busy = true;
     }
@@ -2350,6 +2548,11 @@ fn render_log(app: &Rc<App>) {
 
 fn set_busy_ui(app: &Rc<App>) {
     let busy = app.shared.lock().unwrap().busy || app.model.borrow().running;
+    diag_log(&format!(
+        "set_busy_ui: busy={} → nhóm nút chính {}",
+        busy,
+        if busy { "KHOÁ" } else { "MỞ" }
+    ));
     for c in [
         &app.btn_browse_source,
         &app.btn_load_source,
@@ -2367,6 +2570,7 @@ fn set_busy_ui(app: &Rc<App>) {
 }
 
 fn refresh(app: &Rc<App>) {
+    diag_log("refresh: VÀO");
     render_log(app);
     // Hộp thoại bị TRÌ HOÃN tới cuối refresh (v0.7.19): trạng
     // thái + nút bấm được cập nhật (set_busy_ui) TRƯỚC khi bất
@@ -2378,6 +2582,14 @@ fn refresh(app: &Rc<App>) {
         let mut s = app.shared.lock().unwrap();
         (s.volumes.take(), s.source.take(), s.progress.take(), s.status.take(), s.install_done.take())
     };
+    diag_log(&format!(
+        "refresh: payload volumes={} source={} progress={} status={} done={}",
+        volumes.is_some(),
+        source.is_some(),
+        progress.is_some(),
+        status.is_some(),
+        done.is_some()
+    ));
     if let Some(st) = status {
         app.lbl_status.set_text(&st);
     }
@@ -2467,6 +2679,7 @@ fn refresh(app: &Rc<App>) {
     }
     if let Some(res) = done {
         app.model.borrow_mut().running = false;
+        DIAG_RUNNING.store(false, Ordering::SeqCst);
         match res {
             Ok(msg) => {
                 app.model.borrow_mut().succeeded = true;
@@ -2491,12 +2704,14 @@ fn refresh(app: &Rc<App>) {
         }
         set_busy_ui(app);
     }
+    diag_log("refresh: RA");
 }
 
 // ---------------------------------------------------------------------------
 // Hành động: nạp nguồn
 // ---------------------------------------------------------------------------
 fn start_load_source(app: &Rc<App>, path: PathBuf) {
+    diag_log(&format!("start_load_source: VÀO — path={}", path.display()));
     if !path.exists() {
         error_box("Cài Đặt Win = WinPE", &format!("Không thấy file nguồn:\n{}", path.display()));
         return;
@@ -3018,8 +3233,10 @@ fn confirm_install(plan: &InstallPlan) -> bool {
 }
 
 fn begin_install(app: &Rc<App>, plan: InstallPlan) {
+    diag_log("begin_install: bắt đầu cài — running=true");
     hide_serial_row(app);
     app.model.borrow_mut().running = true;
+    DIAG_RUNNING.store(true, Ordering::SeqCst);
     app.model.borrow_mut().succeeded = false;
     app.bar.set_pos(0);
     app.lbl_progress.set_text("Đang bắt đầu...");
@@ -3121,10 +3338,12 @@ fn drive_type_name(t: u32) -> &'static str {
 
 /// Mọi ổ đĩa logic hiện có: (ký tự, dòng hiển thị kèm nhãn + loại).
 fn browser_list_drives() -> Vec<(char, String)> {
+    diag_log("browser_list_drives: bắt đầu");
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetLogicalDriveStringsW(buf.len() as DWORD, buf.as_mut_ptr()) } as usize;
     let mut out = Vec::new();
     if n == 0 {
+        diag_log("browser_list_drives: GetLogicalDriveStringsW trả 0 — rỗng");
         return out;
     }
     buf.truncate(n.min(buf.len()));
@@ -3140,6 +3359,11 @@ fn browser_list_drives() -> Vec<(char, String)> {
         let root_w = sys::wide(&root);
         let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
         let mut label_buf = vec![0u16; 261];
+        // (v0.7.44) Mốc quanh TỪNG lời gọi GetVolumeInformationW:
+        // hàm này chạy trên luồng giao diện (trong browser_open) —
+        // một ổ kẹt là dòng "bắt đầu" của ổ đó thành dòng cuối log.
+        diag_log(&format!("browser_list_drives: ổ {}: — GetVolumeInformationW bắt đầu", letter));
+        let t0 = Instant::now();
         let ok = unsafe {
             GetVolumeInformationW(
                 root_w.as_ptr(),
@@ -3152,6 +3376,12 @@ fn browser_list_drives() -> Vec<(char, String)> {
                 0,
             )
         };
+        diag_log(&format!(
+            "browser_list_drives: ổ {}: — GetVolumeInformationW xong sau {}ms (ok={})",
+            letter,
+            t0.elapsed().as_millis(),
+            ok != 0
+        ));
         let label = if ok != 0 {
             sys::from_wide(&label_buf)
         } else {
@@ -3167,6 +3397,7 @@ fn browser_list_drives() -> Vec<(char, String)> {
             ),
         ));
     }
+    diag_log(&format!("browser_list_drives: xong — {} ổ", out.len()));
     out
 }
 
@@ -3176,6 +3407,7 @@ fn browser_fill(app: &Rc<App>) {
         let m = app.model.borrow();
         (m.browser_mode, m.browser_dir.clone())
     };
+    diag_log(&format!("browser_fill: bắt đầu — dir={}", dir.display()));
     let mut entries: Vec<(PathBuf, bool)> = Vec::new();
     let mut items: Vec<String> = Vec::new();
     if let Some(parent) = dir.parent() {
@@ -3239,11 +3471,17 @@ fn browser_fill(app: &Rc<App>) {
     } else {
         "Chọn mục đã đánh dấu"
     });
+    let entry_count = entries.len();
     app.model.borrow_mut().browser_entries = entries;
+    diag_log(&format!("browser_fill: xong — {} mục", entry_count));
 }
 
 /// Mở trình duyệt file ở chế độ tương ứng.
 fn browser_open(app: &Rc<App>, mode: BrowserMode) {
+    diag_log(&format!(
+        "browser_open: bắt đầu — mode={}",
+        if mode == BrowserMode::DriverFolder { "DriverFolder" } else { "SourceFile" }
+    ));
     let drives = browser_list_drives();
     let items: Vec<String> = drives.iter().map(|(_, d)| d.clone()).collect();
     app.lst_bdrives.set_collection(items);
@@ -3283,7 +3521,9 @@ fn browser_open(app: &Rc<App>, mode: BrowserMode) {
     }
     browser_fill(app);
     set_ctrl_visible(&app.win_browser.handle, true);
+    diag_log("browser_open: đã hiện cửa sổ trình duyệt (ShowWindow SW_SHOW)");
     app.lst_bentries.set_focus();
+    diag_log("browser_open: xong");
 }
 
 /// Kích hoạt một mục trong trình duyệt: thư mục thì đi vào,
@@ -3305,11 +3545,14 @@ fn browser_activate(app: &Rc<App>, idx: usize) {
 }
 
 fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, _data: &nwg::EventData, handle: nwg::ControlHandle) {
+    DIAG_EVENTS.fetch_add(1, Ordering::SeqCst);
     match evt {
         nwg::Event::OnButtonClick => {
             if handle == app.btn_bcancel.handle {
+                diag_log("event: CLICK browser_cancel — handler bắt đầu");
                 set_ctrl_visible(&app.win_browser.handle, false);
             } else if handle == app.btn_bup.handle {
+                diag_log("event: CLICK browser_up — handler bắt đầu");
                 let parent = {
                     let m = app.model.borrow();
                     m.browser_dir.parent().map(|p| p.to_path_buf())
@@ -3319,6 +3562,7 @@ fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, _data: &nwg::EventData, 
                     browser_fill(app);
                 }
             } else if handle == app.btn_bchoose.handle {
+                diag_log("event: CLICK browser_choose — handler bắt đầu");
                 let mode = app.model.borrow().browser_mode;
                 if mode == BrowserMode::DriverFolder {
                     // Thư mục đang đánh dấu (nếu là thư mục) thắng;
@@ -3377,6 +3621,10 @@ fn handle_browser_event(app: &Rc<App>, evt: nwg::Event, _data: &nwg::EventData, 
 // Sự kiện
 // ---------------------------------------------------------------------------
 fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: nwg::ControlHandle) {
+    // (v0.7.44) Bộ đếm sự kiện cho nhịp tim: tăng ở MỌI sự kiện
+    // handler này nhận — nhịp tim đứng yên trong khi người dùng
+    // vẫn thao tác = sự kiện không tới được handler.
+    DIAG_EVENTS.fetch_add(1, Ordering::SeqCst);
     match evt {
         nwg::Event::OnNotice => {
             if handle == app.notice.handle {
@@ -3384,20 +3632,27 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
             }
         }
         nwg::Event::OnButtonClick => {
+            // (v0.7.44) Mỗi nhánh nút đều ghi mốc TRƯỚC khi thân
+            // handler chạy — handler kẹt ở đâu thì dòng CLICK của
+            // nút đó là dòng mốc cuối.
             if handle == app.btn_close.handle {
+                diag_log("event: CLICK close — handler bắt đầu");
                 if !app.model.borrow().running {
                     if let Some(iso) = app.model.borrow().mounted_iso.clone() {
                         dismount_iso(&iso);
                     }
                     // Dọn mọi mount VirtDisk còn lại của tiến trình.
                     qsu_common::iso::dismount_all();
+                    diag_log("event: close — sắp gọi stop_thread_dispatch");
                     nwg::stop_thread_dispatch();
                 }
             } else if handle == app.btn_browse_source.handle {
+                diag_log("event: CLICK browse_source — handler bắt đầu");
                 // Trình duyệt file TÍCH HỢP (v0.7.19) — hộp thoại
                 // file của Windows không mở được trong WinPE này.
                 browser_open(app, BrowserMode::SourceFile);
             } else if handle == app.btn_load_source.handle {
+                diag_log("event: CLICK load_source — handler bắt đầu");
                 let text = app.inp_source.text().trim().to_string();
                 if text.is_empty() {
                     error_box("Cài Đặt Win = WinPE", "Hãy nhập đường dẫn hoặc bấm \"Chọn file...\" trước.");
@@ -3405,15 +3660,24 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                     start_load_source(app, PathBuf::from(text));
                 }
             } else if handle == app.btn_refresh_vols.handle || handle == app.btn_prep_refresh.handle {
+                diag_log(if handle == app.btn_refresh_vols.handle {
+                    "event: CLICK refresh_vols — handler bắt đầu"
+                } else {
+                    "event: CLICK prep_refresh — handler bắt đầu"
+                });
                 spawn_enumerate(app.shared.clone(), app.notice.sender());
             } else if handle == app.btn_browse_driver.handle {
+                diag_log("event: CLICK browse_driver — handler bắt đầu");
                 // Cùng trình duyệt tích hợp, chế độ chọn thư mục.
                 browser_open(app, BrowserMode::DriverFolder);
             } else if handle == app.btn_start.handle {
+                diag_log("event: CLICK start — handler bắt đầu");
                 on_start(app);
             } else if handle == app.btn_confirm_format.handle {
+                diag_log("event: CLICK confirm_format — handler bắt đầu");
                 on_confirm_format(app);
             } else if handle == app.btn_reboot.handle {
+                diag_log("event: CLICK reboot — handler bắt đầu");
                 if confirm_box(
                     "Khởi động lại",
                     "Khởi động lại máy ngay để vào Windows mới?",
@@ -3424,8 +3688,14 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                     }
                 }
             } else if handle == app.btn_prepare.handle {
+                diag_log("event: CLICK prepare — handler bắt đầu");
                 do_prepare(app);
             }
+        }
+        nwg::Event::OnWindowClose => {
+            // (v0.7.44) CHỈ ghi mốc — xử lý đóng cửa sổ giữ nguyên
+            // mặc định của NWG như các bản trước.
+            diag_log("event: OnWindowClose — cửa sổ chính nhận lệnh đóng (nút X)");
         }
         nwg::Event::OnListBoxSelect => {
             if handle == app.lst_editions.handle {
@@ -3445,23 +3715,34 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
 }
 
 fn main() {
+    // (v0.7.44) Nhật ký chẩn đoán mở TRƯỚC mọi việc khác để các
+    // mốc khởi động đầu tiên cũng có mặt trong file. exe_dir tính
+    // một lần ở đây (cùng biểu thức như trước) và dùng lại bên
+    // dưới — thứ tự các bước còn lại giữ nguyên.
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    diag_init(&exe_dir);
+    diag_log("main: tiến trình bắt đầu");
     let in_winpe = detect_winpe();
+    diag_log(&format!("main: detect_winpe = {}", in_winpe));
     // Trong WinPE tiến trình luôn chạy với đặc quyền cao nhất (SYSTEM)
     // nên bỏ qua vòng nâng quyền; ở Windows thường thì tự nâng như các
     // module khác (Chuẩn bị chép ra USB thực ra không cần admin, nhưng
     // giữ đồng nhất hành vi khi launcher mở module).
     if !in_winpe && !sys::is_admin() {
+        diag_log("main: Windows thường + chưa có quyền admin — tự nâng quyền rồi thoát tiến trình này");
         if sys::relaunch_as_admin() {
             return;
         }
         return;
     }
     nwg::init().expect("Không khởi tạo được native-windows-gui");
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+    diag_log("main: nwg::init xong");
+    diag_log("main: build_ui — bắt đầu");
     let (_window, app) = build_ui(exe_dir, in_winpe);
+    diag_log("main: build_ui — xong");
     push_log(
         &app.shared,
         &app.notice.sender(),
@@ -3471,6 +3752,9 @@ fn main() {
             "--- Khởi động Cài Đặt Win = WinPE (chế độ Chuẩn bị trên Windows thường) ---"
         },
     );
+    diag_spawn_heartbeat(app.shared.clone());
     spawn_enumerate(app.shared.clone(), app.notice.sender());
+    diag_log("main: bắt đầu dispatch_thread_events");
     nwg::dispatch_thread_events();
+    diag_log("main: dispatch_thread_events đã trả về — tiến trình kết thúc");
 }
