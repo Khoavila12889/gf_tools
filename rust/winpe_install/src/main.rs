@@ -624,6 +624,9 @@ fn run(ui: &ProgressUi) -> i32 {
     }
     let os_root = format!("{}:\\", os_letter);
     log.line(&format!("Ổ OS đích: {}", os_letter));
+    // (v0.7.49) Ghi RAM ngay đầu ca — DISM chết vì thiếu bộ nhớ
+    // (Error 14) thì log phải cho thấy ngay dung lượng RAM.
+    sys::log_memory(&log);
     ui.set_detail(&format!(
         "Đích cài: ổ {}: — ảnh {} ({})",
         os_letter, cfg.image_file, cfg.image_name
@@ -667,6 +670,16 @@ fn run(ui: &ProgressUi) -> i32 {
         let swm_path = stage_dir.join(&cfg.image_swm);
         swm_arg = format!("/SWMFile:{}", swm_path.to_string_lossy());
         args.push(&swm_arg);
+    }
+    // (v0.7.49) Như module WinPE: kiểm tra/bật privilege DISM cần
+    // (engine chạy SYSTEM nên thường đã đủ — vẫn ghi log để đối
+    // chiếu) và scratch DISM trên ổ OS thật thay vì ramdisk X:.
+    sys::ensure_dism_privileges(&log);
+    let scratch = disk::prepare_scratch_dir(&log, os_letter);
+    let scratch_arg;
+    if let Some(d) = &scratch {
+        scratch_arg = format!("/ScratchDir:{}", d);
+        args.push(&scratch_arg);
     }
     log.line(&format!("$ {} {}", dism, args.join(" ")));
     ui.set_phase(
@@ -715,6 +728,9 @@ fn run(ui: &ProgressUi) -> i32 {
             log.line(&format!("LỖI: Apply-Image thất bại ({:?}), tiến độ cuối: {}", other, last_pct));
             return 8;
         }
+    }
+    if let Some(d) = &scratch {
+        let _ = std::fs::remove_dir_all(d);
     }
 
     // --- Inject driver offline (IRST/NVMe...) nếu staging có ---

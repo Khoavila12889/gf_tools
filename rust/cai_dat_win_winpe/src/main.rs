@@ -2057,6 +2057,10 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: STANDARD — hồ sơ đầy đủ. Nếu đang cài ảnh rút gọn Tiny11 Core mà thấy dòng này là CHƯA tick ô 'Ảnh rút gọn (Tiny11 Core)'.");
         }
 
+        // (v0.7.49) Ghi RAM ngay đầu ca: DISM bung ảnh lớn chết vì
+        // thiếu bộ nhớ thì log phải cho thấy ngay dung lượng RAM.
+        sys::log_memory(&log);
+
         // --- Bước 1: format (nếu chọn; wipeDisk đã format trong diskpart) ---
         if plan.wipe.is_some() {
             log.line("Chế độ wipeDisk: phân vùng Windows đã được format trong script diskpart — bỏ qua bước format riêng.");
@@ -2071,6 +2075,14 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         }
 
         // --- Bước 2: DISM /Apply-Image ---
+        // (v0.7.49) Trước khi gọi DISM: bật các privilege DISM cần
+        // trên token của module (phiên desktop của WinPE mod không
+        // phải SYSTEM — ca 08/12/2026 DISM chết Error 1314 ngay ở
+        // khởi động) và chuẩn bị scratch DISM trên ổ đích thật thay
+        // vì ramdisk X: (cùng ca đó DISM chạy tay chết Error 14 vì
+        // thiếu bộ nhớ/scratch).
+        sys::ensure_dism_privileges(&log);
+        let scratch = disk::prepare_scratch_dir(&log, plan.target_letter);
         let dism = dism_exe();
         let image_arg = format!("/ImageFile:{}", plan.image_path.to_string_lossy());
         let index_arg = format!("/Index:{}", plan.index);
@@ -2078,6 +2090,9 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         let mut args: Vec<String> = vec!["/Apply-Image".to_string(), image_arg, index_arg, apply_arg];
         if let Some(swm) = &plan.swm_pattern {
             args.push(format!("/SWMFile:{}", swm));
+        }
+        if let Some(d) = &scratch {
+            args.push(format!("/ScratchDir:{}", d));
         }
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         log.line(&format!("$ {} {}", dism, arg_refs.join(" ")));
@@ -2108,6 +2123,10 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
                 );
                 return;
             }
+        }
+
+        if let Some(d) = &scratch {
+            let _ = std::fs::remove_dir_all(d);
         }
 
         // --- Bước 3: inject driver offline (lỗi = cảnh báo, như engine) ---

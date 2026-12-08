@@ -1,0 +1,68 @@
+TÍCH HỢP MODULE CÀI WINDOWS VÀO ẢNH WINPE (boot.wim)
+UtilityRebuild v0.7.49 — bản portable cho WinPE
+====================================================================
+
+GÓI NÀY GỒM
+- CaiDatWinWinPE.exe: module "Cài Đặt Win = WinPE" — MỘT file duy
+  nhất, không cần cài đặt, không phụ thuộc file nào khác.
+- File hướng dẫn này.
+
+Module tự nhận diện đang chạy trong WinPE. Tích hợp vào boot.wim
+giúp module luôn có sẵn mỗi lần boot WinPE, không cần mang theo
+bộ công cụ đầy đủ trên ổ dữ liệu.
+
+CÁCH TÍCH HỢP
+Thực hiện trên một máy Windows, với file boot.wim cần sửa.
+
+1. Chuẩn bị: chép boot.wim vào một thư mục làm việc, ví dụ
+   C:\WinPE\sources\boot.wim, và tạo thư mục mount rỗng
+   C:\WinPE\mount.
+
+2. Mount ảnh bằng DISM (mở CMD bằng quyền Admin):
+
+   dism /Mount-Image /ImageFile:C:\WinPE\sources\boot.wim /Index:1 /MountDir:C:\WinPE\mount
+
+3. Chép module vào trong ảnh, để ở thư mục riêng ở gốc ổ X:
+
+   mkdir C:\WinPE\mount\QSU
+   copy CaiDatWinWinPE.exe C:\WinPE\mount\QSU\
+
+   Sau khi boot vào WinPE, module nằm ở X:\QSU\CaiDatWinWinPE.exe.
+   (Chép vào \Windows\System32 cũng chạy được, nhưng thư mục riêng
+   dễ quản lý và dễ thay bản mới hơn.)
+
+4. (TUỲ CHỌN) Cho module tự mở khi vào WinPE: thêm dòng chạy
+   X:\QSU\CaiDatWinWinPE.exe vào file
+   C:\WinPE\mount\Windows\System32\winpeshl.ini.
+   LƯU Ý: winpeshl.ini thay thế chương trình khởi động mặc định
+   của WinPE. Nếu ảnh WinPE đang dùng winpeshl.ini cho việc khác
+   (ví dụ menu của bản WinPE Anhdv) thì KHÔNG sửa file này — cứ mở
+   module bằng tay từ desktop/menu của WinPE như bình thường.
+
+5. Đóng ảnh và ghi thay đổi:
+
+   dism /Unmount-Image /MountDir:C:\WinPE\mount /Commit
+
+6. Dùng boot.wim mới thay vào bộ USB/HDD boot như bình thường.
+
+CÁCH DÙNG SAU KHI TÍCH HỢP
+Boot vào WinPE → mở CaiDatWinWinPE.exe → Chọn file ISO Windows
+(trên ổ dữ liệu) → Nạp nguồn → chọn phân vùng đích → BẮT ĐẦU
+CÀI ĐẶT. Các bước còn lại (format, bung ảnh, chốt boot, khởi động
+lại vào Windows mới) module tự làm như bản đầy đủ.
+
+LOG
+- Log cài đặt: <ổ dữ liệu>:\QSU-Logs\winpe-manual-<ngày-giờ>.log
+  — file này nằm trên ổ dữ liệu thật, còn nguyên sau khi tắt máy;
+  khi có lỗi hãy gửi file này.
+- UtilityRebuild.log (log thống nhất của cả bộ): khi chạy bản
+  tích hợp, file này nằm ở X:\QSU\ trên ramdisk và mất khi tắt
+  máy — chỉ để xem tại chỗ.
+
+LƯU Ý
+- Tích hợp vào WinPE chỉ giúp module luôn có sẵn khi boot; file
+  ISO Windows vẫn để trên ổ dữ liệu như bình thường.
+- Bản .49: trước khi bung ảnh, module tự kiểm tra/bật privilege
+  cho DISM và dùng thư mục scratch C:\QSU-Scratch trên phân vùng
+  đích; log đầu ca có dòng RAM của máy. Bung ảnh lớn (ESD ~9 GB)
+  nên dùng máy/RAM từ 8 GB trở lên.

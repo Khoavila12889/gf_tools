@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
 
 use winapi::shared::minwindef::{DWORD, FALSE, HKEY, TRUE};
 use winapi::um::errhandlingapi::GetLastError;
@@ -13,14 +14,20 @@ use winapi::um::fileapi::{
 use winapi::um::handleapi::CloseHandle;
 use winapi::um::ioapiset::DeviceIoControl;
 use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+use winapi::um::securitybaseapi::{AdjustTokenPrivileges, GetTokenInformation};
 use winapi::um::shellapi::ShellExecuteW;
+use winapi::um::sysinfoapi::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use winapi::um::winbase::{
-    GetFirmwareEnvironmentVariableW, GetSystemPowerStatus, DRIVE_FIXED, SYSTEM_POWER_STATUS,
+    GetFirmwareEnvironmentVariableW, GetSystemPowerStatus, LookupPrivilegeValueW, DRIVE_FIXED,
+    SYSTEM_POWER_STATUS,
 };
 use winapi::um::winioctl::IOCTL_DISK_GET_DRIVE_LAYOUT_EX;
 use winapi::um::winnt::{
-    TokenElevation, HANDLE, KEY_READ, KEY_WRITE, REG_SZ, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation, TokenPrivileges, HANDLE, KEY_READ, KEY_WRITE, LUID_AND_ATTRIBUTES, REG_SZ,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+
+use crate::log::Logger;
 use winapi::um::winreg::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY_LOCAL_MACHINE,
@@ -83,6 +90,163 @@ pub fn relaunch_as_admin() -> bool {
         ) as isize
     };
     rc > 32
+}
+
+// ---------------------------------------------------------------------------
+// Privilege cho DISM + thông tin bộ nhớ (v0.7.49)
+// ---------------------------------------------------------------------------
+
+/// Các privilege DISM /Apply-Image cần trong token tiến trình. DISM
+/// tự bật chúng nếu token CÓ sẵn; token không có thì DISM chết ngay
+/// ở bước khởi động với Error 1314 "A required privilege is not
+/// held by the client" (thực địa 2026-12-08: module CaiDatWinWinPE
+/// chạy trong phiên desktop của WinPE Anhdv — không phải tài khoản
+/// SYSTEM như WinPE gốc — bị lỗi này, trong khi cùng lệnh DISM
+/// chạy từ CMD cùng phiên lại qua được bước quyền và chỉ chết sau
+/// đó vì thiếu bộ nhớ).
+const DISM_PRIVILEGES: [&str; 5] = [
+    "SeBackupPrivilege",
+    "SeRestorePrivilege",
+    "SeSecurityPrivilege",
+    "SeTakeOwnershipPrivilege",
+    "SeManageVolumePrivilege",
+];
+
+/// Đọc toàn bộ privilege của một token: danh sách
+/// (LowPart, HighPart, Attributes) theo LUID.
+fn current_token_privileges(token: HANDLE) -> Vec<(u32, i32, u32)> {
+    let mut needed: DWORD = 0;
+    unsafe {
+        GetTokenInformation(token, TokenPrivileges, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buf.as_mut_ptr() as *mut winapi::ctypes::c_void,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return Vec::new();
+        }
+        let count = *(buf.as_ptr() as *const u32) as usize;
+        let base = buf.as_ptr().add(4) as *const LUID_AND_ATTRIBUTES;
+        let mut out = Vec::new();
+        for i in 0..count {
+            let e = &*base.add(i);
+            out.push((e.Luid.LowPart, e.Luid.HighPart, e.Attributes));
+        }
+        out
+    }
+}
+
+/// Kiểm tra + BẬT các privilege DISM cần trên token của tiến trình
+/// hiện tại, ghi rõ TỪNG privilege vào log thuộc nhóm nào: đã bật
+/// sẵn / có sẵn vừa bật / KHÔNG CÓ trong token. Tiến trình con
+/// (DISM) thừa hưởng token này nên privilege bật ở đây có hiệu lực
+/// cho DISM. Trả về (số privilege sẵn sàng, tổng số cần).
+pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
+    let total = DISM_PRIVILEGES.len();
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            log.line(&format!(
+                "privilege: KHÔNG mở được token tiến trình (lỗi {}) — DISM có thể báo Error 1314",
+                GetLastError()
+            ));
+            return (0, total);
+        }
+        let current = current_token_privileges(token);
+        let mut ready = 0usize;
+        for name in DISM_PRIVILEGES.iter() {
+            let wname = wide(name);
+            let mut luid: winapi::um::winnt::LUID = std::mem::zeroed();
+            if LookupPrivilegeValueW(ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+                log.line(&format!(
+                    "privilege {}: không tra được LUID (lỗi {})",
+                    name,
+                    GetLastError()
+                ));
+                continue;
+            }
+            match current
+                .iter()
+                .find(|(lo, hi, _)| *lo == luid.LowPart && *hi == luid.HighPart)
+            {
+                None => {
+                    log.line(&format!(
+                        "privilege {}: KHÔNG CÓ trong token — DISM có thể báo Error 1314",
+                        name
+                    ));
+                }
+                Some((_, _, attrs)) if attrs & SE_PRIVILEGE_ENABLED != 0 => {
+                    log.line(&format!("privilege {}: đã bật sẵn", name));
+                    ready += 1;
+                }
+                Some(_) => {
+                    let mut tp: TOKEN_PRIVILEGES = std::mem::zeroed();
+                    tp.PrivilegeCount = 1;
+                    tp.Privileges[0].Luid = luid;
+                    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                    let ok = AdjustTokenPrivileges(
+                        token,
+                        FALSE,
+                        &mut tp,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                    let gle = GetLastError();
+                    if ok != 0 && gle == 0 {
+                        log.line(&format!("privilege {}: có sẵn đang tắt — ĐÃ BẬT", name));
+                        ready += 1;
+                    } else {
+                        log.line(&format!(
+                            "privilege {}: có sẵn nhưng bật thất bại (AdjustTokenPrivileges ok={}, lỗi {})",
+                            name, ok, gle
+                        ));
+                    }
+                }
+            }
+        }
+        CloseHandle(token);
+        log.line(&format!(
+            "privilege: {}/{} privilege DISM cần đã sẵn sàng",
+            ready, total
+        ));
+        (ready, total)
+    }
+}
+
+/// Ghi dung lượng RAM vào log. DISM bung ảnh ESD lớn trong WinPE
+/// chết với Error 14 "Not enough memory resources are available"
+/// khi RAM máy ít và vùng scratch mặc định nằm trên ramdisk X:
+/// (thực địa 2026-12-08, máy ảo RAM nhỏ) — có dòng này trong log
+/// thì lần sau nhìn là thấy ngay nguyên nhân nhóm bộ nhớ.
+pub fn log_memory(log: &Arc<Logger>) {
+    unsafe {
+        let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
+        ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as DWORD;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            let gb = |b: u64| b as f64 / 1_073_741_824.0;
+            log.line(&format!(
+                "RAM: tổng {:.1} GB, khả dụng {:.1} GB (đang dùng {}%)",
+                gb(ms.ullTotalPhys),
+                gb(ms.ullAvailPhys),
+                ms.dwMemoryLoad
+            ));
+        } else {
+            log.line("RAM: không đọc được (GlobalMemoryStatusEx lỗi)");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

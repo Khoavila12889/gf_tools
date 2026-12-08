@@ -2380,6 +2380,29 @@ pub fn format_volume_ntfs(log: &Arc<Logger>, letter: char) -> bool {
     }
 }
 
+/// Tạo thư mục scratch cho DISM trên một ổ đĩa THẬT (v0.7.49):
+/// `<ký tự>:\QSU-Scratch`. Scratch mặc định của DISM nằm trên
+/// ramdisk X: của WinPE — dung lượng nhỏ, là một đầu mối của
+/// Error 14 "Not enough memory resources" khi bung ảnh ESD lớn
+/// (thực địa 2026-12-08). Trả về đường dẫn khi tạo được; None thì
+/// nơi gọi cứ chạy DISM không kèm /ScratchDir như trước.
+pub fn prepare_scratch_dir(log: &Arc<Logger>, letter: char) -> Option<String> {
+    let dir = format!("{}:\\QSU-Scratch", letter);
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => {
+            log.line(&format!("DISM scratch: {}", dir));
+            Some(dir)
+        }
+        Err(e) => {
+            log.line(&format!(
+                "không tạo được thư mục scratch {} ({}) — DISM dùng scratch mặc định",
+                dir, e
+            ));
+            None
+        }
+    }
+}
+
 /// Probe sau format: ghi rồi xoá một file tạm ở gốc phân vùng. Volume
 /// còn RAW/chưa sẵn sàng thì ghi sẽ thất bại — bắt trường hợp công
 /// cụ format thoát mã 0 nhưng phân vùng vẫn không dùng được.
