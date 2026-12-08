@@ -219,7 +219,7 @@ function Invoke-PostInstall {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
         # Dong dau phien ban o dau log (chuoi nay phai khop qsu_common::VERSION trong rust/qsu_common/src/lib.rs)
-        Write-SetupLog 'QSU Utility Rebuild v0.7.49 - PostInstall'
+        Write-SetupLog 'QSU Utility Rebuild v0.7.50 - PostInstall'
         Write-SetupLog ('Starting automatic application setup: '+((Get-AppCatalogue | ForEach-Object {$_.Id}) -join ', '))
         Restore-StagedWifiProfiles
         # FirstLogonCommands is elevated. Retry under this same admin account,

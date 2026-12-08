@@ -251,3 +251,24 @@ font một lần cho cả tiến trình (rò có chủ đích như quy ước c�
   x=668), ô nhập cao 28, nút cao 32 — đúng token mục 2.3.
   Hàng nút hành động nằm cuối cửa sổ, căn phải, BẮT ĐẦU
   CÀI ĐẶT là nút chính duy nhất.
+
+---
+
+## 8. Cập nhật v0.7.50 — module WinPE: danh sách đích theo chiều cao màn hình + launcher trong WinPE
+
+- **Khung danh sách ổ đĩa đích** của module Cài Đặt Win = WinPE:
+  cao cơ sở **68px** (bản .28–.49 là 56px — chỉ thấy ~1 dòng
+  phân vùng, phản ánh thực địa 08/12/2026) nhờ nhóm 2 thu 6px
+  và nhóm 3 bắt đầu sớm 6px; cộng thêm toàn bộ phần chiều cao
+  màn hình vượt 768px, tối đa **+120px** (màn hình 864 →
+  danh sách 164px ≈ 6 dòng). Cửa sổ cao tương ứng (760 +
+  phần cộng), các nhóm 4–5 dịch xuống cùng một khoảng. Đây là
+  ngoại lệ có chủ đích tiếp nối mục 7: riêng module chạy
+  trong WinPE, hình học bám theo màn hình PE thật.
+- **Launcher:** trong WinPE mở module bằng verb "open" thay
+  "runas" — "runas" trên các bản WinPE mod sinh token bị tước
+  privilege (SeBackup/SeRestore/SeTakeOwnership), khiến DISM
+  của module cài Windows chết Error 1314 khi mở qua launcher
+  (thực địa 08/12/2026; mở trực tiếp thì token phiên đầy đủ
+  như CMD). Windows thường giữ nguyên "runas". Nhận diện
+  WinPE bằng khoá MiniNT (`qsu_common::sys::running_in_winpe`).

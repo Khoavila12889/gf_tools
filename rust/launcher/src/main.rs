@@ -7,8 +7,12 @@
 //! mô tả công việc và trạng thái module thực tế trong gói.
 //!
 //! Bấm một nút chức năng sẽ chạy file modules\<TênModule>.exe nằm cạnh
-//! launcher bằng quyền Administrator (ShellExecute "runas"); nếu module
-//! chưa được build, hiện thông báo "chưa có module" thay vì báo lỗi.
+//! launcher bằng quyền Administrator (ShellExecute "runas"); riêng
+//! trong WinPE thì mở bằng "open" thường — đường runas của các bản
+//! WinPE mod sinh token bị tước privilege khiến DISM của module cài
+//! Windows chết với Error 1314 (thực địa 08/12/2026, xem v0.7.50).
+//! Nếu module chưa được build, hiện thông báo "chưa có module" thay
+//! vì báo lỗi.
 //!
 //! Đây là mã nguồn viết mới hoàn toàn (clean-room): không cơ chế kiểm
 //! tra bản quyền, không telemetry, không tự thay đổi cấu hình bảo mật.
@@ -209,7 +213,9 @@ fn modules_dir() -> PathBuf {
 // Hộp thoại chuẩn lấy từ qsu_common::ui (docs/chuan_giao_dien.md).
 use qsu_common::ui::{error_box, info_box};
 
-/// Chạy một module với quyền Administrator; báo rõ nếu module chưa được build
+/// Chạy một module với quyền Administrator (verb "runas"); trong
+/// WinPE dùng verb "open" — xem lý do ở đầu file. Báo rõ nếu
+/// module chưa được build.
 fn start_module(index: usize) {
     let module = &MODULES[index];
     let dir = modules_dir();
@@ -224,7 +230,19 @@ fn start_module(index: usize) {
         );
         return;
     }
-    let op = wide("runas");
+    // (v0.7.50) WinPE: mở bằng "open" — token tiến trình con giữ
+    // nguyên token của phiên (đầy đủ privilege như CMD), trong
+    // khi "runas" trên bản WinPE mod Anhdv sinh token bị tước
+    // SeBackup/SeRestore/SeTakeOwnership → DISM của module Cài
+    // Đặt Win = WinPE báo Error 1314 ngay khi khởi động (thực
+    // địa 08/12/2026: mở module qua launcher thì lỗi, mở trực
+    // tiếp trong thư mục modules thì cài trọn ca). Windows
+    // thường giữ nguyên "runas" như trước.
+    let op = wide(if qsu_common::sys::running_in_winpe() {
+        "open"
+    } else {
+        "runas"
+    });
     let file = wide_os(path.as_os_str());
     let workdir = wide_os(dir.as_os_str());
     let rc = unsafe {

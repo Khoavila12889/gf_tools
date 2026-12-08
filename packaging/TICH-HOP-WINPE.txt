@@ -1,5 +1,5 @@
 TÍCH HỢP MODULE CÀI WINDOWS VÀO ẢNH WINPE (boot.wim)
-UtilityRebuild v0.7.49 — bản portable cho WinPE
+UtilityRebuild v0.7.50 — bản portable cho WinPE
 ====================================================================
 
 GÓI NÀY GỒM
@@ -62,7 +62,7 @@ LOG
 LƯU Ý
 - Tích hợp vào WinPE chỉ giúp module luôn có sẵn khi boot; file
   ISO Windows vẫn để trên ổ dữ liệu như bình thường.
-- Bản .49: trước khi bung ảnh, module tự kiểm tra/bật privilege
+- Bản .50: trước khi bung ảnh, module tự kiểm tra/bật privilege
   cho DISM và dùng thư mục scratch C:\QSU-Scratch trên phân vùng
   đích; log đầu ca có dòng RAM của máy. Bung ảnh lớn (ESD ~9 GB)
   nên dùng máy/RAM từ 8 GB trở lên.
