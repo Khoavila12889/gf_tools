@@ -1,5 +1,5 @@
 TÍCH HỢP MODULE CÀI WINDOWS VÀO ẢNH WINPE (boot.wim)
-UtilityRebuild v0.7.51 — bản portable cho WinPE
+UtilityRebuild v0.7.52 — bản portable cho WinPE
 ====================================================================
 
 GÓI NÀY GỒM

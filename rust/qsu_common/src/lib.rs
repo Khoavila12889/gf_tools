@@ -11,7 +11,7 @@
 /// (Log PostInstall là script PowerShell độc lập nên mang chuỗi
 /// phiên bản tương ứng trong `post_install.ps1` — sửa ở đây thì
 /// sửa cả ở đó cho khớp.)
-pub const VERSION: &str = "0.7.51";
+pub const VERSION: &str = "0.7.52";
 
 pub mod cmd;
 pub mod disk;

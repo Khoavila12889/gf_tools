@@ -17,6 +17,7 @@ winapi = { version = "0.3", features = [
     "securitybaseapi",
     "shellapi",
     "sysinfoapi",
+    "tlhelp32",
     "winbase",
     "windef",
     "winerror",

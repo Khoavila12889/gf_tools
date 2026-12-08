@@ -13,9 +13,13 @@ use winapi::um::fileapi::{
 };
 use winapi::um::handleapi::CloseHandle;
 use winapi::um::ioapiset::DeviceIoControl;
-use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+use winapi::um::processthreadsapi::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use winapi::um::securitybaseapi::{AdjustTokenPrivileges, GetTokenInformation};
 use winapi::um::shellapi::ShellExecuteW;
+use winapi::um::tlhelp32::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS,
+};
 use winapi::um::sysinfoapi::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use winapi::um::winbase::{
     GetFirmwareEnvironmentVariableW, GetSystemPowerStatus, LookupPrivilegeValueW, DRIVE_FIXED,
@@ -23,8 +27,10 @@ use winapi::um::winbase::{
 };
 use winapi::um::winioctl::IOCTL_DISK_GET_DRIVE_LAYOUT_EX;
 use winapi::um::winnt::{
-    TokenElevation, TokenPrivileges, HANDLE, KEY_READ, KEY_WRITE, LUID_AND_ATTRIBUTES, REG_SZ,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TokenElevation, TokenElevationType, TokenIntegrityLevel, TokenPrivileges, TokenUser, HANDLE,
+    KEY_READ, KEY_WRITE, LUID_AND_ATTRIBUTES, REG_SZ, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 
 use crate::log::Logger;
@@ -259,14 +265,258 @@ pub fn audit_token_privileges() -> String {
                 .find(|(lo, hi, _)| *lo == luid.LowPart && *hi == luid.HighPart)
             {
                 None => parts.push(format!("{}=VẮNG MẶT", name)),
-                Some((_, _, attrs)) if attrs & SE_PRIVILEGE_ENABLED != 0 => {
-                    parts.push(format!("{}=có (đang bật)", name))
+                Some((_, _, attrs)) => {
+                    // (v0.7.52) In cả attrs thô: thực địa .51
+                    // (log 10:42) cho thấy privilege vẫn LIỆT KÊ
+                    // là "có" mà AdjustTokenPrivileges trả lỗi
+                    // 1300 — dấu hiệu của SE_PRIVILEGE_REMOVED
+                    // (0x4): privilege bị TƯỚC khỏi token, còn
+                    // tên trong danh sách nhưng không bao giờ
+                    // bật lại được trong token này.
+                    let state = if attrs & SE_PRIVILEGE_ENABLED != 0 {
+                        "có (đang bật)"
+                    } else {
+                        "có (đang tắt)"
+                    };
+                    let removed = if attrs & SE_PRIVILEGE_REMOVED != 0 {
+                        " [ĐÃ TƯỚC]"
+                    } else {
+                        ""
+                    };
+                    parts.push(format!("{}={} attrs=0x{:08X}{}", name, state, attrs, removed))
                 }
-                Some(_) => parts.push(format!("{}=có (đang tắt)", name)),
             }
         }
         format!("token audit: {}", parts.join(", "))
     }
+}
+
+/// (v0.7.52) Đổi SID dạng nhị phân sang chuỗi "S-1-5-...".
+fn sid_bytes_to_string(b: &[u8]) -> String {
+    if b.len() < 8 {
+        return String::new();
+    }
+    let rev = b[0];
+    let count = b[1] as usize;
+    let auth = (2..8).fold(0u64, |a, i| (a << 8) | b[i] as u64);
+    let mut s = format!("S-{}-{}", rev, auth);
+    for i in 0..count {
+        let off = 8 + i * 4;
+        if off + 4 > b.len() {
+            break;
+        }
+        let v = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        s.push_str(&format!("-{}", v));
+    }
+    s
+}
+
+/// (v0.7.52) Sao chép bytes của một SID từ con trỏ PSID.
+unsafe fn copy_sid(sid: *const winapi::ctypes::c_void) -> Vec<u8> {
+    if sid.is_null() {
+        return Vec::new();
+    }
+    let p = sid as *const u8;
+    let count = *p.add(1) as usize;
+    let len = 8 + count * 4;
+    std::slice::from_raw_parts(p, len).to_vec()
+}
+
+/// (v0.7.52) Một dòng danh tính token: user (SID + tên quen
+/// thuộc nếu là SID hệ thống), loại elevation, mức integrity.
+/// Đối chiếu dòng này giữa các đường khởi động (qua launcher /
+/// mở trực tiếp / CMD) cho thấy token thuộc "giống" nào.
+pub fn token_identity_line() -> String {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return format!("token id: không mở được token (lỗi {})", GetLastError());
+        }
+        // User
+        let mut needed: DWORD = 0;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        let mut ubuf = vec![0u8; needed.max(1) as usize];
+        let user_sid = if needed > 0
+            && GetTokenInformation(
+                token,
+                TokenUser,
+                ubuf.as_mut_ptr() as *mut winapi::ctypes::c_void,
+                needed,
+                &mut needed,
+            ) != 0
+        {
+            let tu = &*(ubuf.as_ptr() as *const TOKEN_USER);
+            sid_bytes_to_string(&copy_sid(tu.User.Sid))
+        } else {
+            String::new()
+        };
+        let user_name = match user_sid.as_str() {
+            "S-1-5-18" => "SYSTEM",
+            "S-1-5-19" => "LOCAL SERVICE",
+            "S-1-5-20" => "NETWORK SERVICE",
+            _ if user_sid.ends_with("-500") => "Administrator (RID 500)",
+            _ => "",
+        };
+        // Elevation type
+        let mut etype: DWORD = 0;
+        let mut ret: DWORD = 0;
+        let et = if GetTokenInformation(
+            token,
+            TokenElevationType,
+            &mut etype as *mut DWORD as *mut winapi::ctypes::c_void,
+            4,
+            &mut ret,
+        ) != 0
+        {
+            match etype {
+                1 => "Default",
+                2 => "Full",
+                3 => "Limited",
+                _ => "?",
+            }
+        } else {
+            "?"
+        };
+        // Integrity level
+        let mut needed2: DWORD = 0;
+        GetTokenInformation(token, TokenIntegrityLevel, ptr::null_mut(), 0, &mut needed2);
+        let mut ibuf = vec![0u8; needed2.max(1) as usize];
+        let il = if needed2 > 0
+            && GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                ibuf.as_mut_ptr() as *mut winapi::ctypes::c_void,
+                needed2,
+                &mut needed2,
+            ) != 0
+        {
+            let tml = &*(ibuf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let b = copy_sid(tml.Label.Sid);
+            if b.len() >= 8 {
+                let count = b[1] as usize;
+                let off = 8 + (count - 1) * 4;
+                let v = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+                let name = match v {
+                    0x0000 => "Untrusted",
+                    0x1000 => "Low",
+                    0x2000 => "Medium",
+                    0x2100 => "Medium+",
+                    0x3000 => "High",
+                    0x4000 => "System",
+                    0x5000 => "Protected",
+                    _ => "?",
+                };
+                format!("{} (0x{:04X})", name, v)
+            } else {
+                "?".to_string()
+            }
+        } else {
+            "?".to_string()
+        };
+        CloseHandle(token);
+        format!(
+            "token id: user={}{} [{}] elevationType={} integrity={}",
+            if user_name.is_empty() { "" } else { user_name },
+            if user_name.is_empty() { "" } else { " " },
+            user_sid,
+            et,
+            il
+        )
+    }
+}
+
+/// (v0.7.52) Tiến trình cha của tiến trình hiện tại — cho thấy
+/// tiến trình do AI mở (explorer.exe, launcher, menu của PE…)
+/// trong log chẩn đoán đường khởi động.
+pub fn parent_process_line() -> String {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return "parent: không chụp được danh sách tiến trình".to_string();
+        }
+        let me = GetCurrentProcessId();
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+        let mut parent_pid: DWORD = 0;
+        let mut parent_name = String::new();
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == me {
+                    parent_pid = entry.th32ParentProcessID;
+                }
+                if entry.th32ProcessID == parent_pid && parent_pid != 0 {
+                    parent_name = from_wide(&entry.szExeFile);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        if parent_pid == 0 {
+            "parent: không rõ".to_string()
+        } else {
+            format!("parent: {} (pid {})", parent_name, parent_pid)
+        }
+    }
+}
+
+/// (v0.7.52) Token hiện tại có privilege DISM nào bị TƯỚC
+/// (SE_PRIVILEGE_REMOVED) không — trạng thái không bật lại
+/// được bằng AdjustTokenPrivileges (lỗi 1300), DISM chắc chắn
+/// chết 1314 nếu chạy bằng token này.
+pub fn token_has_removed_dism_privileges() -> bool {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let current = current_token_privileges(token);
+        CloseHandle(token);
+        for name in DISM_PRIVILEGES.iter() {
+            let wname = wide(name);
+            let mut luid: winapi::um::winnt::LUID = std::mem::zeroed();
+            if LookupPrivilegeValueW(ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+                continue;
+            }
+            if let Some((_, _, attrs)) = current
+                .iter()
+                .find(|(lo, hi, _)| *lo == luid.LowPart && *hi == luid.HighPart)
+            {
+                if attrs & SE_PRIVILEGE_REMOVED != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// (v0.7.52) Mở lại chính chương trình QUA explorer.exe:
+/// tiến trình mới do tiến trình shell tạo nên nhận token của
+/// shell — đường đã kiểm chứng ở thực địa WinPE Anhdv là mang
+/// token đầy đủ privilege (mở trực tiếp và CMD đều qua shell),
+/// trong khi tiến trình con của một tiến trình đã bị tước
+/// token thì thừa hưởng nguyên trạng bị tước.
+pub fn relaunch_via_explorer() -> bool {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    let explorer = std::env::var("SystemRoot")
+        .map(|r| format!("{}\\explorer.exe", r.trim_end_matches('\\')))
+        .unwrap_or_else(|_| "explorer.exe".to_string());
+    let op = wide("open");
+    let file = wide(&explorer);
+    let params = wide(&format!("\"{}\"", exe.to_string_lossy()));
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            winapi::um::winuser::SW_SHOWNORMAL,
+        ) as isize
+    };
+    rc > 32
 }
 
 /// Ghi dung lượng RAM vào log. DISM bung ảnh ESD lớn trong WinPE

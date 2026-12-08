@@ -251,13 +251,15 @@ fn start_module(index: usize) {
     // thường giữ nguyên "runas" như trước.
     let in_winpe = qsu_common::sys::running_in_winpe();
     qsu_common::log::unified_line(&format!(
-        "start_module {}: launcher={} winpe={} [{}]",
+        "start_module {}: launcher={} winpe={} [{}] [{}] [{}]",
         module.file,
         std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         in_winpe,
-        qsu_common::sys::audit_token_privileges()
+        qsu_common::sys::audit_token_privileges(),
+        qsu_common::sys::token_identity_line(),
+        qsu_common::sys::parent_process_line()
     ));
     let file = wide_os(path.as_os_str());
     let workdir = wide_os(dir.as_os_str());

@@ -4508,6 +4508,39 @@ fn main() {
     // log thống nhất để định vị khâu tước privilege gây Error
     // 1314 khi mở qua launcher (xem start_module của launcher).
     diag_log(&format!("main: {}", sys::audit_token_privileges()));
+    // (v0.7.52) Danh tính token + tiến trình cha — đối chiếu
+    // giữa các đường khởi động.
+    diag_log(&format!("main: {}", sys::token_identity_line()));
+    diag_log(&format!("main: {}", sys::parent_process_line()));
+    // (v0.7.52) TỰ CHỮA TOKEN BỊ TƯỚC: thực địa .51 (log
+    // 10:42) — module mở qua launcher mang token có privilege
+    // DISM bị đánh dấu ĐÃ TƯỚC (SE_PRIVILEGE_REMOVED): còn tên
+    // trong danh sách nhưng AdjustTokenPrivileges không bao
+    // giờ bật lại được (lỗi 1300) nên DISM chết 1314, trong
+    // khi mở trực tiếp (qua Explorer của PE) thì token sạch.
+    // Nếu đang ở WinPE mà token bị tước: mở lại chính module
+    // QUA explorer.exe — tiến trình mới do shell tạo, nhận
+    // token của shell — rồi thoát. Tem chống lặp nằm ở thư
+    // mục tạm (ramdisk X: tự sạch mỗi lần boot): bản mở lại
+    // mà vẫn bị tước thì chạy tiếp và để lỗi hiện rõ trong
+    // log, không lặp vô hạn.
+    if in_winpe && sys::token_has_removed_dism_privileges() {
+        let stamp = std::env::temp_dir().join("qsu_shell_relaunch.stamp");
+        let fresh = std::fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|e| e.as_secs() < 120).unwrap_or(false))
+            .unwrap_or(false);
+        if !fresh {
+            let _ = std::fs::write(&stamp, "qsu");
+            diag_log("main: token bị tước privilege DISM — mở lại qua explorer.exe (token của shell) rồi thoát tiến trình này");
+            if sys::relaunch_via_explorer() {
+                return;
+            }
+            diag_log("main: mở lại qua explorer.exe THẤT BẠI — chạy tiếp bằng token hiện tại");
+        } else {
+            diag_log("main: vừa mở lại qua shell trong 120 giây qua mà token vẫn bị tước — chạy tiếp bằng token hiện tại");
+        }
+    }
     // Trong WinPE tiến trình luôn chạy với đặc quyền cao nhất (SYSTEM)
     // nên bỏ qua vòng nâng quyền; ở Windows thường thì tự nâng như các
     // module khác (Chuẩn bị chép ra USB thực ra không cần admin, nhưng
