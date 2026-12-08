@@ -226,6 +226,49 @@ pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
     }
 }
 
+/// (v0.7.51) Kiểm toán CHỈ ĐỌC token của tiến trình hiện tại cho
+/// 5 privilege DISM cần — trả một dòng tóm tắt dạng
+/// "SeBackupPrivilege=VẮNG MẶT, ..., SeSecurityPrivilege=có
+/// (đang bật)". Dùng chẩn đoán đường khởi động launcher →
+/// module khi DISM báo Error 1314: launcher và module đều ghi
+/// dòng này lúc khởi động, đối chiếu hai dòng là thấy token bị
+/// tước privilege ở khâu nào (thực địa 08/12/2026 10:18: bản
+/// .50 mở qua launcher bằng verb "open" VẪN 1314 với đúng mẫu
+/// 2/5 như "runas", nên phải đo thay vì đoán tiếp).
+pub fn audit_token_privileges() -> String {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return format!(
+                "token audit: không mở được token (lỗi {})",
+                GetLastError()
+            );
+        }
+        let current = current_token_privileges(token);
+        CloseHandle(token);
+        let mut parts = Vec::new();
+        for name in DISM_PRIVILEGES.iter() {
+            let wname = wide(name);
+            let mut luid: winapi::um::winnt::LUID = std::mem::zeroed();
+            if LookupPrivilegeValueW(ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+                parts.push(format!("{}=không tra được LUID", name));
+                continue;
+            }
+            match current
+                .iter()
+                .find(|(lo, hi, _)| *lo == luid.LowPart && *hi == luid.HighPart)
+            {
+                None => parts.push(format!("{}=VẮNG MẶT", name)),
+                Some((_, _, attrs)) if attrs & SE_PRIVILEGE_ENABLED != 0 => {
+                    parts.push(format!("{}=có (đang bật)", name))
+                }
+                Some(_) => parts.push(format!("{}=có (đang tắt)", name)),
+            }
+        }
+        format!("token audit: {}", parts.join(", "))
+    }
+}
+
 /// Ghi dung lượng RAM vào log. DISM bung ảnh ESD lớn trong WinPE
 /// chết với Error 14 "Not enough memory resources are available"
 /// khi RAM máy ít và vùng scratch mặc định nằm trên ramdisk X:

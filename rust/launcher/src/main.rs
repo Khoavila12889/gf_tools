@@ -32,6 +32,9 @@ use native_windows_gui as nwg;
 use unicode_normalization::UnicodeNormalization;
 use winapi::shared::minwindef::{DWORD, HKEY};
 use winapi::shared::windef::RECT;
+use winapi::um::errhandlingapi::GetLastError;
+use winapi::um::handleapi::CloseHandle;
+use winapi::um::processthreadsapi::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 use winapi::um::shellapi::ShellExecuteW;
 use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE};
 use winapi::um::winnt::KEY_READ;
@@ -230,21 +233,70 @@ fn start_module(index: usize) {
         );
         return;
     }
-    // (v0.7.50) WinPE: mở bằng "open" — token tiến trình con giữ
-    // nguyên token của phiên (đầy đủ privilege như CMD), trong
-    // khi "runas" trên bản WinPE mod Anhdv sinh token bị tước
-    // SeBackup/SeRestore/SeTakeOwnership → DISM của module Cài
-    // Đặt Win = WinPE báo Error 1314 ngay khi khởi động (thực
-    // địa 08/12/2026: mở module qua launcher thì lỗi, mở trực
-    // tiếp trong thư mục modules thì cài trọn ca). Windows
+    // (v0.7.50) WinPE: mở bằng "open" thay "runas" — "runas"
+    // trên bản WinPE mod Anhdv sinh token bị tước
+    // SeBackup/SeRestore/SeTakeOwnership → DISM của module
+    // báo Error 1314 (thực địa 08/12/2026).
+    // (v0.7.51) Nhưng thực địa 08/12/2026 10:18: verb "open"
+    // VẪN 1314 với đúng mẫu 2/5 privilege — chưa rõ token bị
+    // tước ở khâu nào (launcher tự mang token đã tước, hay
+    // ShellExecute "open" cũng qua trung gian tước). Bản này:
+    // (1) ghi log chẩn đoán — đường dẫn exe của launcher, kết
+    // quả nhận diện WinPE, kiểm toán token CỦA LAUNCHER (module
+    // cũng tự ghi kiểm toán token của nó lúc khởi động — đối
+    // chiếu hai dòng là thấy khâu tước); (2) trong WinPE chạy
+    // module bằng CreateProcessW: tiến trình con kế thừa token
+    // của launcher NGUYÊN VẸN, bỏ hẳn trung gian ShellExecute;
+    // CreateProcess lỗi mới lùi về ShellExecute "open". Windows
     // thường giữ nguyên "runas" như trước.
-    let op = wide(if qsu_common::sys::running_in_winpe() {
-        "open"
-    } else {
-        "runas"
-    });
+    let in_winpe = qsu_common::sys::running_in_winpe();
+    qsu_common::log::unified_line(&format!(
+        "start_module {}: launcher={} winpe={} [{}]",
+        module.file,
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        in_winpe,
+        qsu_common::sys::audit_token_privileges()
+    ));
     let file = wide_os(path.as_os_str());
     let workdir = wide_os(dir.as_os_str());
+    if in_winpe {
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as DWORD;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                file.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                0,
+                ptr::null_mut(),
+                workdir.as_ptr(),
+                &mut si,
+                &mut pi,
+            )
+        };
+        if ok != 0 {
+            unsafe {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            qsu_common::log::unified_line(&format!(
+                "start_module {}: CreateProcess OK — module kế thừa token của launcher",
+                module.file
+            ));
+            return;
+        }
+        let gle = unsafe { GetLastError() };
+        qsu_common::log::unified_line(&format!(
+            "start_module {}: CreateProcess lỗi {} — lùi về ShellExecute open",
+            module.file, gle
+        ));
+    }
+    let op = wide(if in_winpe { "open" } else { "runas" });
     let rc = unsafe {
         ShellExecuteW(
             ptr::null_mut(),

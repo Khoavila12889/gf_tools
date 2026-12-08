@@ -272,3 +272,18 @@ font một lần cho cả tiến trình (rò có chủ đích như quy ước c�
   (thực địa 08/12/2026; mở trực tiếp thì token phiên đầy đủ
   như CMD). Windows thường giữ nguyên "runas". Nhận diện
   WinPE bằng khoá MiniNT (`qsu_common::sys::running_in_winpe`).
+
+## 9. Cập nhật v0.7.51 — font cho control danh sách/combo là bắt buộc
+
+- Mọi **ListBox/ComboBox PHẢI gắn `ui::font_normal`** (Segoe UI)
+  ngay ở builder. Để font mặc định của NWG thì trong WinPE rút
+  gọn chữ tiếng Việt vỡ dấu thành ký tự rác — thực địa
+  08/12/2026: trình chọn ổ đĩa/file của module Cài Đặt Win =
+  WinPE hiện "ổ cố định" và "[Thư mục]" không đọc được.
+- Nhãn chứa đường dẫn/tên file (có thể mang tiếng Việt) cũng
+  dùng `font_normal` — **không dùng Consolas** cho bề mặt người
+  dùng đọc và chọn; Consolas chỉ dành cho ô log kỹ thuật.
+- **ListView của NWG 1.0.13 không có API đổi font** (builder
+  không có `.font()`, control không có `set_font`) — nó dùng
+  font GUI mặc định của hệ thống, đã kiểm chứng hiển thị tiếng
+  Việt đúng ở thực địa. Giữ nguyên, không tự chế đường vòng.

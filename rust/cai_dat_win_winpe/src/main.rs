@@ -2601,7 +2601,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         f_small, (28, 152), (928, 18)
     );
     let mut lst_editions = Default::default();
-    nwg::ListBox::builder().parent(&window).build(&mut lst_editions).expect("listbox");
+    nwg::ListBox::builder().font(Some(f_normal)).parent(&window).build(&mut lst_editions).expect("listbox");
     lst_editions.set_position(28, 170);
     lst_editions.set_size(596, 30);
     let lbl_edition_info = add_label!(
@@ -2618,6 +2618,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .ex_flags(nwg::ListViewExFlags::GRID | nwg::ListViewExFlags::FULL_ROW_SELECT)
         .build(&mut lst_targets)
         .expect("listview");
+    // (v0.7.51) ListView của NWG 1.0.13 không có API đổi
+    // font (không .font() ở builder, không set_font) — nó
+    // dùng font GUI mặc định của hệ thống, vốn đã hiển thị
+    // tiếng Việt đúng ở thực địa; giữ nguyên như bản .47–.50.
     lst_targets.set_headers_enabled(true);
     lst_targets.set_position(28, 236);
     lst_targets.set_size(928, (68 + dy) as u32);
@@ -2754,7 +2758,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     );
     let lbl_prep_drive_cap = add_label!("Ổ đích để chép công cụ (USB / ổ dữ liệu):", f_normal, (16, 306), (430, 22));
     let mut cmb_prep_drive = Default::default();
-    nwg::ComboBox::builder().parent(&window).build(&mut cmb_prep_drive).expect("combo");
+    nwg::ComboBox::builder().font(Some(f_normal)).parent(&window).build(&mut cmb_prep_drive).expect("combo");
     cmb_prep_drive.set_position(16, 332);
     cmb_prep_drive.set_size(430, 28);
     let btn_prep_refresh = add_button!("Quét lại ổ đĩa", (458, 330), (150, 32));
@@ -2802,18 +2806,27 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .expect("browser title");
     lbl_btitle.set_position(156, 130);
     lbl_btitle.set_size(688, 24);
+    // (v0.7.51) Cả hai list của panel PHẢI gắn font chuẩn Segoe
+    // UI (ui::font_normal): bản cũ để font mặc định của NWG —
+    // trong WinPE rút gọn font đó thay thế bừa, chữ tiếng Việt
+    // vỡ dấu ("cố định" thành ký tự rác) đúng như ảnh thực địa
+    // 08/12/2026. Nhãn đường dẫn cũng chuyển từ Consolas sang
+    // Segoe UI: tên thư mục tiếng Việt trên ổ dữ liệu vỡ dấu
+    // dưới Consolas như mọi chữ tiếng Việt khác. List ổ đĩa
+    // cao thêm 12px cho vừa 3 dòng ở cỡ font chuẩn, các control
+    // dưới dịch tương ứng.
     let mut lst_bdrives = Default::default();
-    nwg::ListBox::builder().parent(&window).build(&mut lst_bdrives).expect("browser drives");
+    nwg::ListBox::builder().font(Some(f_normal)).parent(&window).build(&mut lst_bdrives).expect("browser drives");
     lst_bdrives.set_position(156, 160);
-    lst_bdrives.set_size(688, 56);
+    lst_bdrives.set_size(688, 68);
     let mut lbl_bpath = Default::default();
-    nwg::Label::builder().text("").font(Some(f_mono)).parent(&window).build(&mut lbl_bpath).expect("browser path");
-    lbl_bpath.set_position(156, 224);
+    nwg::Label::builder().text("").font(Some(f_normal)).parent(&window).build(&mut lbl_bpath).expect("browser path");
+    lbl_bpath.set_position(156, 236);
     lbl_bpath.set_size(688, 20);
     let mut lst_bentries = Default::default();
-    nwg::ListBox::builder().parent(&window).build(&mut lst_bentries).expect("browser entries");
-    lst_bentries.set_position(156, 248);
-    lst_bentries.set_size(688, 284);
+    nwg::ListBox::builder().font(Some(f_normal)).parent(&window).build(&mut lst_bentries).expect("browser entries");
+    lst_bentries.set_position(156, 260);
+    lst_bentries.set_size(688, 272);
     let mut btn_bup = Default::default();
     nwg::Button::builder().text("Lên một cấp").font(Some(f_button)).parent(&window).build(&mut btn_bup).expect("browser up");
     btn_bup.set_position(156, 544);
@@ -4490,6 +4503,11 @@ fn main() {
     diag_log("main: tiến trình bắt đầu");
     let in_winpe = detect_winpe();
     diag_log(&format!("main: detect_winpe = {}", in_winpe));
+    // (v0.7.51) Kiểm toán token của CHÍNH module lúc khởi động —
+    // đối chiếu với dòng kiểm toán của launcher trong cùng file
+    // log thống nhất để định vị khâu tước privilege gây Error
+    // 1314 khi mở qua launcher (xem start_module của launcher).
+    diag_log(&format!("main: {}", sys::audit_token_privileges()));
     // Trong WinPE tiến trình luôn chạy với đặc quyền cao nhất (SYSTEM)
     // nên bỏ qua vòng nâng quyền; ở Windows thường thì tự nâng như các
     // module khác (Chuẩn bị chép ra USB thực ra không cần admin, nhưng
