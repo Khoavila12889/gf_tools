@@ -108,11 +108,10 @@ pub fn run_capture_timeout(
     })
 }
 
-/// Chạy lệnh và ghi vào log: dòng lệnh, từng dòng stdout/stderr (khi chạy
-/// xong), và mã thoát. Dùng cho các lệnh ngắn (bcdedit, manage-bde...).
-pub fn run_logged(log: &Arc<Logger>, program: &str, args: &[&str]) -> std::io::Result<CmdOut> {
-    log.line(&format!("$ {} {}", program, args.join(" ")));
-    let out = run_capture(program, args)?;
+/// Ghi output của một lệnh đã chạy xong vào log (dòng stdout, dòng
+/// stderr, mã thoát) — dùng chung cho `run_logged` và
+/// `run_logged_timeout`.
+fn log_cmd_out(log: &Arc<Logger>, out: &CmdOut) {
     for l in out.stdout.lines() {
         if !l.trim().is_empty() {
             log.line(&format!("  | {}", l));
@@ -124,7 +123,43 @@ pub fn run_logged(log: &Arc<Logger>, program: &str, args: &[&str]) -> std::io::R
         }
     }
     log.line(&format!("  -> exit {:?}", out.code));
+}
+
+/// Chạy lệnh và ghi vào log: dòng lệnh, từng dòng stdout/stderr (khi chạy
+/// xong), và mã thoát. Dùng cho các lệnh ngắn (bcdedit, manage-bde...).
+pub fn run_logged(log: &Arc<Logger>, program: &str, args: &[&str]) -> std::io::Result<CmdOut> {
+    log.line(&format!("$ {} {}", program, args.join(" ")));
+    let out = run_capture(program, args)?;
+    log_cmd_out(log, &out);
     Ok(out)
+}
+
+/// Như `run_logged` nhưng có GIỚI HẠN THỜI GIAN (v0.7.48), xây trên
+/// `run_capture_timeout`: quá hạn thì tiến trình con bị huỷ và hàm trả
+/// `Err` (đồng thời ghi rõ vào log) thay vì chờ vô hạn. Dành cho các
+/// lệnh trên ĐƯỜNG CÀI ĐẶT có thể treo vì dịch vụ nền của WinPE —
+/// điển hình là bước format bằng diskpart khi dịch vụ Virtual Disk
+/// của ảnh PE rút gọn không lên (thực địa 2026-12-08: bước format của
+/// module CaiDatWinWinPE đứng im hơn 8 phút vì đường diskpart dự
+/// phòng chạy qua `run_logged` không timeout; cùng họ lỗi đã xử lý
+/// cho các lệnh diskpart đối chiếu ở v0.7.38).
+pub fn run_logged_timeout(
+    log: &Arc<Logger>,
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<CmdOut> {
+    log.line(&format!("$ {} {}", program, args.join(" ")));
+    match run_capture_timeout(program, args, timeout) {
+        Ok(out) => {
+            log_cmd_out(log, &out);
+            Ok(out)
+        }
+        Err(e) => {
+            log.line(&format!("  ! {}", e));
+            Err(e)
+        }
+    }
 }
 
 /// Như `run_streaming` nhưng cắt output theo CẢ `\r` lẫn `\n` và đọc theo

@@ -2305,6 +2305,99 @@ pub fn execute_rebuild(
     })
 }
 
+/// Format nhanh một phân vùng thành NTFS với nhãn "Windows" (v0.7.48).
+///
+/// CƠ CHẾ DÙNG CHUNG cho engine WinPEInstall (đường preserve) và
+/// module CaiDatWinWinPE. Trước v0.7.48 mỗi nơi giữ một bản sao y hệt
+/// chạy format.com rồi diskpart bằng `run_logged` KHÔNG giới hạn
+/// thời gian. Thực địa 2026-12-08 (máy ảo w11, WinPE Anhdv): ảnh PE
+/// không có format.com, đường dự phòng diskpart chờ dịch vụ Virtual
+/// Disk vô hạn — bước format đứng im hơn 8 phút, log không thêm dòng
+/// nào, người dùng chỉ thấy "chờ lâu". Nay:
+///   1. format.com gọi theo ĐƯỜNG DẪN TUYỆT ĐỐI trong SystemRoot
+///      (không phụ thuộc PATH), giới hạn 120 giây;
+///   2. diskpart dự phòng cũng giới hạn 120 giây và script có dòng
+///      `exit` chốt cuối;
+///   3. đường nào báo thành công cũng phải qua PROBE ghi-xoá một
+///      file tạm ngay trên phân vùng mới tính là xong — tiến trình
+///      con thoát 0 mà ổ không ghi được vẫn tính là thất bại.
+/// Quá hạn thì tiến trình con bị huỷ (qua `run_capture_timeout`) và
+/// hàm trả false kèm dòng log rõ ràng: bước format DỪNG CÓ BÁO thay
+/// vì treo vô hạn.
+pub fn format_volume_ntfs(log: &Arc<Logger>, letter: char) -> bool {
+    let target = format!("{}:", letter);
+    // Đường 1: format.com theo đường dẫn tuyệt đối
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let fmt_abs = format!("{}\\System32\\format.com", system_root.trim_end_matches('\\'));
+    let fmt_prog: &str = if std::path::Path::new(&fmt_abs).exists() {
+        &fmt_abs
+    } else {
+        "format"
+    };
+    match cmd::run_logged_timeout(
+        log,
+        fmt_prog,
+        &[&target, "/fs:NTFS", "/q", "/y", "/v:Windows"],
+        std::time::Duration::from_secs(120),
+    ) {
+        Ok(out) if out.code == Some(0) => {
+            if probe_volume_writable(log, letter) {
+                return true;
+            }
+            log.line("format.com báo xong nhưng probe ghi lên ổ đích thất bại — thử diskpart");
+        }
+        Ok(out) => log.line(&format!("format.com trả mã {:?} — thử diskpart", out.code)),
+        Err(e) => log.line(&format!("không chạy được format.com: {} — thử diskpart", e)),
+    }
+    // Đường 2: diskpart theo ký tự ổ đĩa (có giới hạn thời gian)
+    let script = format!(
+        "select volume {}\nformat fs=ntfs quick label=\"Windows\"\nexit\n",
+        letter
+    );
+    let script_path = std::env::temp_dir().join("qsu_diskpart_fmt.txt");
+    if std::fs::write(&script_path, &script).is_err() {
+        log.line("không ghi được file script diskpart — format thất bại");
+        return false;
+    }
+    let sp = script_path.to_string_lossy().into_owned();
+    match cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(120)) {
+        Ok(out) if out.code == Some(0) => {
+            if probe_volume_writable(log, letter) {
+                true
+            } else {
+                log.line("diskpart báo xong nhưng probe ghi lên ổ đích thất bại — format thất bại");
+                false
+            }
+        }
+        Ok(out) => {
+            log.line(&format!("diskpart trả mã {:?} — format thất bại", out.code));
+            false
+        }
+        Err(e) => {
+            log.line(&format!("diskpart không hoàn thành: {} — format thất bại", e));
+            false
+        }
+    }
+}
+
+/// Probe sau format: ghi rồi xoá một file tạm ở gốc phân vùng. Volume
+/// còn RAW/chưa sẵn sàng thì ghi sẽ thất bại — bắt trường hợp công
+/// cụ format thoát mã 0 nhưng phân vùng vẫn không dùng được.
+fn probe_volume_writable(log: &Arc<Logger>, letter: char) -> bool {
+    let probe = format!("{}:\\.qsu_fmt_probe", letter);
+    match std::fs::write(&probe, b"qsu") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            log.line(&format!("probe: ổ {}: ghi được sau format", letter));
+            true
+        }
+        Err(e) => {
+            log.line(&format!("probe: ổ {}: KHÔNG ghi được sau format ({})", letter, e));
+            false
+        }
+    }
+}
+
 /// Copy WinRE từ bản Windows đã apply vào phân vùng Recovery mới
 /// (`<R>:\Recovery\WindowsRE\Winre.wim`) + đăng ký bằng reagentc ở chế
 /// độ offline (best-effort — lỗi chỉ ghi log, không chặn cài đặt).

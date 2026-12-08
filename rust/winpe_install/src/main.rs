@@ -149,24 +149,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<u64> {
 }
 
 fn format_os_partition(log: &Arc<Logger>, letter: char) -> bool {
-    // Cách 1: format.com (có sẵn trong boot.wim của bộ cài Windows)
-    let target = format!("{}:", letter);
-    match cmd::run_logged(log, "format", &[&target, "/fs:NTFS", "/q", "/y", "/v:Windows"]) {
-        Ok(out) if out.code == Some(0) => return true,
-        Ok(out) => log.line(&format!("format.com trả mã {:?} — thử diskpart", out.code)),
-        Err(e) => log.line(&format!("không chạy được format.com: {} — thử diskpart", e)),
-    }
-    // Cách 2: diskpart theo ký tự ổ đĩa
-    let script = format!("select volume {}\nformat fs=ntfs quick label=\"Windows\"\n", letter);
-    let script_path = std::env::temp_dir().join("qsu_diskpart.txt");
-    if std::fs::write(&script_path, &script).is_err() {
-        return false;
-    }
-    let sp = script_path.to_string_lossy().into_owned();
-    match cmd::run_logged(log, "diskpart", &["/s", &sp]) {
-        Ok(out) => out.code == Some(0),
-        Err(_) => false,
-    }
+    // Cơ chế CHUNG ở qsu_common::disk (v0.7.48): format.com theo
+    // đường dẫn tuyệt đối + diskpart dự phòng, cả hai có GIỚI HẠN
+    // THỜI GIAN và probe ghi sau format. Bản sao cục bộ ở đây trước
+    // kia chạy không timeout — cùng lỗi treo bước format đã gặp ở
+    // module CaiDatWinWinPE (thực địa 2026-12-08).
+    disk::format_volume_ntfs(log, letter)
 }
 
 /// (Đã gỡ ở v0.7.19) Hàm find_efi_letter() cũ — quét các ổ ĐÃ CÓ

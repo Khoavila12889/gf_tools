@@ -1519,24 +1519,14 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
 // ---------------------------------------------------------------------------
 // Thao tác đĩa ở tầng thực thi (kế thừa winpe_install)
 // ---------------------------------------------------------------------------
-/// Format một phân vùng: format.com trước, diskpart dự phòng (như engine).
+/// Format một phân vùng: dùng cơ chế CHUNG `disk::format_volume_ntfs`
+/// trong qsu_common (v0.7.48). Bản sao cục bộ ở đây trước kia chạy
+/// format.com rồi diskpart bằng `run_logged` KHÔNG giới hạn thời
+/// gian — thực địa 2026-12-08 (WinPE Anhdv, máy ảo w11): ảnh PE
+/// không có format.com, đường diskpart chờ dịch vụ Virtual Disk vô
+/// hạn, bước format treo hơn 8 phút không thêm dòng log nào.
 fn format_partition(log: &Arc<Logger>, letter: char) -> bool {
-    let target = format!("{}:", letter);
-    match cmd::run_logged(log, "format", &[&target, "/fs:NTFS", "/q", "/y", "/v:Windows"]) {
-        Ok(out) if out.code == Some(0) => return true,
-        Ok(out) => log.line(&format!("format.com trả mã {:?} — thử diskpart", out.code)),
-        Err(e) => log.line(&format!("không chạy được format.com: {} — thử diskpart", e)),
-    }
-    let script = format!("select volume {}\nformat fs=ntfs quick label=\"Windows\"\n", letter);
-    let script_path = std::env::temp_dir().join("qsu_diskpart_fmt.txt");
-    if std::fs::write(&script_path, &script).is_err() {
-        return false;
-    }
-    let sp = script_path.to_string_lossy().into_owned();
-    match cmd::run_logged(log, "diskpart", &["/s", &sp]) {
-        Ok(out) => out.code == Some(0),
-        Err(_) => false,
-    }
+    disk::format_volume_ntfs(log, letter)
 }
 
 /// (Đã gỡ ở v0.7.19) Hàm find_efi_letter() cũ — quét các ổ ĐÃ CÓ
