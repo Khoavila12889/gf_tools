@@ -7,9 +7,9 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại v0.7.67** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+**Phiên bản hiện tại v0.7.68** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
 
-## Luồng đầy đủ v0.7.67 (2026-12-30)
+## Luồng đầy đủ v0.7.68 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -256,7 +256,7 @@ mã nguồn trong repo này là nguồn sự thật duy nhất của bản rebui
 
 ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
 
-## Maintenance — lỗi đã gặp .53–.66 (để bảo trì sau này)
+## Maintenance — lỗi đã gặp .53–.68 (để bảo trì sau này)
 
 | Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |
 |---|---|---|---|---|
@@ -302,3 +302,17 @@ preset tweak đọc-trước kiểu winutil; chú thích từng tweak trong
 unattend; StartComponentCleanup/ResetBase offline sau apply (chậm,
 không gỡ update được nữa).
 
+
+### .67–.68: chốt boot device not ready — script sửa ESP tự hủy
+Triệu chứng: Cứu boot/cài lại fail, bcdboot SYSTEM mã 4, chép
+bootmgfw device not ready (21) mọi ký tự, dù probe gốc ESP ghi
+được. Nguyên nhân (log winpe-rescue-boot-20261230-1512.log):
+script diskpart sửa ESP chứa `online volume`/`attributes
+volume clear` — diskpart từ chối hai lệnh trên ESP và hủy toàn
+bộ script tại đó, format FAT32 phía sau không bao giờ chạy;
+liệt kê không thấy ký tự ESP ẩn nên mỗi lượt gán ký tự mới
+(L: rồi M:). Sửa .68: script chỉ select+detail+format+assign,
+repair chỉ đạt khi successfully formatted, probe tạo thư mục
+con, quét extent dùng lại ký tự đã gán, thủ công thử lại qua
+volume GUID. Kiểm chứng: log có successfully formatted +
+BCD/bootmgfw thật, reboot vào Windows.

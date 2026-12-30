@@ -2420,3 +2420,21 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
 - Áp chắc chắn: DISM /LogPath bền cạnh log QSU + đo thời gian/
   MB/s bung ảnh, cả module WinPE lẫn engine.
 - Chưa áp: /Verify, /Compact ổ nhỏ, preset đọc-trước, ResetBase.
+
+## v0.7.68 (2026-12-30) — SỬA ESP: SCRIPT DISKPART TỰ HỦY TRƯỚC FORMAT
+- Log thật winpe-rescue-boot-20261230-1512.log (.66): ESP #3
+  đúng GUID c12a7328, FAT32 SYSTEM 260MB Hidden, ký tự F:
+  theo diskpart nhưng liệt kê báo chưa có; gán L: rồi M:,
+  probe gốc ghi được. Script sửa ESP chết ở `online volume`:
+  diskpart từ chối lệnh trên ESP và HỦY toàn bộ script, nên
+  format/assign phía sau không bao giờ chạy; bcdboot SYSTEM
+  mã 4 sau 20s, thủ công device not ready.
+- Sửa: bỏ online/attributes khỏi script sửa ESP (chỉ select +
+  detail + format FAT32 + assign), repair chỉ tính đạt khi
+  diskpart báo successfully formatted; probe xác minh tạo
+  thư mục con thật; quét extent mọi ký tự dùng lại ký tự đã
+  gán (hết L rồi M); thủ công fail qua ký tự thì thử lại qua
+  volume GUID path.
+- Kiểm chứng: cargo test --workspace --no-run + build release
+  sạch. Chưa test WinPE thật — ca chốt Cứu boot EFI .68 ghi
+  BCD/bootmgfw, reboot vào Windows, D nguyên vẹn.

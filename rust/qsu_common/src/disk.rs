@@ -2091,6 +2091,19 @@ fn verify_boot_letter(
     part: &DiskPartition,
     letter: char,
 ) -> bool {
+    verify_boot_letter_v(log, disk_number, part, letter, true)
+}
+
+fn verify_boot_letter_v(
+    log: &Arc<Logger>,
+    disk_number: u32,
+    part: &DiskPartition,
+    letter: char,
+    verbose: bool,
+) -> bool {
+    macro_rules! vlog {
+        ($($t:tt)*) => { if verbose { log.line(&format!($($t)*)); } };
+    }
     let mount = sys::wide(&format!("{}:\\", letter));
     let mut name_buf = vec![0u16; 1024];
     let ok = unsafe {
@@ -2101,21 +2114,21 @@ fn verify_boot_letter(
         )
     };
     if ok == 0 {
-        log.line(&format!(
+        vlog!(
             "  xác minh ký tự {}: không lấy được tên volume (GetLastError={}) — không dùng.",
             letter,
             unsafe { GetLastError() }
-        ));
+        );
         return false;
     }
     let volume_name = sys::from_wide(&name_buf);
     match volume_extent(&volume_name) {
         Some((d, off, _)) if d == disk_number && off == part.offset => {}
         other => {
-            log.line(&format!(
+            vlog!(
                 "  xác minh ký tự {}: volume tại ký tự này thuộc {:?}, không phải phân vùng boot (đĩa {}, offset {}) — ký tự xung đột/stale (DVD/ISO/ổ khác), không dùng, không gỡ ký tự của ổ khác.",
                 letter, other, disk_number, part.offset
-            ));
+            );
             return false;
         }
     }
@@ -2141,29 +2154,40 @@ fn verify_boot_letter(
     };
     if let Some(want) = want {
         if !fs.eq_ignore_ascii_case(want) {
-            log.line(&format!(
+            vlog!(
                 "  xác minh ký tự {}: hệ file '{}' không phải {} của phân vùng {} — không dùng.",
                 letter, fs, want, part.kind.label_vi()
-            ));
+            );
             return false;
         }
     }
     // Ghi thử thật (ESP FAT32 ghi được; DVD/ISO thì không).
     let probe = format!("{}:\\.qsu_probe_{}", letter, std::process::id());
+    let probe_dir = format!("{}:\\.qsu_probe_dir_{}", letter, std::process::id());
+    let deep_ok = std::fs::create_dir(&probe_dir).is_ok();
+    if deep_ok { let _ = std::fs::remove_dir(&probe_dir); }
     match std::fs::write(&probe, b"qsu") {
-        Ok(()) => {
+        Ok(()) if deep_ok => {
             let _ = std::fs::remove_file(&probe);
-            log.line(&format!(
+            vlog!(
                 "  xác minh ký tự {}: đúng phân vùng boot (đĩa {}, offset {}), {} ghi được — dùng ký tự này.",
                 letter, disk_number, part.offset, fs
-            ));
+            );
             true
         }
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            vlog!(
+                "  xác minh ký tự {}: đúng phân vùng, ghi file gốc được nhưng tạo thư mục con thất bại — hệ file ESP hỏng, không dùng.",
+                letter
+            );
+            false
+        }
         Err(e) => {
-            log.line(&format!(
+            vlog!(
                 "  xác minh ký tự {}: đúng phân vùng nhưng ghi thử thất bại ({}) — không dùng.",
                 letter, e
-            ));
+            );
             false
         }
     }
@@ -2203,6 +2227,18 @@ pub fn ensure_boot_letter(
                     remove_drive_letter(log, extra);
                 }
             }
+            return Ok(l);
+        }
+    }
+    // (v0.7.68) Liệt kê không thấy ký tự của ESP ẩn (log 15:12:
+    // diskpart thấy Volume 4 = F: SYSTEM, liệt kê báo chưa có) nên
+    // lượt trước gán L:, lượt sau lại gán M:, ký tự thừa chồng chất.
+    // Quét im lặng mọi ký tự: ký tự nào extent khớp đúng phân vùng
+    // + ghi thử đạt thì dùng lại, không gán thêm.
+    for l in 'D'..='Z' {
+        if reserved.contains(&l) || existing.contains(&l) { continue; }
+        if verify_boot_letter_v(log, disk_number, part, l, false) {
+            log.line(&format!("  dùng lại ký tự {}: đã gán sẵn cho phân vùng boot (quét extent khớp) — không gán thêm.", l));
             return Ok(l);
         }
     }
@@ -2269,15 +2305,21 @@ pub fn ensure_boot_letter(
 /// Log detail partition/volume để lần sau đọc rõ GUID/FS/mount.
 fn repair_boot_volume(log: &Arc<Logger>, disk_number: u32, part: &DiskPartition, ordinal: u32, letter: char, uefi: bool) -> bool {
     log.line(&format!(
-        "[Sửa ESP] Phân vùng #{} đĩa {} kind={} size={} offset={} ký tự {}: — online volume, xoá readonly/hidden{}...",
+        "[Sửa ESP] Phân vùng #{} đĩa {} kind={} size={} offset={} ký tự {}:{}...",
         part.number, disk_number, part.kind.label_vi(), sys::format_gb(part.size), part.offset, letter,
         if uefi { ", format lại FAT32 quick (BCD/bootmgfw chưa có)" } else { "" }
     ));
     let fmt = if uefi {
         "format quick fs=fat32 label=\"SYSTEM\"\r\n"
     } else { "" };
+    // (v0.7.68) KHÔNG online volume / attributes volume clear:
+    // diskpart từ chối hai lệnh đó trên ESP ("This command does
+    // not operate on OEM, ESP, or recovery partitions") và HỦY
+    // TOÀN BỘ script tại đó — format/assign phía sau không bao
+    // giờ chạy (log winpe-rescue-boot-20261230-1512). Script chỉ
+    // còn select + detail + format + assign.
     let script = format!(
-        "select disk {d}\r\nselect partition {o}\r\ndetail partition\r\ndetail volume\r\nonline volume\r\nattributes volume clear readonly\r\nattributes volume clear hidden\r\n{f}assign letter={l}\r\ndetail volume\r\nexit\r\n",
+        "select disk {d}\r\nselect partition {o}\r\ndetail partition\r\ndetail volume\r\n{f}assign letter={l}\r\ndetail volume\r\nexit\r\n",
         d = disk_number, o = ordinal, f = fmt, l = letter
     );
     log.line("  --- diskpart script sửa ESP (nguyên văn) ---");
@@ -2293,7 +2335,11 @@ fn repair_boot_volume(log: &Arc<Logger>, disk_number: u32, part: &DiskPartition,
                 if !t.is_empty() { log.line(&format!("  [diskpart ESP] {}", t)); }
             }
             std::thread::sleep(std::time::Duration::from_millis(800));
-            verify_boot_letter(log, disk_number, part, letter)
+            let formatted = !uefi || out.stdout.to_lowercase().contains("successfully formatted");
+            if uefi && !formatted {
+                log.line("[Sửa ESP] CẢNH BÁO: diskpart không báo format thành công — ESP chưa được format lại.");
+            }
+            formatted && verify_boot_letter(log, disk_number, part, letter)
         }
         Err(e) => { log.line(&format!("[Sửa ESP] diskpart không chạy được: {}", e)); false }
     }
@@ -2434,14 +2480,35 @@ fn copy_boot_file(log: &Arc<Logger>, src: &str, dst: &str) -> Result<(), String>
 /// trực tiếp fail (c0000061) thì toàn bộ qua SYSTEM.
 fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: char, uefi: bool) -> Result<(), String> {
     log.line("[Chốt boot] Đường 3/3 thủ công: chép file boot + tạo BCD bằng bcdedit (không cần bcdboot).");
+    let root = format!("{}:", boot_letter);
+    match manual_boot_fallback_root(log, windows_letter, boot_letter, &root, uefi) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // (v0.7.68) Ký tự ổ ESP ẩn trong PhoenixPE không tin
+            // được (device not ready dù probe gốc đạt): thử lại
+            // qua đường dẫn volume GUID, không qua ký tự ổ.
+            let mount = sys::wide(&format!("{}:\\", boot_letter));
+            let mut buf = vec![0u16; 1024];
+            let ok = unsafe { GetVolumeNameForVolumeMountPointW(mount.as_ptr(), buf.as_mut_ptr(), buf.len() as DWORD) };
+            if ok == 0 { return Err(e); }
+            let vol = sys::from_wide(&buf);
+            let guid_root = vol.trim_end_matches('\\').to_string();
+            log.line(&format!("[Chốt boot thủ công] Qua ký tự {}: fail ({}) — thử lại qua volume GUID {}.", boot_letter, e, guid_root));
+            manual_boot_fallback_root(log, windows_letter, boot_letter, &guid_root, uefi)
+                .map_err(|e2| format!("{} | qua volume GUID: {}", e, e2))
+        }
+    }
+}
+
+fn manual_boot_fallback_root(log: &Arc<Logger>, windows_letter: char, boot_letter: char, boot_root: &str, uefi: bool) -> Result<(), String> {
     let (store, loader_path) = if uefi {
         let src = format!("{}:\\Windows\\Boot\\EFI\\bootmgfw.efi", windows_letter);
-        copy_boot_file(log, &src, &format!("{}:\\EFI\\Microsoft\\Boot\\bootmgfw.efi", boot_letter))?;
-        copy_boot_file(log, &src, &format!("{}:\\EFI\\Boot\\bootx64.efi", boot_letter))?;
+        copy_boot_file(log, &src, &format!("{}\\EFI\\Microsoft\\Boot\\bootmgfw.efi", boot_root))?;
+        copy_boot_file(log, &src, &format!("{}\\EFI\\Boot\\bootx64.efi", boot_root))?;
         // Fonts/Resources nếu ảnh có (bootmgfw dùng khi hiện menu).
         for sub in ["Fonts", "Resources"] {
             let from = format!("{}:\\Windows\\Boot\\EFI\\{}", windows_letter, sub);
-            let to = format!("{}:\\EFI\\Microsoft\\Boot\\{}", boot_letter, sub);
+            let to = format!("{}\\EFI\\Microsoft\\Boot\\{}", boot_root, sub);
             if std::path::Path::new(&from).is_dir() {
                 let _ = std::fs::create_dir_all(&to);
                 if let Ok(rd) = std::fs::read_dir(&from) {
@@ -2453,11 +2520,11 @@ fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: ch
                 }
             }
         }
-        (format!("{}:\\EFI\\Microsoft\\Boot\\BCD", boot_letter), "\\Windows\\system32\\winload.efi")
+        (format!("{}\\EFI\\Microsoft\\Boot\\BCD", boot_root), "\\Windows\\system32\\winload.efi")
     } else {
         copy_boot_file(log, &format!("{}:\\Windows\\Boot\\PCAT\\bootmgr", windows_letter),
-                       &format!("{}:\\bootmgr", boot_letter))?;
-        (format!("{}:\\Boot\\BCD", boot_letter), "\\Windows\\system32\\winload.exe")
+                       &format!("{}\\bootmgr", boot_root))?;
+        (format!("{}\\Boot\\BCD", boot_root), "\\Windows\\system32\\winload.exe")
     };
     if std::path::Path::new(&store).exists() {
         let bak = format!("{}.qsu-bak-{}", store, crate::log::log_stamp());
@@ -2516,7 +2583,12 @@ fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: ch
     run(log, &["/store", &store, "/set", "{bootmgr}", "default", &guid])?;
     run(log, &["/store", &store, "/displayorder", &guid])?;
     run(log, &["/store", &store, "/timeout", "5"])?;
-    let missing = verify_boot_files(boot_letter, uefi);
+    let missing: Vec<String> = if uefi {
+        vec![format!("{}\\EFI\\Microsoft\\Boot\\bootmgfw.efi", boot_root),
+             format!("{}\\EFI\\Microsoft\\Boot\\BCD", boot_root)]
+    } else {
+        vec![format!("{}\\bootmgr", boot_root), format!("{}\\Boot\\BCD", boot_root)]
+    }.into_iter().filter(|p| !std::path::Path::new(p).exists()).collect();
     if !missing.is_empty() {
         return Err(format!("thủ công xong vẫn thiếu: {}", missing.join(", ")));
     }
