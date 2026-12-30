@@ -1720,3 +1720,21 @@ Mỗi phiên bản một dòng, theo `BUILD_NOTES.md` và các gói phát hành
 ## v0.7.66 — Sửa ESP không mount
 
 ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
+
+## Maintenance — lỗi đã gặp .53–.66 (để bảo trì sau này)
+
+| Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |
+|---|---|---|---|---|
+| .53 | DISM /Apply-Image chết 1314 sau format; preflight 2/5 chặn cài | Token launcher bị tước SeBackup/SeRestore/SeTakeOwnership, module nhúng kế thừa token xấu; preflight chặn cứng thêm ở f13065a là regression so bản .49/.52 chạy OK | .54 tự chữa launcher qua explorer; .59 bỏ chặn cứng, DISM chạy SYSTEM qua service tạm khi shell cũng bị tước | WinPE token 2/5: log probe SYSTEM 5/5, DISM bung 100% không chặn trước format |
+| .55/.56 | Mở launcher tự out, bấm không lên gì trong WinPE | Cắt NWG feature làm mất `image-decoder`, launcher panic load icon; bản mở lại báo sống trước UI rồi panic, bản gốc thoát theo | .57 khôi phục image-decoder cả 11 crate, báo sống sau khi dựng UI, panic hiện hộp thoại; launcher mở là hiện cửa sổ, tự chữa chuyển lúc bấm module | Bấm launcher trong WinPE hiện cửa sổ ngay; log không PANIC image-decoder |
+| .57 | Bấm module Cài Win 3 lần mới vào | Heal qua explorer xong launcher quay màn hình chính không nhận PID mới, cửa sổ module ẩn chờ timeout | .58 launcher giữ màn hình chờ, nhận nuôi PID bản mới, ghép nhúng ngay, chống bấm đúp | Một lần bấm module hiện nhúng trong launcher |
+| .59/.60 | Chọn C giữ D data thì bcdboot fail thiếu EFI; chọn nguyên ổ thì mất D | Cài theo phân vùng không tự tạo ESP/MSR/Recovery như Windows Setup | .61/.62 tự cắt từ chính C tạo EFI 260 + MSR 16 + Recovery 1024, D không đụng; Copy/Dán serial .60 | Layout MiniTool: C + Recovery + SYSTEM EFI + MSR + D; D nguyên vẹn |
+| .61 | Cứu boot tạo ESP xong bcdboot 1314, BCD template c0000061 | bcdboot cũng cần quyền triển khai như DISM, token shell bị tước | .62 bcdboot/bcdedit/reagentc/reg/DISM driver qua SYSTEM như DISM | Log `bcdboot chạy dưới SYSTEM`, BCD + bootmgfw kiểm chứng thật |
+| .62 | This PC hàng loạt SYSTEM G–U, cứu boot lâu/treo giữa chừng | Tiền kiểm không nhận ESP đã có (PowerShell Get-Disk không chạy trong PhoenixPE) nên gán thêm ký tự stale; timeout liệt kê + run_privileged 1800s không heartbeat | .63 nhận diện ESP bằng diskpart detail GUID, Dọn boot trùng, gỡ ký tự thừa, timeout cứng + heartbeat 5s, bỏ PowerShell fail-nhanh | Layout sạch dùng lại ESP sẵn có, không tạo thêm; cứu boot 10–30s có heartbeat |
+| .63/.64 | Chốt bcdboot đứng im; reboot Recovery 0xc000000f thiếu BCD | bcdboot SYSTEM chờ 120s×2, tiến trình con không kill thật, heartbeat chỉ vào log | .64 chốt boot 3 đường dưới ~60s: trực tiếp 15s / SYSTEM 20s kill thật / thủ công chép bootmgfw + bcdedit createstore; heartbeat UI 2s | Chốt boot xong ghi đường đạt, verify BCD/bootmgfw thật |
+| .64/.65 | ESP ký tự F:/J:/W:/K: device not ready os error 21 khi bcdboot/chép tay | Ký tự ESP xung đột DVD ISO/stale, volume không mount/ghi được thật dù probe gốc đạt | .65 xác minh extent+FAT32+ghi thử, bỏ bcdboot trực tiếp khi thiếu quyền; .66 online volume, xoá readonly/hidden, format lại FAT32 ESP trống trước chốt boot, fail thì sửa ESP thử lại 1 lần | Log detail partition/volume GUID/FS/mount; Cứu boot ghi BCD/bootmgfw, reboot vào Windows |
+| .63/.64 | Mở module load chậm, giao diện trắng | Đối chiếu diskpart/vol liệt kê ổ chặn UI lúc mở | .64 bỏ đối chiếu diskpart 20s + vol 5s/ổ, danh sách hiện ngay, quét nền có trạng thái, log [Thời gian mở] | Mở module hiện khung ngay, log thời gian mở đo thật |
+| .64/.65 | UI trống nhiều ở trên, log đáy phải cuộn, nhãn mục biến mất | Bố cục module WinPE không vừa 1024×768, Frame che nhãn 01/02/04 | .65 xoá tiêu đề Bộ công cụ Windows, 01+02 một hàng gọn, log cố định đáy tự cuộn dòng mới, nhãn 01–05 lên trên cùng | Mở module vừa màn hình không cuộn trang, log thấy dòng mới nhất |
+
+Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
+
