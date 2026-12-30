@@ -149,7 +149,7 @@ impl Default for Settings {
             catalogue_url: String::new(),
             locale: "vi-VN".to_string(),
             ui_language: "vi-VN".to_string(),
-            input_locale: "vi-VN".to_string(),
+            input_locale: "042a:0000042a".to_string(),
             timezone: "SE Asia Standard Time".to_string(),
             download_folder: "QSU-Downloads".to_string(),
             logs_folder: "QSU-Logs".to_string(),

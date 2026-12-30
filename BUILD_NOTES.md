@@ -2463,3 +2463,24 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
   sạch, test phán quyết H-Z gỡ/CDEBXY giữ. Chưa test WinPE thật
   — ca chốt Dọn boot trùng: kế hoạch H:-Z:, Copy serial đĩa ->
   Dán -> xác nhận, This PC sạch ký tự thừa, D nguyên vẹn.
+
+## v0.7.70 (2026-12-30) — TẮT CHECK UPDATE Ở OOBE
+- Anh gửi ảnh VM OOBE 'Checking for updates', hỏi vì sao + tắt sao.
+  Nguyên nhân: OOBE Win11 tự check ZDP khi có mạng trước first
+  logon; ProtectYourPC=3/HideOnlineAccountScreens không chặn;
+  AUOptions=2 chỉ đặt ở FirstLogonCommands nên quá muộn; engine
+  tự động tắt WU offline từ .42 nhưng module WinPE cài tay chưa
+  từng gọi cơ chế đó.
+- Sửa: qsu_common::wu dùng chung engine + module WinPE. Offline
+  trước boot đầu: NoAutoUpdate=1 (+AUOptions=2 khi ô 'Windows
+  Update hỏi trước khi tải' tick, mặc định) + vô hiệu
+  wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1. First logon
+  PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch
+  vụ Manual. Bỏ tick = tắt hẳn như .42.
+- Kiểm chứng: cargo test --workspace --no-run + build release.
+  Chưa test WinPE thật — ca chốt cài chọn C giữ D, OOBE không
+  dừng Checking for updates, vào desktop, log v0.7.70.
+- Bổ sung cùng .70: OOBE tối ưu toàn diện + vi-VN mặc định
+  (HideLocalAccountScreen, BypassNRO, ProtectYourPC=3,
+  bàn phím 042a:0000042a, tzutil SE Asia first logon cả CORE;
+  Tiny11 thiếu pack vi-VN thì UI vẫn en-US, ghi rõ giới hạn).

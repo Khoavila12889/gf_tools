@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.69)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.70)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,7 @@
 
 ---
 
-## Luồng đầy đủ v0.7.69 (2026-12-30)
+## Luồng đầy đủ v0.7.70 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -1721,7 +1721,24 @@ Mỗi phiên bản một dòng, theo `BUILD_NOTES.md` và các gói phát hành
 
 ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
 
-## Maintenance — lỗi đã gặp .53–.69 (để bảo trì sau này)
+## Luồng OOBE đã tối ưu v0.7.70
+
+Cài xong vào thẳng desktop, không dừng màn hình thiết lập:
+bỏ EULA (HideEULAPage), tài khoản Microsoft/online
+(HideOnlineAccountScreens + BypassNRO=1 offline), wifi
+(HideWirelessSetupInOOBE), tài khoản local
+(HideLocalAccountScreen, Admin tạo sẵn + AutoLogon 1 lần),
+privacy/diagnostics (ProtectYourPC=3), check update OOBE
+(NoAutoUpdate=1 + vô hiệu dịch vụ trước boot đầu; ô hỏi
+trước khi tải thì first logon chuyển AUOptions=2).
+Ngôn ngữ mặc định vi-VN (UILanguage/SystemLocale/UserLocale,
+bàn phím 042a:0000042a), múi giờ SE Asia Standard Time đặt
+ở specialize (standard) + first logon (cả CORE). Giới hạn:
+ISO Tiny11 thường thiếu gói ngôn ngữ vi-VN nên giao diện
+vẫn tiếng Anh; locale/format/bàn phím/múi giờ vẫn Việt Nam
+tối đa — muốn UI tiếng Việt cần ISO có language pack vi-VN.
+
+## Maintenance — lỗi đã gặp .53–.70 (để bảo trì sau này)
 
 | Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |
 |---|---|---|---|---|
@@ -1737,6 +1754,8 @@ ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online vol
 | .64/.65 | UI trống nhiều ở trên, log đáy phải cuộn, nhãn mục biến mất | Bố cục module WinPE không vừa 1024×768, Frame che nhãn 01/02/04 | .65 xoá tiêu đề Bộ công cụ Windows, 01+02 một hàng gọn, log cố định đáy tự cuộn dòng mới, nhãn 01–05 lên trên cùng | Mở module vừa màn hình không cuộn trang, log thấy dòng mới nhất |
 
 | .68 | Dọn boot trùng không gỡ hàng Local Disk H:–Z:; Copy serial chép serial volume C (E2F3-CCA0) nên xác nhận serial đĩa DP-... luôn sai | Kế hoạch chỉ lấy ký tự thứ 2+ của phân vùng giữ lại qua GetVolumePathNames (ESP ẩn không trả đủ); gỡ dùng DeleteVolumeMountPointA chuỗi không NUL; Copy ưu tiên pending_plan (FORMAT) hơn pending_cleanup | .69 quét mọi ký tự A–Z (GetLogicalDrives+QueryDosDevice+extent+FS+probe) phán quyết giữ C/D/E/B/X/Y gỡ hệ thống ẩn/stale; gỡ 4 đường DeleteVolumeMountPointW/mountvol/diskpart/DefineDosDevice + xác minh biến mất; ngữ cảnh Dọn trùng Copy serial ĐĨA DP-..., FORMAT giữ serial volume | Kế hoạch liệt kê H:–Z: kèm lý do; log gỡ từng ký tự OK/biến mất, This PC sạch; Copy serial đĩa → Dán → xác nhận khớp |
+
+| .69 | Máy mới lên OOBE dừng 'Checking for updates' dù ProtectYourPC=3, ô 'Windows Update hỏi trước khi tải' đã tick | OOBE Win11 tự check ZDP khi có mạng trước first logon; AUOptions=2 chỉ đặt ở FirstLogonCommands nên quá muộn; engine tự động tắt WU offline từ .42 nhưng module WinPE cài tay chưa từng gọi | .70 cơ chế dùng chung qsu_common::wu cho cả engine + module WinPE: offline NoAutoUpdate=1 (+AUOptions=2 khi tick hỏi trước) + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1 trước boot đầu; first logon PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch vụ Manual; bỏ tick = tắt hẳn | Cài chọn C giữ D: log '[Cơ chế] Windows Update (v0.7.70)', OOBE không dừng Checking for updates, vào desktop; PostInstall.log ghi AUOptions=2 |
 
 Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
 ## v0.7.67 — Repo tham khảo GitHub + cải thiện đã lấy

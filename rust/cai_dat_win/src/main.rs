@@ -1816,6 +1816,14 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
+    // v0.7.70 OOBE tối ưu: mặc định vi-VN + múi giờ SE Asia ngay
+    // first logon (CORE không có pha specialize nên TimeZone chỉ
+    // đặt được ở đây). UI tiếng Việt chỉ hiện khi ISO có gói ngôn
+    // ngữ vi-VN; Tiny11 thường thiếu pack thì UI vẫn en-US nhưng
+    // locale/format/bàn phím/múi giờ vẫn Việt Nam tối đa.
+    let locale_command = |order: u32| format!(
+        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'; Set-Culture vi-VN; Set-WinUserLanguageList -LanguageList vi-VN,en-US -Force; Set-WinUILanguageOverride -Language vi-VN; Set-WinHomeLocation -GeoId 251\"</CommandLine>\n          <Description>Mặc định tiếng Việt vi-VN, múi giờ SE Asia</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
+    );
     // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
     // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
     // CHỈ chứa đúng lệnh hậu cài (Order 1) — hai lệnh dọn cờ mật
@@ -1824,14 +1832,16 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
     // CORE không bao giờ tự cài ứng dụng (thực địa 2026-12-02).
     let fl_block = if core_profile {
         format!(
-            "      <FirstLogonCommands>\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>1</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            "      <FirstLogonCommands>\n{locale}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>2</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
             post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            locale = locale_command(1),
         )
     } else {
         format!(
-            "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            "      <FirstLogonCommands>\n{flc}\n{locale}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>4</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
             flc = fl_commands,
             post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            locale = locale_command(3),
         )
     };
     // Pha specialize của hồ sơ standard. Hồ sơ CORE: vắng hẳn —
@@ -1876,6 +1886,7 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>

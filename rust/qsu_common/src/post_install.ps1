@@ -118,15 +118,21 @@ function Install-App($App) {
     Write-SetupLog "$($App.Id): installed, exit code $code"
 }
 function Set-UpdateNotification {
+    # v0.7.70: offline trong WinPE da dat NoAutoUpdate=1 + AUOptions=2 +
+    # vo hieu dich vu de OOBE khong tu 'Checking for updates'. Den first
+    # logon thi go NoAutoUpdate, giu AUOptions=2 (hoi truoc khi tai) va
+    # khoi phuc dich vu ve Manual.
     $path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
     if(!(Test-Path -LiteralPath $path)){New-Item -Path $path -Force | Out-Null}
     $policy=Get-ItemProperty -LiteralPath $path
-    if($policy.NoAutoUpdate -eq 1 -or $null -ne $policy.AUOptions) {
-        Write-SetupLog 'Windows Update already configured. Existing policy preserved.'
-        return
+    if($null -ne $policy.NoAutoUpdate){
+        Remove-ItemProperty -LiteralPath $path -Name NoAutoUpdate -ErrorAction Stop
     }
-    New-ItemProperty -LiteralPath $path -Name AUOptions -Value 2 -PropertyType DWord -ErrorAction Stop | Out-Null
-    Write-SetupLog 'Windows Update: requested notification before download (AUOptions=2).'
+    New-ItemProperty -LiteralPath $path -Name AUOptions -Value 2 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+    foreach($svc in 'wuauserv','UsoSvc','WaaSMedicSvc'){
+        try { Set-Service -Name $svc -StartupType Manual -ErrorAction Stop } catch {}
+    }
+    Write-SetupLog 'Windows Update: OOBE check was blocked offline; now AUOptions=2 (notify before download), services restored to Manual.'
 }
 
 function Install-PeTailscale {
@@ -260,7 +266,7 @@ function Invoke-PostInstall {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
         # Dong dau phien ban o dau log (chuoi nay phai khop qsu_common::VERSION trong rust/qsu_common/src/lib.rs)
-        Write-SetupLog 'QSU Utility Rebuild v0.7.56 - PostInstall'
+        Write-SetupLog 'QSU Utility Rebuild v0.7.70 - PostInstall'
         Write-SetupLog ('Starting automatic application setup: '+((Get-AppCatalogue | ForEach-Object {$_.Id}) -join ', '))
         Invoke-DesktopOptions
         # FirstLogonCommands is elevated. Retry under this same admin account,
