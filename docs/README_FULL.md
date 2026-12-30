@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.66)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.67)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,7 @@
 
 ---
 
-## Luồng đầy đủ v0.7.66 (2026-12-30)
+## Luồng đầy đủ v0.7.67 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -1737,4 +1737,33 @@ ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online vol
 | .64/.65 | UI trống nhiều ở trên, log đáy phải cuộn, nhãn mục biến mất | Bố cục module WinPE không vừa 1024×768, Frame che nhãn 01/02/04 | .65 xoá tiêu đề Bộ công cụ Windows, 01+02 một hàng gọn, log cố định đáy tự cuộn dòng mới, nhãn 01–05 lên trên cùng | Mở module vừa màn hình không cuộn trang, log thấy dòng mới nhất |
 
 Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
+## v0.7.67 — Repo tham khảo GitHub + cải thiện đã lấy
+
+Khảo sát 2026-12-30 (chỉ đọc README/source công khai, không chép code,
+không chạy code ngoài):
+
+| Repo | Giấy phép | Ý tưởng lấy được | Áp vào QSU |
+|---|---|---|---|
+| ChrisTitusTech/winutil | MIT | Preset Minimal/Standard/Advanced đọc trước được, restore point trước tweak sâu, nhãn CAUTION | Đã có profile 4GB/HDD + undo; preset đọc-trước ghi đề xuất |
+| memstechtips/Winhance | PolyForm Shield 1.0.0 (dùng/servicing được, cấm fork cạnh tranh) | Optimize có giá trị khuyến nghị + rollback, WIMUtil/unattend | Đã tích hợp tải chính chủ pin SHA-256 từ trước; không chép code |
+| memstechtips/UnattendedWinstall | MIT | Answer file debloat ngay lúc Setup, mô tả từng tweak trong XML | Đề xuất: chú thích từng tweak trong unattend QSU |
+| ntdevlabs/tiny11builder | Không ghi phép rõ trong README khảo sát | DISM-only, /compact qua unattend, recovery compression, ResetBase | /compact cho ổ nhỏ ghi đề xuất chưa áp (HDD chậm hơn); không chép |
+| farag2/Sophia-Script-for-Windows | MIT | 150+ tweak qua API chính thức, mỗi tweak có hàm khôi phục mặc định | Chuẩn undo đã áp cho profile 4GB/HDD |
+| Atlas-OS/Atlas | GPL-3.0 | Playbook text minh bạch, không phát hành ISO sửa, hash binary công khai | Nguyên tắc minh bạch log/hash đã áp; tweak sâu không áp |
+| Chuyu-Team/Dism++ | Freeware, repo dịch/rule MIT, core không mở | GUI DISM/CBS: apply/mount image, boot repair theo loại bảng phân vùng, cleanup WinSxS | Ý tưởng boot-repair theo GPT/MBR đã có; .67 lấy log DISM bền |
+| wataru-c/mysysprep | MIT | DISM apply /verify, mountvol u: /s + bcdboot, capture /checkintegrity | mountvol dự phòng đã có; /verify chậm ghi đề xuất tuỳ chọn |
+| schneegans.de unattend generator | Dịch vụ web, không repo | Chọn đĩa đích theo tiêu chí khớp duy nhất, UTF-8 không BOM, cảnh báo Panther cache mật khẩu | Tiêu chí đĩa duy nhất ~ serial QSU đã chặt hơn; ghi cảnh báo Panther |
+
+**Đã áp .67 (chắc chắn, an toàn):** DISM /Apply-Image kèm
+`/LogPath:<QSU-Logs>/dism-apply.log` ở cả module WinPE lẫn engine
+(log DISM không còn mất trên ramdisk X: khi reboot), log dung lượng
+file ảnh trước bung và thời gian + MB/s sau bung để đối chiếu tốc độ
+thật từng máy/ISO. ScratchDir trên ổ đích đã có từ .49 giữ nguyên.
+
+**Đề xuất chưa áp (rủi ro, chờ anh chốt):** /Verify hoặc
+/CheckIntegrity khi apply (chậm hơn, bắt ảnh hỏng sớm); /Compact
+CompactOS cho phân vùng đích nhỏ trên SSD (tiết kiệm ~2GB, HDD chậm);
+preset tweak đọc-trước kiểu winutil; chú thích từng tweak trong
+unattend; StartComponentCleanup/ResetBase offline sau apply (chậm,
+không gỡ update được nữa).
 

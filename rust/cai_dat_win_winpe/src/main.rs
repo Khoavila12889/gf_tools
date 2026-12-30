@@ -2161,6 +2161,14 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         if let Some(d) = &scratch {
             args.push(format!("/ScratchDir:{}", d));
         }
+        // (v0.7.67, tham khảo DISM++/mysysprep) Log DISM ghi bền
+        // cạnh log QSU thay vì ramdisk X: mất khi reboot; đo thời
+        // gian + dung lượng ảnh để đối chiếu tốc độ bung.
+        let dism_log = log.path().with_file_name("dism-apply.log");
+        args.push(format!("/LogPath:{}", dism_log.display()));
+        let image_bytes = std::fs::metadata(&plan.image_path).map(|m| m.len()).unwrap_or(0);
+        log.line(&format!("[DISM] Ảnh {} ({:.2} GB), log DISM: {}", plan.image_path.display(), image_bytes as f64 / 1e9, dism_log.display()));
+        let apply_t0 = std::time::Instant::now();
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         log.line(&format!("$ {} {}", dism, arg_refs.join(" ")));
         set_progress(&shared, &sender, 10, "Đang apply image (DISM)...");
@@ -2181,7 +2189,7 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             }
         });
         match apply_res {
-            Ok(Some(0)) => log.line("Apply-Image hoàn tất."),
+            Ok(Some(0)) => log.line(&format!("Apply-Image hoàn tất sau {:.0}s ({:.1} MB/s theo dung lượng file ảnh).", apply_t0.elapsed().as_secs_f32(), if apply_t0.elapsed().as_secs_f32() > 0.0 { image_bytes as f64 / 1e6 / apply_t0.elapsed().as_secs_f32() as f64 } else { 0.0 })),
             other => {
                 done(
                     &shared,

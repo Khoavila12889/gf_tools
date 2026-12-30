@@ -2412,3 +2412,11 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
   bổ sung, không tạo trùng; finalize chép WinRE + reagentc
   qua SYSTEM (Core bỏ WinRE). Một lần bấm cài tự lo layout
   + quyền, log [Bước layout]/[Bước WinRE] từng bước.
+## v0.7.67 (2026-12-30) — REPO THAM KHẢO + LOG DISM BỀN
+- Khảo sát GitHub: winutil (MIT), Winhance (PolyForm Shield),
+  UnattendedWinstall (MIT), tiny11builder, Sophia Script (MIT),
+  Atlas (GPL-3.0), Dism++, mysysprep (MIT), schneegans unattend.
+  Bảng repo/ý tưởng/giấy phép trong README.
+- Áp chắc chắn: DISM /LogPath bền cạnh log QSU + đo thời gian/
+  MB/s bung ảnh, cả module WinPE lẫn engine.
+- Chưa áp: /Verify, /Compact ổ nhỏ, preset đọc-trước, ResetBase.

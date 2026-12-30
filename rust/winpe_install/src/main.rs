@@ -715,6 +715,14 @@ fn run(ui: &ProgressUi) -> i32 {
         scratch_arg = format!("/ScratchDir:{}", d);
         args.push(&scratch_arg);
     }
+    // (v0.7.67) Như module WinPE: log DISM bền cạnh log QSU +
+    // đo thời gian/tốc độ bung ảnh.
+    let dism_log = log.path().with_file_name("dism-apply.log");
+    let dism_log_arg = format!("/LogPath:{}", dism_log.display());
+    args.push(&dism_log_arg);
+    let image_bytes = std::fs::metadata(&image_path).map(|m| m.len()).unwrap_or(0);
+    log.line(&format!("[DISM] Ảnh {} ({:.2} GB), log DISM: {}", image_path.display(), image_bytes as f64 / 1e9, dism_log.display()));
+    let apply_t0 = std::time::Instant::now();
     log.line(&format!("$ {} {}", dism, args.join(" ")));
     ui.set_phase(
         &format!("Đang bung ảnh: {}", cfg.image_name),
@@ -757,7 +765,7 @@ fn run(ui: &ProgressUi) -> i32 {
         }
     });
     match apply_res {
-        Ok(Some(0)) => log.line("Apply-Image hoàn tất."),
+        Ok(Some(0)) => log.line(&format!("Apply-Image hoàn tất sau {:.0}s ({:.1} MB/s theo dung lượng file ảnh).", apply_t0.elapsed().as_secs_f32(), if apply_t0.elapsed().as_secs_f32() > 0.0 { image_bytes as f64 / 1e6 / apply_t0.elapsed().as_secs_f32() as f64 } else { 0.0 })),
         other => {
             log.line(&format!("LỖI: Apply-Image thất bại. {} Tiến độ cuối: {}", sys::dism_apply_error(other), last_pct));
             return 8;
