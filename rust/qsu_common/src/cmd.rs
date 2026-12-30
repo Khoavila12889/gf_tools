@@ -149,8 +149,32 @@ pub fn run_logged_timeout(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> std::io::Result<CmdOut> {
-    log.line(&format!("$ {} {}", program, args.join(" ")));
-    match run_capture_timeout(program, args, timeout) {
+    log.line(&format!("$ {} {} (timeout {}s)", program, args.join(" "), timeout.as_secs()));
+    // (v0.7.63) Heartbeat mỗi 5s khi chờ lệnh — UI/log luôn thấy
+    // đang chờ bước nào, không đứng im giữa chừng.
+    let hb_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hb = {
+        let done = hb_done.clone();
+        let log2 = log.clone();
+        let prog = program.to_string();
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                if !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    log2.line(&format!(
+                        "[Heartbeat] Đang chờ {}… đã {:.0}s",
+                        prog,
+                        t0.elapsed().as_secs_f32()
+                    ));
+                }
+            }
+        })
+    };
+    let result = run_capture_timeout(program, args, timeout);
+    hb_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = hb.join();
+    match result {
         Ok(out) => {
             log_cmd_out(log, &out);
             Ok(out)
@@ -180,6 +204,7 @@ pub fn run_streaming_progress<F: FnMut(&str)>(
     use std::io::Read;
     let mut child: Child = base_cmd(program)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -240,6 +265,80 @@ pub fn run_streaming_progress<F: FnMut(&str)>(
         }
     }
     Ok(status.code())
+}
+
+
+/// (v0.7.64) Như run_streaming_progress nhưng timeout cứng + kill
+/// thật tiến trình con. Service SYSTEM dùng đường này: bcdboot
+/// treo trong session 0 không còn giữ service/UI vô hạn.
+pub fn run_streaming_progress_timeout<F: FnMut(&str)>(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    mut on_segment: F,
+) -> std::io::Result<Option<i32>> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    let mut child: Child = base_cmd(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(mut out) = child.stdout.take() {
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            let mut pending: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&chunk[..n]);
+                        let mut start = 0usize;
+                        let mut i = 0usize;
+                        while i < pending.len() {
+                            if pending[i] == b'\r' || pending[i] == b'\n' {
+                                let _ = tx2.send(String::from_utf8_lossy(&pending[start..i]).into_owned());
+                                if pending[i] == b'\r' && i + 1 < pending.len() && pending[i + 1] == b'\n' { i += 1; }
+                                i += 1; start = i;
+                            } else { i += 1; }
+                        }
+                        pending.drain(..start);
+                    }
+                }
+            }
+            if !pending.is_empty() { let _ = tx2.send(String::from_utf8_lossy(&pending).into_owned()); }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(err);
+            for line in reader.lines() {
+                match line { Ok(l) => { let _ = tx.send(l); } Err(_) => break }
+            }
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        while let Ok(seg) = rx.try_recv() { on_segment(&seg); }
+        match child.try_wait()? {
+            Some(st) => {
+                while let Ok(seg) = rx.try_recv() { on_segment(&seg); }
+                return Ok(st.code());
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                        format!("{} không kết thúc trong {} giây — đã kill tiến trình con", program, timeout.as_secs())));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Chạy lệnh dài (DISM apply-image, pnputil export...) và chuyển từng dòng

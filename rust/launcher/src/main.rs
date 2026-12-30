@@ -226,6 +226,9 @@ struct Dashboard {
     _labels: Vec<nwg::Label>,
     _icons: Vec<icons::ButtonIcon>,
     session: RefCell<Option<host::Session>>,
+    // (v0.7.55) Trạng thái busy lần tick trước: -1 chưa rõ, 0 rảnh,
+    // 1 bận — tránh đọc back.text() (cấp phát String) mỗi 150ms.
+    last_busy: std::cell::Cell<i8>,
 }
 
 impl Dashboard {
@@ -237,9 +240,15 @@ impl Dashboard {
             Ok(session) => {
                 self.session.replace(Some(session));
                 self.home.set_visible(false);
+                self.last_busy.set(-1);
                 self.back.set_text("Đang mở…");
-                self.title
-                    .set_text(&format!("Đang mở {}…", MODULES[index].label));
+                // (v0.7.58) Màn hình chờ rõ ràng trong lúc module
+                // tự chữa token qua shell — một lần bấm, không
+                // bấm lại; nút quay lại khoá tới khi module hiện.
+                self.title.set_text(&format!(
+                    "Đang mở {}…",
+                    MODULES[index].label
+                ));
                 self.back.set_enabled(false);
                 self.back.set_visible(true);
                 self.viewport.set_visible(true);
@@ -256,14 +265,16 @@ impl Dashboard {
         };
         let Some(s) = slot.as_mut() else { return };
         let i = s.index;
-        match s.child.try_wait() {
-            Ok(None) => {
+        match s.poll() {
+            host::Poll::Running => {
                 if s.view.is_null() && s.attach(self.viewport.handle.hwnd().unwrap()) {
                     self.title.set_text("Bộ công cụ Windows");
+                    self.last_busy.set(-1);
                 }
                 if !s.view.is_null() {
                     let busy = unsafe { GetPropW(s.view, wide(ui::READY).as_ptr()) as usize == 2 };
-                    if self.back.enabled() == busy || self.back.text() == "Đang mở…" {
+                    if self.last_busy.get() != busy as i8 {
+                        self.last_busy.set(busy as i8);
                         self.back.set_enabled(!busy);
                         self.back.set_text(if busy {
                             "Đang xử lý…"
@@ -273,7 +284,7 @@ impl Dashboard {
                     }
                 }
             }
-            result => {
+            host::Poll::Exited(success) => {
                 let finished = slot.take();
                 drop(slot);
                 drop(finished);
@@ -285,7 +296,7 @@ impl Dashboard {
                 if let Some((_, btn)) = self.buttons.iter().find(|(n, _)| *n == i) {
                     btn.set_focus();
                 }
-                if !matches!(result, Ok(Some(status)) if status.success()) {
+                if !success {
                     ui::error_box("Công cụ đã dừng", "Xem UtilityRebuild.log để kiểm tra lỗi.");
                 }
             }
@@ -463,6 +474,7 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
         _labels: labels,
         _icons: icons,
         session: RefCell::new(None),
+        last_busy: std::cell::Cell::new(-1),
     });
     let s = state.clone();
     nwg::full_bind_event_handler(&window.handle, move |evt, _, handle| {
@@ -518,12 +530,50 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
 }
 
 fn main() {
-    if !qsu_common::sys::running_in_winpe() && !qsu_common::sys::is_admin() {
-        qsu_common::sys::relaunch_as_admin();
-        return;
-    }
     qsu_common::log::unified_init("UtilityRebuild");
-    nwg::init().expect("Không khởi tạo được native-windows-gui");
-    let (_window, _state) = build_ui();
-    nwg::dispatch_thread_events();
+    // (v0.7.57) Panic lúc khởi động phải HIỆN hộp thoại lỗi rõ,
+    // không out trắng: log thật .56 là panic "Loading icons from
+    // memory require the image-decoder feature" — GUI subsystem
+    // không console nên anh chỉ thấy bấm không lên gì.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC launcher: {}", info);
+        qsu_common::log::unified_line(&msg);
+        unsafe {
+            MessageBoxW(
+                ptr::null_mut(),
+                wide(&format!(
+                    "Launcher gặp lỗi và phải đóng.\n\n{}\n\nChi tiết trong UtilityRebuild.log cạnh file chương trình.",
+                    info
+                ))
+                .as_ptr(),
+                wide("Utility Rebuild — lỗi khởi động").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
+    if !qsu_common::sys::running_in_winpe() && !qsu_common::sys::is_admin() {
+        // Nâng quyền thất bại/bị huỷ UAC thì CHẠY TIẾP hiện cửa
+        // sổ, không thoát trắng.
+        if qsu_common::sys::relaunch_as_admin() {
+            return;
+        }
+        qsu_common::log::unified_line(
+            "launcher: nâng quyền admin thất bại/bị huỷ — chạy tiếp hiện giao diện",
+        );
+    }
+    // (v0.7.57) LOGIC MỚI: launcher mở là HIỆN CỬA SỔ NGAY —
+    // tuyệt đối không tự chữa token/tự thoát/mở lại ở khởi động
+    // launcher (.54-.56 làm vậy, thực địa bấm không lên cửa sổ).
+    // Tự chữa token chuyển sang module Cài Win WinPE lúc người
+    // dùng bấm mở module đó — nơi thật sự cần quyền DISM.
+    let result = std::panic::catch_unwind(|| {
+        nwg::init().expect("Không khởi tạo được native-windows-gui");
+        let (_window, _state) = build_ui();
+        nwg::dispatch_thread_events();
+    });
+    if result.is_err() {
+        qsu_common::log::unified_line(
+            "launcher: đã hiện hộp thoại lỗi khởi động, đóng chương trình",
+        );
+    }
 }

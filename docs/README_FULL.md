@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.13)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.64)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,50 @@
 
 ---
 
-## 1. Tổng quan
+## Luồng đầy đủ v0.7.64 (2026-12-30)
+
+**Launcher một cửa sổ:** mở `UtilityRebuild.exe` là hiện cửa sổ ngay,
+không tự chữa/tự thoát lúc mở. Bấm công cụ thì module nhúng trong cùng
+cửa sổ (một lần bấm là vào, có màn hình chờ + heartbeat); quay lại bằng
+nút Tất cả công cụ. Gói tối ưu từ .55: 11 EXE ~7MB, zip ~4MB
+(opt-level s + LTO + strip, NWG chỉ feature thật dùng + image-decoder).
+
+**Cài Windows trong WinPE (luồng chuẩn, một lần bấm):**
+1. Mở module: khung giao diện + danh sách ổ hiện ngay, quét đĩa vật lý
+   chạy nền có trạng thái (log `[Thời gian mở]`); không đối chiếu
+   diskpart/vol thừa lúc mở.
+2. Chọn nguồn ISO/WIM/ESD/SWM → Nạp nguồn → chọn phiên bản.
+3. Chọn đích:
+   - **Phân vùng C:** (giữ D data): format NTFS phân vùng đích; thiếu
+     EFI/MSR/Recovery thì tự cắt từ chính C tạo đủ EFI 260MB FAT32 +
+     MSR 16MB + Recovery 1024MB như Windows Setup, D không đụng.
+   - **Toàn bộ ổ đĩa:** xoá & chia lại từ đầu (GPT: EFI/MSR/Recovery/
+     Windows; MBR: System/Windows/Recovery) — mất mọi phân vùng trên
+     đĩa đó, gồm D nếu cùng đĩa.
+4. Xác nhận serial: nút **Copy serial → Dán** (hoặc Ctrl+V), không gõ
+   tay; sai serial vẫn chặn.
+5. Quyền triển khai: token đủ thì DISM/bcdboot trực tiếp; token bị
+   tước (WinPE mod 2/5) thì DISM + lệnh triển khai chạy dưới SYSTEM
+   qua service tạm tự xoá. Không chặn cứng preflight.
+6. Bung DISM → chốt boot 3 đường dưới ~60s: bcdboot trực tiếp 15s →
+   bcdboot SYSTEM 20s (kill thật) → thủ công chép bootmgfw/bootx64 +
+   `bcdedit /createstore` tạo BCD/osloader. Kiểm chứng BCD + bootmgfw
+   thật, heartbeat UI mỗi 2s kèm giây chờ, không đứng im.
+7. WinRE vào Recovery (trừ Tiny11 Core), unattend/tự thiết lập,
+   khởi động lại vào Windows mới.
+
+**Cứu boot EFI / Dọn boot trùng:** chỉ cho ca cũ/lỗi giữa chừng
+(Windows đã bung mà thiếu BCD/ESP, ký tự ổ thừa) — luồng cài mới
+không cần bấm hai nút này. Idempotent: dùng lại ESP sẵn có, không
+tạo phân vùng trùng, không đụng D data/ổ công cụ.
+
+**Ca test WinPE chốt:** VM/máy thật, chọn C giữ D, cài từ đầu →
+DISM 100% → chốt boot ghi đường đạt → reboot vào Windows, D nguyên.
+Log: `QSU-Logs\winpe-manual-*.log`, `winpe-rescue-boot-*.log`.
+
+---
+
+## 1. Tổng quan (lịch sử v0.7.13, giữ để đối chiếu)
 
 ### 1.1. Mục đích dự án
 

@@ -2076,3 +2076,311 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
 - Máy chủ Flask/SQLite tại relay/, có cấu hình Docker Compose và HTTPS. Dùng Telegram Bot API và Zalo Bot Platform với đích được đặt trên server. Giữ nhập thủ công cho hạ tầng cũ.
 - Gửi trạng thái theo giai đoạn qua /notify-once. QR không sao chép Telegram.json vào staging. Cài đè không theo dõi kết quả của setup.exe sau khi bàn giao.
 - Kiểm thử bằng máy chủ cục bộ với bot giả lập và giải mã ảnh QR của wizard. Chưa chạy bot thật, Docker công khai hay cài máy thật.
+
+## v0.7.54 (2026-12-30) — Tự chữa token DISM ở launcher, giữ preflight
+
+- Audit f13065a: preflight check_dism_rights trước format đúng (phủ vắng
+  mặt/bị tước/bật thất bại, kết quả không còn bị bỏ qua, cả module WinPE
+  lẫn engine), nhưng bản đó gỡ hẳn tự chữa qua Explorer của .52 nên ca
+  token thiếu quyền chỉ dừng trước format chứ không cài được.
+- .54 khôi phục tự chữa, chuyển lên launcher (trước UI) để module nhúng
+  một cửa sổ kế thừa token shell sạch; module độc lập (không hosted) tự
+  chữa như .52 nhưng kích hoạt khi bất kỳ quyền nào không bật được.
+  Tem chống lặp 120s giữ nguyên; mở lại fail/vẫn thiếu quyền thì
+  preflight dừng trước format.
+- Kiểm chứng: cargo build --release launcher + cai_dat_win_winpe sạch,
+  cargo test --no-run qsu_common + tuy_chinh_windows biên dịch đạt,
+  EXE PE32+ x86-64, chuỗi 0.7.54 trong launcher. Chưa test WinPE thật:
+  ca chốt mở qua launcher trong WinPE Anhdv, DISM bung 100%.
+
+## v0.7.55 (2026-12-30) — TỐI ƯU DUNG LƯỢNG/KHỞI ĐỘNG + TEM TỰ CHỮA KHÔNG CHẶN TEST LIÊN TIẾP
+
+- **Bằng chứng thực địa .53 (VM w11, 30/12 12:52):** preflight dừng
+  đúng trước format, DISM 2/5 quyền (thiếu SeBackup/SeRestore/
+  SeTakeOwnership). .54 tự chữa ở launcher phủ đúng ca này; .55 bổ
+  sung: tem chống lặp theo từng exe, bản mở lại vẫn thiếu quyền thì
+  xoá tem ngay (lần mở tay sau, kể cả test liên tiếp trong 120s,
+  được thử tự chữa lại — không lặp vô hạn vì bản đã mở lại chạy
+  tiếp tới UI trong phiên đó), mở lại thất bại cũng xoá tem; đặt
+  QSU_HEAL_TRIED để preflight ghi rõ "Đã thử tự chữa bằng cách mở
+  lại qua explorer.exe (token của shell) mà vẫn thiếu quyền".
+- **Tối ưu đo được:** thêm [profile.release] opt-level="s" +
+  lto="fat" + codegen-units=1 + strip="symbols" (panic giữ unwind);
+  native-windows-gui bỏ default-features="all", chỉ giữ 9 feature
+  control thật dùng (file-dialog/progress-bar/notice/list-view/
+  tabs/listbox/combobox/frame/textbox) — hết plotters/stretch/libm.
+  Số đo trước/sau: tổng 11 EXE 32.862.995 -> 6.954.496 byte
+  (-79%); launcher 2.939.932 -> 568.832; CaiDatWinWinPE
+  3.195.558 -> 927.232; zip gói 12.679.498 (.52) -> 3.983.538
+  byte (-69%, đã gồm Tailscale đóng sẵn 1,4 MB). Dependency duy
+  nhất trong cây workspace 33 -> 27. Build release toàn workspace
+  38,7s (baseline, cache ấm một phần) -> 53-60s (LTO) — đánh đổi
+  thời gian build lấy dung lượng/khởi động.
+- **Idle/I/O:** heartbeat module WinPE chỉ ghi khi số liệu đổi hoặc
+  mỗi 60s (trước: ghi+flush mỗi 2s = 1.800 dòng/giờ idle, nay tối
+  đa 60 dòng/giờ khi đứng yên; chẩn đoán treo giữ nguyên). Tick
+  launcher 150ms không còn đọc back.text() cấp phát String, cache
+  trạng thái busy. Log flush từng dòng giữ nguyên (an toàn treo).
+- **Kiểm chứng:** build release toàn workspace sạch, cargo test
+  --workspace --no-run biên dịch đạt; drop_v0.7.55 15 file layout
+  như .52, zip testzip OK + MD5 từng entry khớp drop; EXE PE32+
+  x86-64; chuỗi 0.7.55/QSU_HEAL_TRIED/thông báo tự chữa có trong
+  binary. **Chưa test WinPE thật** — ca chốt: chép gói .55 vào VM
+  w11, mở qua launcher trong WinPE Anhdv, DISM bung 100%; nếu vẫn
+  2/5 kèm dòng đã thử tự chữa thì gửi UtilityRebuild.log +
+  winpe-manual-*.log.
+
+## v0.7.56 (2026-12-30) — SỬA "MỞ LAUNCHER TỰ OUT" (.55)
+
+- **Thực địa:** anh báo mở UtilityRebuild.exe v0.7.55 tự out, không
+  chạy. Gốc: tự chữa token .54/.55 thoát tiến trình gốc ngay khi
+  ShellExecuteW(explorer.exe) trả >32 — mã đó chỉ nói explorer
+  nhận lệnh, shell WinPE mod có thể không sinh tiến trình mới,
+  không còn cửa sổ nào. Ngoài WinPE tự chữa đã bị chặn bởi
+  running_in_winpe (MiniNT), NWG feature trim chỉ bỏ control
+  không dùng (type thiếu feature sẽ lỗi biên dịch, build sạch).
+- **Sửa:** bản gốc chờ tối đa 10s file báo sống
+  qsu_shell_relaunch_<exe>.alive của bản mở lại; xác nhận sống
+  mới thoát (một cửa sổ), hết giờ/mở lại fail thì bản gốc CHẠY
+  TIẾP hiện UI, xoá tem, QSU_HEAL_TRIED=1, log dòng "heal:" từng
+  nhánh. Bản mở lại báo sống + chạy tiếp UI dù quyền đủ/thiếu.
+  Quyết định tách thuần heal_decision + unit test (ngoài WinPE
+  không bao giờ tự chữa). Launcher: nâng quyền admin fail/huỷ
+  UAC vẫn hiện cửa sổ; panic hook ghi UtilityRebuild.log.
+- **Kiểm chứng:** cargo test -p qsu_common --no-run biên dịch đạt,
+  build release toàn workspace sạch, EXE PE32+ x86-64, chuỗi
+  0.7.56/PANIC launcher trong binary, zip testzip + MD5 entry
+  khớp drop. Chưa test WinPE/Windows thật — ca chốt: mở launcher
+  phải hiện cửa sổ cả hai môi trường.
+
+## v0.7.57 (2026-12-30) — SỬA GỐC "BẤM LAUNCHER KHÔNG LÊN GÌ" (.55/.56)
+
+- **Log thật .56 (VM w11 WinPE, E:\UtilityRebuild-v0.7.56):**
+  privilege SeBackup/SeRestore/SeTakeOwnership có sẵn nhưng bật
+  thất bại (AdjustTokenPrivileges ok=1 lỗi 1300), DISM 2/5; heal
+  mở lại qua explorer, bản mới báo sống, rồi PANIC launcher
+  "not implemented: Loading icons from memory require the
+  image-decoder feature"; bản gốc thoát theo. Lặp mỗi lần mở.
+  Kết luận: feature trim .55 LÀ thủ phạm — NWG chỉ có đúng một
+  stub unimplemented! là image-decoder (icon/bitmap from_bin),
+  các feature còn lại thiếu là lỗi biên dịch. .56 chẩn đoán sai
+  ở điểm này ("NWG trim không phải thủ phạm").
+- **Sửa:** khôi phục "image-decoder" cho cả 11 crate dùng NWG
+  (mọi module đều load qsu.ico qua qsu_common::ui, launcher còn
+  Bitmap::from_bin cho icon nút). Kiểm chứng binary: chuỗi
+  "image-decoder" biến mất khỏi cả 11 EXE (stub đã compile-out),
+  launcher 563.712 byte.
+- **Logic mới:** launcher mở là HIỆN CỬA SỔ NGAY — bỏ tự chữa
+  token ở khởi động launcher. Tự chữa chuyển sang module Cài
+  Win WinPE lúc bấm mở (kể cả nhúng): thiếu quyền thì module tự
+  mở lại qua explorer.exe, bản mới chỉ báo sống SAU khi build_ui
+  xong (report_heal_alive, chờ tối đa 15s), bản cũ mới thoát;
+  fail thì chạy tiếp, preflight dừng trước format. Panic hook
+  launcher + module WinPE hiện hộp thoại lỗi rõ, không out trắng.
+- **Tài liệu:** API listing app (browse config 31, thư mục CÀI
+  WINS) thực tế ĐÃ có UtilityRebuild-v0.7.56.zip 3.999.732 byte
+  — ảnh anh thấy thiếu .56 là ảnh cũ/cache hiển thị, browse
+  cache server chỉ 45s và upload qua API có xoá cache. .57
+  upload qua chính API upload của app rồi verify listing.
+- **Kiểm chứng:** build release toàn workspace sạch, cargo test
+  --workspace --no-run biên dịch đạt, EXE PE32+ x86-64, chuỗi
+  0.7.57 trong launcher. Chưa test WinPE thật — ca chốt: trong
+  WinPE bấm launcher hiện cửa sổ ngay, rồi DISM bung 100%.
+
+## v0.7.58 (2026-12-30) — MỘT LẦN BẤM VÀO MODULE WINPE
+
+- **Log thật .57 anh up Tài liệu CÀI WINS** (UtilityRebuild.log
+  162.394 byte, VM w11 WinPE): launcher pid 1572 mở 13:19:14;
+  bấm module 13:19:15.668, bản nhúng pid 3084 DISM 2/5
+  (SeBackup/SeRestore/SeTakeOwnership lỗi 1300) heal qua
+  explorer, bản mới pid 2392 dựng UI 13:19:16.074 probe
+  cua-so-chinh visible=false, báo sống, bản gốc thoát
+  13:19:16.079. Launcher .57 thấy con thoát là về màn hình
+  chính, không nhận PID mới; cửa sổ module ẩn (hosted) chờ
+  timeout 5s mới hiện riêng. Anh bấm tiếp 13:19:18.019,
+  13:19:19.710, 13:19:20.765 — tổng 8 start_module trong
+  log, mỗi lần cùng mẫu. Sau heal quyền vẫn 2/5.
+- **Sửa:** launcher nhận nuôi PID bản mở lại (file báo sống,
+  chỉ PID mới trong phiên, còn chạy) vào cùng Session, giữ
+  màn hình chờ "Đang mở…", ghép cửa sổ khi READY; dấu .hosted
+  cho bản mở lại nhận vai nhúng; chống bấm đúp bằng session
+  đang mở + nút quay lại khoá lúc chờ. Heal fail: bản gốc
+  hiện UI, preflight dừng trước format như cũ.
+- **Kiểm chứng:** build release toàn workspace sạch, cargo
+  test --workspace --no-run đạt, zip testzip + MD5 entry
+  khớp drop, upload Tài liệu GOOGLE DRIVE>SOFT>CÀI WINS qua
+  API app + verify listing .58. Chưa test WinPE thật — ca
+  chốt: bấm một lần module hiện nhúng trong launcher.
+
+## v0.7.59 (2026-12-30) — BỎ CHẶN CỨNG PREFLIGHT + DISM DƯỚI SYSTEM
+
+- **Regression:** bản chạy OK là .49/final .52 (mở module trực
+  tiếp trong WinPE Anhdv, token Explorer sạch, DISM bung 100%,
+  không preflight chặn). f13065a/.53 thêm preflight chặn cứng
+  + nhánh single-window module nhúng kế thừa token launcher bị
+  tước — ca cài được bị dừng trước format. PhoenixPE shell token
+  cũng 2/5 nên heal qua explorer vô ích (log .58 13:35).
+- **Sửa:** giữ heal qua explorer (đường .49); thêm đường DISM
+  dưới SYSTEM qua service tạm do chính module/engine đăng ký
+  (probe 5/5 trước format, stream output, xoá service mọi lối
+  ra); mọi đường kiểm trước fail thì cảnh báo + thử DISM trực
+  tiếp như bản cũ, không chặn cứng.
+- **Kiểm chứng:** build release workspace sạch, cargo test
+  --workspace --no-run đạt, zip testzip + MD5 entry khớp drop,
+  upload Tài liệu CÀI WINS + verify listing. Chưa test WinPE
+  thật — ca chốt chọn C, tick format, BẮT ĐẦU, DISM bung 100%.
+
+## v0.7.60 (2026-12-30) — COPY/DÁN SERIAL XÁC NHẬN Ổ ĐÍCH
+
+- Anh chốt 13:40: nhập serial disk phải có copy/dán, không
+  gõ tay nhiều ký tự. Thêm helper clipboard CF_UNICODETEXT
+  trong qsu_common::ui (không dependency mới).
+- Module WinPE: nhãn hàng xác nhận hiện serial đầy đủ,
+  nút Copy serial + Dán cạnh ô nhập (Ctrl+V vẫn dùng
+  được), báo đã copy/đã dán trên dòng trạng thái.
+- Wizard: nút Copy serial cạnh dòng định danh đĩa, nút
+  Dán cạnh ô nhập, phản hồi khớp cập nhật ngay sau dán.
+- An toàn giữ nguyên: chốt so khớp serial ổ đích ở cả
+  hai bề mặt không đổi, dán sai vẫn chặn.
+- Kiểm chứng: build release workspace sạch, cargo test
+  --workspace --no-run đạt, zip testzip + MD5 entry khớp
+  drop, upload Tài liệu CÀI WINS + verify listing. Chưa
+  test WinPE thật — ca chốt Copy serial → Dán → xác nhận
+  → DISM bung 100% trên đích C:.
+
+## v0.7.61 (2026-12-30) — TỰ TẠO EFI/MSR KHI CÀI THEO PHÂN VÙNG + CỨU BOOT
+
+- Ca thật .59 13:44: đĩa GPT chỉ C: Windows 65,1GB + D: data
+  61,9GB, không ESP; DISM bung 100% rồi chết bcdboot "không
+  tìm thấy phân vùng EFI System trên đĩa 0". Anh chốt: khi
+  chạy phải format/tạo lại các phân vùng cần chạy như cài
+  Win trên Win đang chạy (Windows Setup).
+- qsu_common::disk thêm preflight_boot_layout +
+  ensure_boot_partition + plan_boot_layout (unit test):
+  GPT/UEFI thiếu ESP -> thu nhỏ chính phân vùng đích 280MB
+  (hoặc dùng Unallocated sẵn), tạo ESP 260MB FAT32 đúng GUID
+  loại + MSR 16MB, gán ký tự tạm, xác minh liệt kê thật;
+  không đụng D data. MBR/BIOS thiếu System Reserved -> thu
+  nhỏ đích 104MB tạo System 100MB NTFS active; hết slot
+  primary -> self-boot đặt active. Có ESP: dùng lại, chỉ
+  format lại khi hệ file không phải FAT32.
+- Tiền kiểm layout trước format/DISM ở module WinPE +
+  engine preserve; tạo phân vùng boot sau format, trước
+  DISM. finalize_boot tự ensure trước bcdboot.
+- Nút "Cứu boot EFI" trong module WinPE: phân vùng đã có
+  Windows mà thiếu ESP/bcdboot thì tạo ESP + bcdboot,
+  không format/bung lại. HUONG-DAN có bước tay diskpart
+  dự phòng copy-paste được.
+- Kiểm chứng: cargo test qsu_common boot_layout --no-run
+  đạt (7 test logic layout), build release workspace sạch,
+  EXE PE32+ x86-64, zip testzip OK 15 file. Chưa test WinPE
+  thật — ca chốt Cứu boot trên C đã bung Windows + cài mới
+  theo phân vùng đĩa GPT chưa ESP, D data nguyên vẹn.
+
+## v0.7.64 (2026-12-30) — CHỐT BOOT 3 ĐƯỜNG KHÔNG TREO + MỞ NHANH
+
+- Ca thật .63 14:34-14:37: Cứu boot kiểm layout xong,
+  đứng "chốt bcdboot" ~35%; heartbeat chỉ vào log, nhãn
+  UI tĩnh; bcdboot SYSTEM timeout 120s x2, service child
+  không kill thật, stdin không đóng.
+- disk::finalize_boot_files 3 đường: bcdboot trực tiếp
+  15s (/l en-us) -> SYSTEM 20s (job timeout + kill child
+  trong service, stdin null) -> thủ công chép
+  bootmgfw/bootx64 (BIOS bootmgr) + bcdedit /createstore
+  + osloader GUID trỏ phân vùng Windows, BCD cũ .qsu-bak.
+  bcdedit chuẩn hoá trực tiếp 8s -> SYSTEM 8s. Wipe/
+  rebuild module+engine dùng finalize_boot_on_letter.
+- Heartbeat UI 2s kèm giây chờ (Cứu boot + cài bước 6).
+- Mở module: bỏ cross_check diskpart 20s + vol 5s/ổ,
+  hiện danh sách ổ ngay rồi quét đĩa nền, log
+  [Thời gian mở]. Worst-case mở giảm 20s+5s/ổ.
+- Kiểm chứng: cargo test --workspace --no-run đạt
+  (thêm test parse GUID osloader), build release sạch.
+  Chưa test WinPE thật — ca chốt cài lại chọn C giữ D /
+  Cứu boot, chốt dưới ~60s, reboot vào Windows.
+
+## v0.7.63 (2026-12-30) — NHẬN DIỆN ESP ĐÚNG + DỌN BOOT TRÙNG + NHANH + HEARTBEAT
+
+- Ca thật 14:08/14:11/14:12: layout đĩa thật sạch
+  (C 63,85GB + Recovery 1024 + SYSTEM 260 EFI +
+  MSR 16 + D data 61,87) nhưng This PC hiện hàng
+  loạt SYSTEM G-U (ký tự tạm/stale), cứu boot .62
+  lâu/đứng giữa chừng không heartbeat. Tiền kiểm
+  layout PhoenixPE: PowerShell Get-Disk không chạy,
+  liệt kê dự phòng để ESP kind=Unknown nên ESP đã
+  có không được nhận ra; mỗi lượt gán thêm ký tự.
+- Nhận diện ESP/MSR/Recovery bằng diskpart detail
+  partition (GUID loại) hợp nhất trong
+  disk_and_target + finalize_boot, không cần
+  PowerShell. Đã có ESP thì dùng lại (ưu tiên ESP
+  có BCD/bootmgfw), log "Đã có EFI System #x —
+  dùng lại, không tạo thêm". Idempotent.
+- Nút "Dọn boot trùng" module WinPE: liệt kê kế
+  hoạch, xác nhận serial đĩa (Copy/Dán), giữ 1
+  ESP/1 MSR/1 Recovery/1 System, xoá trùng thật
+  (trần dung lượng, đối chiếu lại trước xoá),
+  extend C nếu liền kề, gỡ ký tự thừa/stale.
+  Không đụng C Windows/D data/ổ công cụ.
+- Tốc độ: WinPE bỏ qua PowerShell fail-nhanh,
+  cache định danh 60s + layout diskpart 15s, log
+  [Thời gian] từng bước; chốt boot xong gỡ ký tự
+  tạm ESP/Recovery. Cứu boot kỳ vọng 10-30s.
+- Timeout cứng + heartbeat 5s: bcdboot/reagentc
+  120s, bcdedit 60s, diskpart 180s (trước đây
+  run_privileged mặc định 1800s); heartbeat log
+  ghi bước đang chờ, UI hiện tên bước cứu boot.
+- Kiểm chứng: cargo test --workspace --no-run đạt
+  (test parser detail partition, apply kinds nhận
+  ESP sẵn, plan dọn trùng giữ BCD/không đụng data,
+  ESP to bất thường không xoá), build release sạch.
+  Chưa test WinPE thật.
+
+## v0.7.62 (2026-12-30) — BCDBOOT + MỌI LỆNH TRIỂN KHAI QUA SYSTEM
+
+- Log thật anh up CÀI WINS: manual 13:50 token 2/5, probe
+  SYSTEM 5/5, format C trực tiếp đạt, DISM SYSTEM bung
+  13:50:03-13:52:48 mã 0, chết bcdboot thiếu ESP (.60);
+  rescue 13:53:33-35 diskpart trực tiếp thu nhỏ C 65.1->
+  64.9GB, tạo ESP #2 + MSR, gán T:/U:, bcdboot 13:53:37
+  hai lần 1314 c0000061 thiếu BCD trên U:.
+- Ca thật .61 13:54: Cứu boot tạo ESP xong (phân vùng #2 đĩa 0,
+  ký tự U:) nhưng bcdboot chết 1314 "BFSVC Error: Could not open
+  the BCD template store. Status = [c0000061]", thiếu
+  U:\EFI\Microsoft\Boot\BCD. DISM qua SYSTEM từ .59, bcdboot vẫn
+  token bị tước 2/5.
+- qsu_common::sys thêm run_privileged_logged(+timeout): cùng
+  đường với DISM — token đủ 5/5 trực tiếp; thiếu quyền trong
+  WinPE chạy qua service SYSTEM tạm; ngoài WinPE luôn trực
+  tiếp. Route cache từ plan_dism_route, chưa plan thì tự plan
+  (ca Cứu boot đứng riêng).
+- Rà pipeline: bcdboot (finalize_boot + wipe module + wipe
+  engine), bcdedit chuẩn hoá entry, reagentc WinRE, reg
+  load/add/query/unload hive offline, DISM Add-Driver
+  engine — qua runner. diskpart/format GIỮ trực tiếp: log
+  thật 13:53 chứng minh shrink/tạo ESP/gán ký tự/format
+  chạy trực tiếp đạt, và ký tự ổ gán trong phiên SYSTEM có
+  thể không hiện ở tiến trình chính. Liệt kê chỉ đọc
+  (diskpart list, Get-Disk, vol, DISM Get-WimInfo, icacls thư
+  mục tự tạo) giữ trực tiếp.
+- Cứu boot chạy lại trên ESP U: sẵn có: ensure dùng lại ESP,
+  không tạo trùng, chỉ bcdboot SYSTEM + kiểm chứng BCD/
+  bootmgfw thật.
+- Kiểm chứng: cargo test --workspace --no-run đạt, build
+  release workspace sạch. Chưa test WinPE thật — ca chốt Cứu
+  boot .62 trên trạng thái hiện tại, boot vào Windows.
+- Rà layout theo logic anh chốt 13:58 (chọn đĩa cài, format
+  NTFS, phải chia các phân vùng cài Win như cài trực tiếp):
+  toàn đĩa GPT = ESP 260 FAT32 + MSR 500 + Recovery 1024
+  NTFS WinRE GUID/attrs + Windows NTFS; MBR = System 100
+  NTFS active + Windows NTFS + Recovery 1024 id27 (wipe +
+  rebuild cùng script); theo phân vùng = format NTFS đích
+  + tự tạo ESP/MSR hoặc System khi thiếu (.61). Không thiếu
+  chỗ nào, không đổi layout đã chứng minh thực địa.
+- Anh chốt 13:59-14:00: chọn nguyên ổ mất D, chọn C thì
+  thiếu EFI/MSR/Recovery — chế độ phân vùng nay tự cắt từ
+  chính C tạo đủ EFI 260 FAT32 + MSR 16 + Recovery 1024
+  NTFS GUID WinRE/attrs (MBR System 100 active + Recovery
+  id27), D không đụng; đã có ESP thiếu Recovery cắt 1028MB
+  bổ sung, không tạo trùng; finalize chép WinRE + reagentc
+  qua SYSTEM (Core bỏ WinRE). Một lần bấm cài tự lo layout
+  + quyền, log [Bước layout]/[Bước WinRE] từng bước.

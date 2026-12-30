@@ -40,7 +40,7 @@ use winapi::um::fileapi::{
     GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
     INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
-use winapi::um::winbase::SetVolumeMountPointW;
+use winapi::um::winbase::{DeleteVolumeMountPointA, SetVolumeMountPointW};
 use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
 use winapi::um::ioapiset::DeviceIoControl;
 use winapi::um::winioctl::{
@@ -100,6 +100,12 @@ pub struct DiskPartition {
     pub kind: PartKind,
     /// Ký tự ổ nếu phân vùng đang được gán (EFI/MSR/Recovery thường None)
     pub letter: Option<char>,
+    /// MỌI ký tự ổ đang gắn vào volume này (v0.7.63): một ESP bị
+    /// gán ký tự nhiều lần qua các lượt cứu boot hiện thành hàng
+    /// loạt ổ SYSTEM G:/H:/I:... trong This PC dù chỉ là MỘT phân
+    /// vùng — phải biết đủ để dùng lại một ký tự, gỡ phần thừa,
+    /// không gán thêm ký tự mới mỗi lượt.
+    pub letters: Vec<char>,
     pub label: String,
     pub fs: String,
     /// Serial của volume (0 nếu không đọc được — MSR không có volume)
@@ -456,6 +462,7 @@ struct VolumeMatch {
     offset: u64,
     size: u64,
     letter: Option<char>,
+    letters: Vec<char>,
     label: String,
     fs: String,
     serial: u32,
@@ -532,7 +539,7 @@ fn enumerate_volume_matches() -> (Vec<VolumeMatch>, Option<String>) {
             // Ký tự ổ (đường dẫn đầu tiên dạng "X:\")
             let mut path_buf = vec![0u16; 1024];
             let mut needed: DWORD = 0;
-            let mut letter = None;
+            let mut letters: Vec<char> = Vec::new();
             if GetVolumePathNamesForVolumeNameW(
                 name_buf.as_ptr(),
                 path_buf.as_mut_ptr(),
@@ -540,14 +547,34 @@ fn enumerate_volume_matches() -> (Vec<VolumeMatch>, Option<String>) {
                 &mut needed,
             ) != 0
             {
-                let first = sys::from_wide(&path_buf);
-                let mut chars = first.chars();
-                if let (Some(c), Some(':')) = (chars.next(), chars.next()) {
-                    if c.is_ascii_alphabetic() {
-                        letter = Some(c.to_ascii_uppercase());
+                // Buffer là chuỗi multi-string: mỗi đường dẫn mount
+                // kết thúc bằng NUL, cả danh sách kết thúc bằng NUL
+                // đôi. Lấy MỌI ký tự ổ (v0.7.63), không chỉ cái đầu.
+                let mut start = 0usize;
+                for i in 0..path_buf.len() {
+                    if path_buf[i] == 0 {
+                        if i > start {
+                            let one: String = path_buf[start..i]
+                                .iter()
+                                .map(|&u| u as u8 as char)
+                                .collect();
+                            let mut chars = one.chars();
+                            if let (Some(c), Some(':')) = (chars.next(), chars.next()) {
+                                if c.is_ascii_alphabetic() {
+                                    let c = c.to_ascii_uppercase();
+                                    if !letters.contains(&c) {
+                                        letters.push(c);
+                                    }
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                        start = i + 1;
                     }
                 }
             }
+            let letter = letters.first().copied();
             // Nhãn / serial / hệ file (volume RAW/chưa format sẽ lỗi — bỏ qua phần này)
             let root_w = sys::wide(&volume_path);
             let mut label_buf = vec![0u16; 256];
@@ -575,6 +602,7 @@ fn enumerate_volume_matches() -> (Vec<VolumeMatch>, Option<String>) {
                     offset,
                     size,
                     letter,
+                    letters,
                     label,
                     fs,
                     serial: vol_serial,
@@ -678,6 +706,7 @@ pub fn enumerate_disks() -> DiskEnumeration {
                     size: rp.size,
                     kind: rp.kind,
                     letter: m.and_then(|m| m.letter),
+                    letters: m.map(|m| m.letters.clone()).unwrap_or_default(),
                     label: m.map(|m| m.label.clone()).unwrap_or_default(),
                     fs: m.map(|m| m.fs.clone()).unwrap_or_default(),
                     volume_serial: m.map(|m| m.serial).unwrap_or(0),
@@ -728,6 +757,35 @@ pub fn enumerate_disks() -> DiskEnumeration {
             from_fallback: false,
         });
     }
+    // (v0.7.63) Cache định danh đĩa 60s: serial/model không đổi
+    // trong một phiên, khỏi chạy lại diskpart dự phòng mỗi lần
+    // liệt kê (cứu boot gọi liệt kê nhiều lần).
+    {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static ID_CACHE: Mutex<Option<HashMap<u32, (Instant, String, String)>>> = Mutex::new(None);
+        let mut guard = ID_CACHE.lock().unwrap();
+        let cache = guard.get_or_insert_with(HashMap::new);
+        for d in disks.iter_mut() {
+            if d.serial.trim().is_empty() {
+                if let Some((at, serial, model)) = cache.get(&d.number) {
+                    if at.elapsed() < Duration::from_secs(60) && !serial.is_empty() {
+                        d.serial = serial.clone();
+                        if d.model.is_empty() {
+                            d.model = model.clone();
+                        }
+                        d.from_fallback = true;
+                    }
+                }
+            }
+        }
+        for d in &disks {
+            if !d.serial.trim().is_empty() {
+                cache.insert(d.number, (Instant::now(), d.serial.clone(), d.model.clone()));
+            }
+        }
+    }
     // Đường dự phòng: chỉ chạy khi đường IOCTL thiếu đĩa, hoặc có
     // đĩa thiếu serial/dung lượng (định danh wipe bắt buộc có serial).
     let need_fallback = disks.is_empty()
@@ -760,13 +818,21 @@ pub fn enumerate_disks() -> DiskEnumeration {
 /// nên không dính bản địa hoá. Chỉ ĐIỀN CHỖ TRỐNG của đường IOCTL và
 /// thêm đĩa mà IOCTL không mở được; không ghi đè dữ liệu IOCTL.
 fn merge_powershell_disks(disks: &mut Vec<PhysicalDisk>, diag: &mut Vec<String>) {
+    // (v0.7.63) Trong WinPE bỏ qua PowerShell ngay (fail nhanh):
+    // PhoenixPE không chạy được PowerShell/Get-Disk, chờ timeout
+    // mỗi lần liệt kê là nguyên nhân cứu boot lâu. Nhận diện
+    // phân vùng hệ thống đã có đường diskpart detail.
+    if sys::running_in_winpe() {
+        diag.push("Dự phòng PowerShell Get-Disk: bỏ qua trong WinPE (fail nhanh, không chờ timeout) — dùng IOCTL + diskpart detail.".to_string());
+        return;
+    }
     let script = "Get-Disk | Select-Object Number,SerialNumber,FriendlyName,Size,PartitionStyle | ConvertTo-Json -Compress";
     let out = match cmd::run_capture_timeout(
         "powershell",
         &["-NoProfile", "-Command", script],
         // (v0.7.38) Có giới hạn: PowerShell là đường dự phòng
         // best-effort của bước liệt kê — không được treo liệt kê.
-        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(8),
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -1002,6 +1068,7 @@ fn parse_diskpart_detail(out: &str) -> (String, String, Vec<DiskPartition>) {
                     size,
                     kind: PartKind::Unknown,
                     letter: Some(tok.chars().next().unwrap().to_ascii_uppercase()),
+                    letters: vec![tok.chars().next().unwrap().to_ascii_uppercase()],
                     label: String::new(),
                     fs: String::new(),
                     volume_serial: 0,
@@ -1111,6 +1178,650 @@ fn merge_diskpart_disks(disks: &mut Vec<PhysicalDisk>, diag: &mut Vec<String>) {
                 from_fallback: true,
             });
         }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// NHẬN DIỆN ESP/MSR/RECOVERY BẰNG DISKPART DETAIL — v0.7.63
+//
+// Ca thực địa 2026-12-30 14:08 (VM w11 PhoenixPE): This PC hiện
+// hàng loạt ổ SYSTEM 256MB ký tự G,H,I,J,K,L,S,T,U + Recovery R:,
+// C còn 63,8GB. Tiền kiểm layout log "Liệt kê IOCTL chưa đủ...
+// Dự phòng PowerShell Get-Disk: không chạy..." — trong WinPE này
+// PowerShell không chạy, và danh sách phân vùng từ đường dự phòng
+// (diskpart detail disk) chỉ có volume CÓ ký tự ổ với kind=Unknown,
+// nên ESP đã có không được nhận ra là ESP: mỗi lượt cài/cứu boot
+// lại phán "chưa có ESP" rồi cắt C tạo thêm, và mỗi lượt gán ký tự
+// lại thêm một ký tự mới cho cùng một ESP (ký tự cũ không gỡ).
+//
+// Đường chắc chắn trong WinPE không cần PowerShell: diskpart
+// `detail partition` in "Type    : C12A7328-..." (GUID loại GPT)
+// hoặc mã loại MBR (EF/27/07...) + "Active  : Yes/No". Phân tích
+// theo mẫu GUID/mã hex, không theo nhãn bản địa hoá. Kết quả hợp
+// nhất vào đĩa đích trong disk_and_target — mọi phán quyết layout
+// (tiền kiểm, ensure, finalize, dọn trùng) đều qua đó nên cùng
+// một nguồn sự thật.
+// ---------------------------------------------------------------------------
+
+/// Phân tích output nhiều `detail partition` liên tiếp: mỗi mục
+/// bắt đầu bằng dòng "Partition <n>", theo sau là "Type    : ..."
+/// và "Active  : Yes/No". Trả (số phân vùng, loại, chuỗi Type thô).
+pub fn parse_diskpart_partition_details(out: &str) -> Vec<(u32, PartKind, String)> {
+    let mut res: Vec<(u32, PartKind, String)> = Vec::new();
+    let mut current: Option<u32> = None;
+    let mut cur_type = String::new();
+    let mut cur_active = false;
+    let flush = |res: &mut Vec<(u32, PartKind, String)>, n: Option<u32>, t: &str, active: bool| {
+        if let Some(n) = n {
+            if !t.is_empty() {
+                let up = t.trim().trim_matches(|c| c == '{' || c == '}').to_ascii_uppercase();
+                let kind = match up.as_str() {
+                    GPT_EFI => PartKind::Efi,
+                    GPT_MSR => PartKind::Msr,
+                    GPT_RECOVERY => PartKind::Recovery,
+                    "EF" => PartKind::Efi,
+                    "27" => PartKind::Recovery,
+                    _ if active => PartKind::System,
+                    _ => PartKind::Normal,
+                };
+                if !res.iter().any(|(x, _, _)| *x == n) {
+                    res.push((n, kind, up));
+                }
+            }
+        }
+    };
+    for line in out.lines() {
+        let t = line.trim();
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        if toks.len() == 2 && toks[0].eq_ignore_ascii_case("Partition") {
+            if let Ok(n) = toks[1].parse::<u32>() {
+                flush(&mut res, current, &cur_type, cur_active);
+                current = Some(n);
+                cur_type = String::new();
+                cur_active = false;
+                continue;
+            }
+        }
+        if current.is_none() {
+            continue;
+        }
+        if let Some(pos) = t.find(':') {
+            let key = t[..pos].trim().to_ascii_lowercase();
+            let val = t[pos + 1..].trim();
+            if key == "type" {
+                cur_type = val.to_string();
+            } else if key == "active" {
+                cur_active = val.eq_ignore_ascii_case("yes");
+            }
+        }
+    }
+    flush(&mut res, current, &cur_type, cur_active);
+    res
+}
+
+/// Hợp nhất loại phân vùng từ diskpart vào danh sách phân vùng:
+/// khớp theo SỐ phân vùng; loại hệ thống (EFI/MSR/Recovery/System)
+/// từ diskpart thắng kind hiện tại (đường dự phòng để Unknown,
+/// IOCTL có thể thiếu). Phân vùng diskpart thấy mà danh sách chưa
+/// có thì bổ sung (size/offset chưa biết = 0 — chỉ dùng để phán
+/// quyết "đã có ESP", không dùng để xoá khi chưa đối chiếu lại).
+pub fn apply_diskpart_kinds(
+    partitions: &mut Vec<DiskPartition>,
+    kinds: &[(u32, PartKind, String)],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (number, kind, raw) in kinds {
+        if *kind == PartKind::Normal || *kind == PartKind::Unknown {
+            continue;
+        }
+        match partitions.iter_mut().find(|p| p.number == *number) {
+            Some(p) => {
+                if p.kind != *kind {
+                    notes.push(format!(
+                        "phân vùng #{}: diskpart Type {} → {} (trước đó liệt kê là {})",
+                        number,
+                        raw,
+                        kind.label_vi(),
+                        p.kind.label_vi()
+                    ));
+                    p.kind = *kind;
+                }
+            }
+            None => {
+                notes.push(format!(
+                    "phân vùng #{}: diskpart Type {} → {} (liệt kê IOCTL/dự phòng chưa thấy, bổ sung)",
+                    number,
+                    raw,
+                    kind.label_vi()
+                ));
+                partitions.push(DiskPartition {
+                    number: *number,
+                    offset: 0,
+                    size: 0,
+                    kind: *kind,
+                    letter: None,
+                    letters: Vec::new(),
+                    label: String::new(),
+                    fs: String::new(),
+                    volume_serial: 0,
+                    part_guid: String::new(),
+                });
+            }
+        }
+    }
+    partitions.sort_by_key(|p| (p.offset, p.number));
+    notes
+}
+
+/// Chạy diskpart detail partition cho các số 1..=24 trên một đĩa
+/// (số không tồn tại diskpart báo lỗi rồi chạy tiếp) và hợp nhất
+/// loại vào đĩa. Có cache 15 giây theo số đĩa vì disk_and_target
+/// được gọi nhiều lần trong một lượt cài/cứu boot.
+fn merge_diskpart_kinds(disk: &mut PhysicalDisk, diag: &mut Vec<String>) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<HashMap<u32, (Instant, Vec<(u32, PartKind, String)>)>>> =
+        Mutex::new(None);
+    let cached = {
+        let guard = CACHE.lock().unwrap();
+        guard.as_ref().and_then(|m| {
+            m.get(&disk.number).and_then(|(at, kinds)| {
+                if at.elapsed() < Duration::from_secs(15) {
+                    Some(kinds.clone())
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    let kinds = match cached {
+        Some(k) => k,
+        None => {
+            let mut script = format!("select disk {}\r\n", disk.number);
+            for n in 1..=24u32 {
+                script.push_str(&format!("select partition {}\r\ndetail partition\r\n", n));
+            }
+            script.push_str("exit\r\n");
+            let kinds = match run_diskpart_script(&script, "qsu_dp_part_detail.txt") {
+                Ok(out) => parse_diskpart_partition_details(&out.stdout),
+                Err(e) => {
+                    diag.push(format!(
+                        "Nhận diện phân vùng hệ thống bằng diskpart detail: {} — giữ nguyên liệt kê hiện có.",
+                        e
+                    ));
+                    Vec::new()
+                }
+            };
+            let mut guard = CACHE.lock().unwrap();
+            guard
+                .get_or_insert_with(HashMap::new)
+                .insert(disk.number, (Instant::now(), kinds.clone()));
+            kinds
+        }
+    };
+    if kinds.is_empty() {
+        diag.push(format!(
+            "Nhận diện phân vùng hệ thống đĩa {}: diskpart detail không cho Type nào — giữ nguyên liệt kê hiện có.",
+            disk.number
+        ));
+        return;
+    }
+    let notes = apply_diskpart_kinds(&mut disk.partitions, &kinds);
+    diag.push(format!(
+        "Nhận diện phân vùng hệ thống đĩa {} bằng diskpart detail partition (không cần PowerShell): {} phân vùng có Type{}",
+        disk.number,
+        kinds.len(),
+        if notes.is_empty() {
+            " — khớp liệt kê hiện có".to_string()
+        } else {
+            format!(" — {}", notes.join("; "))
+        }
+    ));
+}
+
+/// Mọi ký tự ổ đang gắn vào volume của một phân vùng (theo tên
+/// volume + extent), không chỉ ký tự đầu tiên trong liệt kê.
+fn volume_letters(disk_number: u32, part: &DiskPartition) -> Vec<char> {
+    let mut letters = part.letters.clone();
+    if let Some(l) = part.letter {
+        if !letters.contains(&l) {
+            letters.push(l);
+        }
+    }
+    if part.offset > 0 {
+        if let Some(name) = find_volume_name(disk_number, part.offset) {
+            unsafe {
+                let name_w = sys::wide(&name);
+                let mut buf = vec![0u16; 1024];
+                let mut needed: DWORD = 0;
+                if GetVolumePathNamesForVolumeNameW(
+                    name_w.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as DWORD,
+                    &mut needed,
+                ) != 0
+                {
+                    let mut start = 0usize;
+                    for i in 0..buf.len() {
+                        if buf[i] == 0 {
+                            if i > start {
+                                let one: String =
+                                    buf[start..i].iter().map(|&u| u as u8 as char).collect();
+                                let mut chars = one.chars();
+                                if let (Some(c), Some(':')) = (chars.next(), chars.next()) {
+                                    if c.is_ascii_alphabetic() {
+                                        let c = c.to_ascii_uppercase();
+                                        if !letters.contains(&c) {
+                                            letters.push(c);
+                                        }
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                            start = i + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    letters
+}
+
+/// Gỡ một ký tự ổ khỏi volume (DeleteVolumeMountPointW) — dùng để
+/// dọn ký tự thừa của ESP bị gán nhiều lần. Không xoá dữ liệu.
+fn remove_drive_letter(log: &Arc<Logger>, letter: char) -> bool {
+    let mount = format!("{}:\\", letter);
+    let ok = unsafe { DeleteVolumeMountPointA(mount.as_ptr() as *const i8) } != 0;
+    log.line(&format!(
+        "  gỡ ký tự thừa {}: {}",
+        letter,
+        if ok {
+            "OK".to_string()
+        } else {
+            format!("thất bại (GetLastError={})", unsafe { GetLastError() })
+        }
+    ));
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// DỌN PHÂN VÙNG BOOT TRÙNG — v0.7.63
+// Giữ đúng 1 ESP (ưu tiên ESP có BCD + bootmgfw hợp lệ), 1 MSR,
+// 1 Recovery, 1 System; xoá các bản trùng còn lại, trả dung lượng
+// về phân vùng Windows nếu liền kề (extend), gỡ ký tự ổ thừa.
+// Chốt an toàn: chỉ xoá phân vùng đúng loại hệ thống, dung lượng
+// dưới trần (ESP/System ≤1GB, MSR ≤1GB, Recovery ≤4GB), không
+// bao giờ là phân vùng Windows đích hay phân vùng thường (data) —
+// không chắc thì không xoá, báo rõ.
+// ---------------------------------------------------------------------------
+
+pub struct BootDupPlan {
+    pub disk_number: u32,
+    pub disk_serial: String,
+    pub windows_letter: char,
+    pub keep: Vec<DiskPartition>,
+    pub delete: Vec<DiskPartition>,
+    /// Ký tự ổ thừa trên các phân vùng giữ lại (gỡ, không xoá).
+    pub extra_letters: Vec<char>,
+    pub describe_vi: String,
+}
+
+fn dup_size_cap(kind: PartKind) -> u64 {
+    match kind {
+        PartKind::Recovery => 4 * GB,
+        _ => GB,
+    }
+}
+
+/// Phán quyết giữ/xoá thuần (test được): `preferred` là số phân
+/// vùng ưu tiên giữ theo từng loại (ESP có BCD hợp lệ...).
+pub fn plan_duplicate_partitions(
+    partitions: &[DiskPartition],
+    windows_letter: char,
+    preferred: &[(PartKind, u32)],
+) -> (Vec<DiskPartition>, Vec<DiskPartition>) {
+    let mut keep: Vec<DiskPartition> = Vec::new();
+    let mut delete: Vec<DiskPartition> = Vec::new();
+    for kind in [PartKind::Efi, PartKind::Msr, PartKind::Recovery, PartKind::System] {
+        let mut cands: Vec<&DiskPartition> = partitions
+            .iter()
+            .filter(|p| {
+                p.kind == kind
+                    && p.number > 0
+                    && p.letter != Some(windows_letter)
+                    && !p.letters.contains(&windows_letter)
+            })
+            .collect();
+        cands.sort_by_key(|p| (p.offset, p.number));
+        if cands.is_empty() {
+            continue;
+        }
+        let keep_part = preferred
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .and_then(|(_, n)| cands.iter().find(|p| p.number == *n).copied())
+            .unwrap_or(cands[0]);
+        keep.push(keep_part.clone());
+        for p in cands {
+            if p.number != keep_part.number {
+                // Trần dung lượng: phân vùng hệ thống mà to bất
+                // thường thì không chắc là bản trùng — không xoá.
+                if p.size > 0 && p.size <= dup_size_cap(kind) {
+                    delete.push(p.clone());
+                }
+            }
+        }
+    }
+    (keep, delete)
+}
+
+fn boot_files_valid(letter: char) -> bool {
+    let bcd = format!("{}:\\EFI\\Microsoft\\Boot\\BCD", letter);
+    let bootmgfw = format!("{}:\\EFI\\Microsoft\\Boot\\bootmgfw.efi", letter);
+    std::path::Path::new(&bcd).exists() && std::path::Path::new(&bootmgfw).exists()
+}
+
+/// Lập kế hoạch dọn trùng cho đĩa chứa phân vùng Windows đích —
+/// chỉ liệt kê + phán quyết, KHÔNG đụng đĩa.
+pub fn plan_boot_dup_cleanup(
+    log: &Arc<Logger>,
+    windows_letter: char,
+) -> Result<BootDupPlan, String> {
+    let (disk, _target, diag) = disk_and_target(windows_letter)?;
+    for line in &diag {
+        log.line(&format!("  [liệt kê dọn boot trùng] {}", line));
+    }
+    log.line(&format!(
+        "Layout đĩa {} hiện tại:\n{}",
+        disk.number,
+        disk.describe_partitions()
+    ));
+    // Ưu tiên giữ ESP có BCD/bootmgfw hợp lệ; Recovery có WinRE.
+    let mut preferred: Vec<(PartKind, u32)> = Vec::new();
+    for p in &disk.partitions {
+        let letters = volume_letters(disk.number, p);
+        if p.kind == PartKind::Efi
+            && letters.iter().any(|&l| boot_files_valid(l))
+            && !preferred.iter().any(|(k, _)| *k == PartKind::Efi)
+        {
+            preferred.push((PartKind::Efi, p.number));
+        }
+        if p.kind == PartKind::Recovery
+            && letters.iter().any(|&l| {
+                std::path::Path::new(&format!("{}:\\Recovery\\WindowsRE\\winre.wim", l)).exists()
+            })
+            && !preferred.iter().any(|(k, _)| *k == PartKind::Recovery)
+        {
+            preferred.push((PartKind::Recovery, p.number));
+        }
+    }
+    let (keep, delete) = plan_duplicate_partitions(&disk.partitions, windows_letter, &preferred);
+    let mut extra_letters: Vec<char> = Vec::new();
+    for p in &keep {
+        let letters = volume_letters(disk.number, p);
+        for &l in letters.iter().skip(1) {
+            if l != windows_letter && !extra_letters.contains(&l) {
+                extra_letters.push(l);
+            }
+        }
+    }
+    // Ký tự stale: còn trong GetLogicalDrives nhưng probe gốc
+    // thất bại (phân vùng không còn) — gỡ luôn khi dọn.
+    {
+        let mask = unsafe { GetLogicalDrives() };
+        for c in 'D'..='Z' {
+            if c != windows_letter
+                && mask & (1u32 << (c as u32 - 'A' as u32)) != 0
+                && !probe_drive_root(c)
+                && !extra_letters.contains(&c)
+            {
+                extra_letters.push(c);
+            }
+        }
+    }
+    let fmt_parts = |v: &[DiskPartition]| -> String {
+        if v.is_empty() {
+            "(không có)".to_string()
+        } else {
+            v.iter()
+                .map(|p| {
+                    format!(
+                        "#{} {} {} {}",
+                        p.number,
+                        p.kind.label_vi(),
+                        sys::format_gb(p.size),
+                        if p.letters.is_empty() {
+                            p.letter.map(|c| format!("{}:", c)).unwrap_or_default()
+                        } else {
+                            p.letters.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    };
+    let describe_vi = format!(
+        "Đĩa {} (serial {}) chứa Windows {}:\nGiữ lại: {}\nXoá trùng: {}\nGỡ ký tự ổ thừa: {}\nPhân vùng Windows {}: và mọi phân vùng thường (data) không bị đụng.",
+        disk.number,
+        if disk.serial.is_empty() { "(không đọc được)" } else { disk.serial.as_str() },
+        windows_letter,
+        fmt_parts(&keep),
+        fmt_parts(&delete),
+        if extra_letters.is_empty() {
+            "(không có)".to_string()
+        } else {
+            extra_letters.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
+        },
+        windows_letter
+    );
+    log.line(&format!("[Dọn boot trùng] Kế hoạch:\n{}", describe_vi));
+    Ok(BootDupPlan {
+        disk_number: disk.number,
+        disk_serial: disk.serial.clone(),
+        windows_letter,
+        keep,
+        delete,
+        extra_letters,
+        describe_vi,
+    })
+}
+
+/// Thực thi dọn trùng sau khi người dùng xác nhận đúng serial đĩa.
+/// Mỗi phân vùng xoá đều đối chiếu lại ngay trước khi xoá (số +
+/// loại + trần dung lượng + không phải đích); lệch là dừng, không
+/// xoá mò. Xong extend phân vùng Windows vào khoảng trống liền kề
+/// phía sau nếu có bản trùng nằm sau nó.
+pub fn cleanup_boot_dups(
+    log: &Arc<Logger>,
+    windows_letter: char,
+    confirmed_serial: &str,
+) -> Result<String, String> {
+    let plan = plan_boot_dup_cleanup(log, windows_letter)?;
+    if plan.disk_serial.trim().is_empty() {
+        return Err(
+            "không đọc được serial đĩa đích — không chắc chắn, không xoá phân vùng nào.".to_string(),
+        );
+    }
+    if normalize_disk_serial(confirmed_serial) != normalize_disk_serial(&plan.disk_serial) {
+        return Err(format!(
+            "serial xác nhận không khớp serial đĩa {} ({}) — không xoá phân vùng nào.",
+            plan.disk_number, plan.disk_serial
+        ));
+    }
+    // Gỡ ký tự thừa trên phân vùng giữ lại trước.
+    for &l in &plan.extra_letters {
+        remove_drive_letter(log, l);
+    }
+    let (_, target_before, _) = disk_and_target(windows_letter)?;
+    let mut deleted_after_target = false;
+    let mut deleted = 0usize;
+    for victim in &plan.delete {
+        // Đối chiếu lại ngay trước khi xoá.
+        let (disk, _t, _) = disk_and_target(windows_letter)?;
+        if disk.number != plan.disk_number
+            || normalize_disk_serial(&disk.serial) != normalize_disk_serial(&plan.disk_serial)
+        {
+            return Err("đĩa đích thay đổi giữa chừng — dừng dọn, không xoá thêm.".to_string());
+        }
+        let now = disk.partitions.iter().find(|p| p.number == victim.number);
+        match now {
+            Some(p)
+                if p.kind == victim.kind
+                    && p.size > 0
+                    && p.size <= dup_size_cap(p.kind)
+                    && p.letter != Some(windows_letter)
+                    && !p.letters.contains(&windows_letter) =>
+            {
+                if p.offset > target_before.offset {
+                    deleted_after_target = true;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "phân vùng #{} không còn khớp kế hoạch (loại/dung lượng đã đổi) — dừng, không xoá mò. Layout:\n{}",
+                    victim.number,
+                    disk.describe_partitions()
+                ));
+            }
+        }
+        log.line(&format!(
+            "[Dọn boot trùng] Xoá phân vùng trùng #{} {} {} trên đĩa {}.",
+            victim.number,
+            victim.kind.label_vi(),
+            sys::format_gb(victim.size),
+            plan.disk_number
+        ));
+        let script = format!(
+            "select disk {}\r\nselect partition {}\r\ndelete partition override\r\nexit\r\n",
+            plan.disk_number, victim.number
+        );
+        run_diskpart_logged(log, &script, "qsu_delete_dup.txt", "xoá phân vùng boot trùng")?;
+        deleted += 1;
+    }
+    // Trả dung lượng về phân vùng Windows nếu khoảng trống liền
+    // kề phía sau nó (extend chỉ ăn khoảng trống ngay sau).
+    let mut extended = String::new();
+    if deleted_after_target {
+        let (disk, target, _) = disk_and_target(windows_letter)?;
+        let script = format!(
+            "select disk {}\r\nselect partition {}\r\nextend\r\nexit\r\n",
+            disk.number, target.number
+        );
+        match run_diskpart_logged(log, &script, "qsu_extend_target.txt", "extend phân vùng Windows") {
+            Ok(()) => {
+                let (_, target2, _) = disk_and_target(windows_letter)?;
+                if target2.size > target_before.size {
+                    extended = format!(
+                        " Đã trả dung lượng về {}: {} → {}.",
+                        windows_letter,
+                        sys::format_gb(target_before.size),
+                        sys::format_gb(target2.size)
+                    );
+                } else {
+                    extended = " Khoảng trống không liền kề sau phân vùng Windows nên chưa extend được (để nguyên Unallocated).".to_string();
+                }
+            }
+            Err(e) => {
+                extended = format!(" Extend {}: không đạt ({}) — khoảng trống để nguyên Unallocated.", windows_letter, e);
+            }
+        }
+    }
+    let (disk, _t, _) = disk_and_target(windows_letter)?;
+    log.line(&format!(
+        "[Dọn boot trùng] Xong: xoá {} phân vùng trùng, gỡ {} ký tự thừa. Layout đĩa {}:\n{}",
+        deleted,
+        plan.extra_letters.len(),
+        disk.number,
+        disk.describe_partitions()
+    ));
+    Ok(format!(
+        "Đã dọn phân vùng boot trùng trên đĩa {}: xoá {} bản trùng, gỡ {} ký tự ổ thừa, giữ đúng 1 ESP/1 MSR/1 Recovery.{}",
+        plan.disk_number,
+        deleted,
+        plan.extra_letters.len(),
+        extended
+    ))
+}
+
+#[cfg(test)]
+mod dup_cleanup_tests {
+    use super::*;
+
+    fn part(number: u32, kind: PartKind, size_mb: u64, letter: Option<char>) -> DiskPartition {
+        DiskPartition {
+            number,
+            offset: number as u64 * GB,
+            size: size_mb * MB,
+            kind,
+            letter,
+            letters: letter.into_iter().collect(),
+            label: String::new(),
+            fs: String::new(),
+            volume_serial: 0,
+            part_guid: String::new(),
+        }
+    }
+
+    #[test]
+    fn parse_detail_partition_guid_loai() {
+        let out = "Partition 1\nType    : E3C9E316-0B5C-4DB8-817D-F92DF00215AE\nHidden  : Yes\nActive  : No\nOffset in Bytes: 1048576\n\nPartition 2\nType    : C12A7328-F81F-11D2-BA4B-00A0C93EC93B\nHidden  : No\nActive  : No\n\nPartition 3\nType    : DE94BBA4-06D1-4D40-A16A-BFD50179D6AC\nActive  : No\n\nPartition 4\nType    : EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\nActive  : No\n";
+        let kinds = parse_diskpart_partition_details(out);
+        assert_eq!(kinds.len(), 4);
+        assert_eq!(kinds[0].1, PartKind::Msr);
+        assert_eq!(kinds[1].1, PartKind::Efi);
+        assert_eq!(kinds[2].1, PartKind::Recovery);
+        assert_eq!(kinds[3].1, PartKind::Normal);
+    }
+
+    #[test]
+    fn apply_kinds_nhan_ra_esp_co_san() {
+        // Ca 14:08: liệt kê dự phòng để ESP là Unknown — diskpart
+        // detail phải sửa thành Efi để không tạo thêm ESP mới.
+        let mut parts = vec![
+            part(1, PartKind::Normal, 65_000, Some('C')),
+            part(2, PartKind::Unknown, 260, Some('U')),
+            part(3, PartKind::Normal, 61_000, Some('D')),
+        ];
+        let kinds = vec![(2, PartKind::Efi, GPT_EFI.to_string())];
+        apply_diskpart_kinds(&mut parts, &kinds);
+        assert!(parts.iter().any(|p| p.kind == PartKind::Efi));
+    }
+
+    #[test]
+    fn nhieu_esp_giu_bcd_xoa_trung_khong_dung_data() {
+        let parts = vec![
+            part(1, PartKind::Normal, 65_000, Some('C')),
+            part(2, PartKind::Efi, 260, Some('G')),
+            part(3, PartKind::Efi, 260, Some('H')),
+            part(4, PartKind::Efi, 260, Some('U')),
+            part(5, PartKind::Msr, 16, None),
+            part(6, PartKind::Msr, 16, None),
+            part(7, PartKind::Recovery, 1024, Some('R')),
+            part(8, PartKind::Normal, 61_000, Some('D')),
+        ];
+        // ESP #4 có BCD hợp lệ → giữ #4, xoá #2 #3 + MSR trùng #6.
+        let (keep, delete) =
+            plan_duplicate_partitions(&parts, 'C', &[(PartKind::Efi, 4)]);
+        assert!(keep.iter().any(|p| p.number == 4));
+        let del: Vec<u32> = delete.iter().map(|p| p.number).collect();
+        assert_eq!(del, vec![2, 3, 6]);
+        assert!(!del.contains(&1) && !del.contains(&8));
+    }
+
+    #[test]
+    fn esp_to_bat_thuong_khong_xoa() {
+        let parts = vec![
+            part(1, PartKind::Normal, 65_000, Some('C')),
+            part(2, PartKind::Efi, 260, Some('S')),
+            part(3, PartKind::Efi, 20_000, Some('E')),
+        ];
+        let (_keep, delete) = plan_duplicate_partitions(&parts, 'C', &[]);
+        assert!(delete.is_empty());
     }
 }
 
@@ -1283,7 +1994,7 @@ fn assign_letter_diskpart(log: &Arc<Logger>, disk_number: u32, part_ordinal: u32
         return false;
     }
     let sp = script_path.to_string_lossy().into_owned();
-    match cmd::run_logged(log, "diskpart", &["/s", &sp]) {
+    match cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(180)) {
         Ok(out) => out.code == Some(0),
         Err(e) => {
             log.line(&format!("  gán ký tự (diskpart): không chạy được diskpart: {}", e));
@@ -1385,14 +2096,26 @@ pub fn ensure_boot_letter(
             .map(|c| format!("{}:", c))
             .unwrap_or_else(|| "(chưa có)".to_string())
     ));
-    if let Some(l) = part.letter {
+    // (v0.7.63) Dùng lại ký tự ĐÃ CÓ (mọi ký tự đang gắn vào
+    // volume), gỡ ký tự thừa — không gán thêm ký tự mới mỗi lượt
+    // (ca 14:08: một ESP hiện thành G:/H:/I:/... trong This PC).
+    let existing = volume_letters(disk_number, part);
+    for &l in &existing {
         if probe_drive_root(l) {
-            log.line(&format!("  probe {}:\\ — truy cập được, dùng ký tự này.", l));
+            log.line(&format!(
+                "  đã có ký tự {}: cho phân vùng boot — dùng lại, không gán thêm.",
+                l
+            ));
+            for &extra in existing.iter().filter(|&&x| x != l) {
+                remove_drive_letter(log, extra);
+            }
             return Ok(l);
         }
+    }
+    if !existing.is_empty() {
         log.line(&format!(
-            "  CẢNH BÁO: liệt kê báo phân vùng boot có ký tự {}: nhưng probe {}:\\ thất bại — tự gán lại ký tự.",
-            l, l
+            "  CẢNH BÁO: phân vùng boot có ký tự {} nhưng probe đều thất bại — tự gán lại ký tự.",
+            existing.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
         ));
     }
     let letter = pick_free_letter(preferred, reserved).ok_or_else(|| {
@@ -1525,6 +2248,186 @@ fn bcdboot_output_text(out: &cmd::CmdOut) -> String {
     detail
 }
 
+
+/// (v0.7.64) bcdedit: trực tiếp 8s trước, fail mới SYSTEM 8s.
+/// Không còn 60s x nhiều lệnh làm chốt boot đứng im.
+fn run_bcdedit(log: &Arc<Logger>, args: &[&str]) -> std::io::Result<cmd::CmdOut> {
+    match sys::run_direct_logged_timeout(log, "bcdedit", args, std::time::Duration::from_secs(8)) {
+        Ok(o) if o.code == Some(0) => Ok(o),
+        direct => {
+            if sys::running_in_winpe() {
+                log.line("[Chốt boot] bcdedit trực tiếp chưa đạt — thử SYSTEM (8s).");
+                sys::run_system_logged_timeout(log, "bcdedit", args, std::time::Duration::from_secs(8))
+            } else { direct }
+        }
+    }
+}
+
+fn parse_bcd_guid(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    for i in 0..b.len().saturating_sub(37) {
+        if b[i] == b'{' && b[i + 37] == b'}' {
+            let g = &text[i..=i + 37];
+            if g[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                return Some(g.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn copy_boot_file(log: &Arc<Logger>, src: &str, dst: &str) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(dst).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("tạo {}: {}", parent.display(), e))?;
+    }
+    std::fs::copy(src, dst).map(|_| ()).map_err(|e| format!("chép {} -> {}: {}", src, dst, e))?;
+    log.line(&format!("[Chốt boot thủ công] Đã chép {} -> {}", src, dst));
+    Ok(())
+}
+
+/// (v0.7.64) Fallback KHÔNG cần bcdboot: chép bootmgfw/bootx64
+/// (UEFI) hoặc bootmgr (BIOS) từ Windows đích vào phân vùng boot,
+/// tạo BCD mới bằng bcdedit /createstore + osloader trỏ đúng
+/// phân vùng Windows. BCD cũ (hỏng/thiếu entry) được đổi tên
+/// .qsu-bak, không xoá. bcdedit trực tiếp trước; createstore
+/// trực tiếp fail (c0000061) thì toàn bộ qua SYSTEM.
+fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: char, uefi: bool) -> Result<(), String> {
+    log.line("[Chốt boot] Đường 3/3 thủ công: chép file boot + tạo BCD bằng bcdedit (không cần bcdboot).");
+    let (store, loader_path) = if uefi {
+        let src = format!("{}:\\Windows\\Boot\\EFI\\bootmgfw.efi", windows_letter);
+        copy_boot_file(log, &src, &format!("{}:\\EFI\\Microsoft\\Boot\\bootmgfw.efi", boot_letter))?;
+        copy_boot_file(log, &src, &format!("{}:\\EFI\\Boot\\bootx64.efi", boot_letter))?;
+        // Fonts/Resources nếu ảnh có (bootmgfw dùng khi hiện menu).
+        for sub in ["Fonts", "Resources"] {
+            let from = format!("{}:\\Windows\\Boot\\EFI\\{}", windows_letter, sub);
+            let to = format!("{}:\\EFI\\Microsoft\\Boot\\{}", boot_letter, sub);
+            if std::path::Path::new(&from).is_dir() {
+                let _ = std::fs::create_dir_all(&to);
+                if let Ok(rd) = std::fs::read_dir(&from) {
+                    for e in rd.flatten() {
+                        if e.path().is_file() {
+                            let _ = std::fs::copy(e.path(), format!("{}\\{}", to, e.file_name().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+        }
+        (format!("{}:\\EFI\\Microsoft\\Boot\\BCD", boot_letter), "\\Windows\\system32\\winload.efi")
+    } else {
+        copy_boot_file(log, &format!("{}:\\Windows\\Boot\\PCAT\\bootmgr", windows_letter),
+                       &format!("{}:\\bootmgr", boot_letter))?;
+        (format!("{}:\\Boot\\BCD", boot_letter), "\\Windows\\system32\\winload.exe")
+    };
+    if std::path::Path::new(&store).exists() {
+        let bak = format!("{}.qsu-bak-{}", store, crate::log::log_stamp());
+        std::fs::rename(&store, &bak).map_err(|e| format!("đổi tên BCD cũ {}: {}", store, e))?;
+        log.line(&format!("[Chốt boot thủ công] BCD cũ đổi tên -> {}", bak));
+    }
+    // Chọn kênh bcdedit theo kết quả createstore.
+    let mut use_system = false;
+    let create = sys::run_direct_logged_timeout(log, "bcdedit", &["/createstore", &store], std::time::Duration::from_secs(8));
+    match create {
+        Ok(o) if o.code == Some(0) => {}
+        _ if sys::running_in_winpe() => {
+            use_system = true;
+            log.line("[Chốt boot thủ công] bcdedit /createstore trực tiếp fail — chuyển SYSTEM.");
+            let o = sys::run_system_logged_timeout(log, "bcdedit", &["/createstore", &store], std::time::Duration::from_secs(8))
+                .map_err(|e| format!("bcdedit /createstore SYSTEM: {}", e))?;
+            if o.code != Some(0) { return Err(format!("bcdedit /createstore trả mã {:?}", o.code)); }
+        }
+        Ok(o) => return Err(format!("bcdedit /createstore trả mã {:?}", o.code)),
+        Err(e) => return Err(format!("bcdedit /createstore: {}", e)),
+    }
+    let run = |log: &Arc<Logger>, args: &[&str]| -> Result<cmd::CmdOut, String> {
+        let r = if use_system {
+            sys::run_system_logged_timeout(log, "bcdedit", args, std::time::Duration::from_secs(8))
+        } else {
+            sys::run_direct_logged_timeout(log, "bcdedit", args, std::time::Duration::from_secs(8))
+        };
+        let o = r.map_err(|e| format!("bcdedit {}: {}", args.join(" "), e))?;
+        if o.code != Some(0) {
+            return Err(format!("bcdedit {} trả mã {:?}: {}", args.join(" "), o.code, bcdboot_output_text(&o)));
+        }
+        Ok(o)
+    };
+    run(log, &["/store", &store, "/create", "{bootmgr}", "/d", "Windows Boot Manager"])?;
+    let boot_dev = format!("partition={}:", boot_letter);
+    let win_dev = format!("partition={}:", windows_letter);
+    run(log, &["/store", &store, "/set", "{bootmgr}", "device", &boot_dev])?;
+    let created = run(log, &["/store", &store, "/create", "/d", "Windows", "/application", "osloader"])?;
+    let guid = parse_bcd_guid(&format!("{}\n{}", created.stdout, created.stderr))
+        .ok_or_else(|| "không đọc được GUID osloader từ bcdedit /create".to_string())?;
+    log.line(&format!("[Chốt boot thủ công] osloader GUID {}", guid));
+    for (elem, val) in [
+        ("device", win_dev.as_str()), ("osdevice", win_dev.as_str()),
+        ("path", loader_path), ("systemroot", "\\Windows"),
+        ("description", "Windows"), ("nx", "OptIn"), ("detecthal", "Yes"),
+    ] {
+        run(log, &["/store", &store, "/set", &guid, elem, val])?;
+    }
+    run(log, &["/store", &store, "/set", "{bootmgr}", "default", &guid])?;
+    run(log, &["/store", &store, "/displayorder", &guid])?;
+    run(log, &["/store", &store, "/timeout", "5"])?;
+    let missing = verify_boot_files(boot_letter, uefi);
+    if !missing.is_empty() {
+        return Err(format!("thủ công xong vẫn thiếu: {}", missing.join(", ")));
+    }
+    log.line("[Chốt boot thủ công] BCD + file boot đã kiểm chứng thật.");
+    Ok(())
+}
+
+/// (v0.7.64) Chốt boot 3 đường, tổng dưới ~60s, không treo:
+/// 1) bcdboot trực tiếp 15s; 2) bcdboot SYSTEM 20s (kill thật);
+/// 3) thủ công chép bootmgfw + bcdedit createstore.
+/// Mỗi đường log rõ + kiểm chứng file thật mới tính đạt.
+pub fn finalize_boot_files(log: &Arc<Logger>, windows_letter: char, boot_letter: char, uefi: bool) -> Result<String, String> {
+    let bcdboot_path = format!("{}:\\Windows\\System32\\bcdboot.exe", windows_letter);
+    let bcdboot_s = if std::path::Path::new(&bcdboot_path).exists() { bcdboot_path } else { "bcdboot".to_string() };
+    let win_arg = format!("{}:\\Windows", windows_letter);
+    let s_arg = format!("{}:", boot_letter);
+    let fw = if uefi { "UEFI" } else { "BIOS" };
+    let args: Vec<&str> = vec![&win_arg, "/s", &s_arg, "/f", fw, "/l", "en-us"];
+    let mut errors: Vec<String> = Vec::new();
+    let t0 = std::time::Instant::now();
+    for (idx, (name, secs)) in [("bcdboot trực tiếp", 15u64), ("bcdboot SYSTEM", 20u64)].iter().enumerate() {
+        if idx == 1 && !sys::running_in_winpe() { continue; }
+        log.line(&format!("[Chốt boot] Đường {}/3: {} (timeout {}s)…", idx + 1, name, secs));
+        let r = if idx == 0 {
+            sys::run_direct_logged_timeout(log, &bcdboot_s, &args, std::time::Duration::from_secs(*secs))
+        } else {
+            sys::run_system_logged_timeout(log, &bcdboot_s, &args, std::time::Duration::from_secs(*secs))
+        };
+        match r {
+            Ok(o) => {
+                let missing = verify_boot_files(boot_letter, uefi);
+                if o.code == Some(0) && missing.is_empty() {
+                    log.line(&format!("[Chốt boot] Đường {} đạt sau {:.0}s — file boot thật đã kiểm chứng.", name, t0.elapsed().as_secs_f32()));
+                    return Ok(name.to_string());
+                }
+                errors.push(format!("{}: mã {:?}, thiếu [{}], output: {}", name, o.code, missing.join(", "), bcdboot_output_text(&o)));
+            }
+            Err(e) => errors.push(format!("{}: {}", name, e)),
+        }
+        log.line(&format!("[Chốt boot] Đường {} chưa đạt ({:.0}s) — chuyển đường kế.", name, t0.elapsed().as_secs_f32()));
+    }
+    match manual_boot_fallback(log, windows_letter, boot_letter, uefi) {
+        Ok(()) => {
+            log.line(&format!("[Chốt boot] Đường thủ công đạt sau {:.0}s.", t0.elapsed().as_secs_f32()));
+            Ok("thủ công bcdedit".to_string())
+        }
+        Err(e) => Err(format!("chốt boot thất bại cả 3 đường sau {:.0}s. {} | thủ công: {}",
+            t0.elapsed().as_secs_f32(), errors.join(" | "), e)),
+    }
+}
+
+/// (v0.7.64) Chốt boot khi đã biết ký tự phân vùng boot (wipe/
+/// rebuild) — cùng 3 đường + chuẩn hoá entry như finalize_boot.
+pub fn finalize_boot_on_letter(log: &Arc<Logger>, windows_letter: char, boot_letter: char, uefi: bool) -> Result<String, String> {
+    let route = finalize_boot_files(log, windows_letter, boot_letter, uefi)?;
+    normalize_boot_entry(log, boot_letter, uefi);
+    Ok(route)
+}
+
 /// Chuẩn hoá entry boot NGAY SAU bcdboot (v0.7.25) — sửa lỗi
 /// 0xEF (CRITICAL_PROCESS_DIED) ở lần boot đầu của ảnh rút gọn.
 ///
@@ -1554,7 +2457,7 @@ pub fn normalize_boot_entry(log: &Arc<Logger>, boot_letter: char, uefi: bool) {
     } else {
         format!("{}:\\Boot\\BCD", boot_letter)
     };
-    match cmd::run_capture("bcdedit", &["/store", &store, "/enum", "{default}"]) {
+    match run_bcdedit(log, &["/store", &store, "/enum", "{default}"]) {
         Ok(out) => {
             let mut seen = false;
             for line in out.stdout.lines() {
@@ -1586,11 +2489,7 @@ pub fn normalize_boot_entry(log: &Arc<Logger>, boot_letter: char, uefi: bool) {
         "\\Windows\\system32\\winload.exe"
     };
     for (elem, val) in [("path", loader), ("systemroot", "\\Windows")] {
-        match cmd::run_logged(
-            log,
-            "bcdedit",
-            &["/store", &store, "/set", "{default}", elem, val],
-        ) {
+        match run_bcdedit(log, &["/store", &store, "/set", "{default}", elem, val]) {
             Ok(o) if o.code == Some(0) => {
                 log.line(&format!(
                     "[Cơ chế] Đã chuẩn hoá entry boot (v0.7.25): {} = {}",
@@ -1613,6 +2512,645 @@ pub fn normalize_boot_entry(log: &Arc<Logger>, boot_letter: char, uefi: bool) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// TỰ TẠO PHÂN VÙNG BOOT KHI CÀI THEO PHÂN VÙNG — v0.7.61
+//
+// Ca thực địa 2026-12-30 (VM w11, PhoenixPE): đĩa GPT chỉ có
+// C: Windows 65,1GB + D: data 61,9GB, KHÔNG có ESP. DISM bung
+// 100% rồi finalize_boot chết ở bcdboot vì không có phân vùng
+// EFI System. Windows Setup khi cài vào phân vùng trên đĩa
+// như vậy tự thu nhỏ phân vùng đích để tạo ESP/MSR — tool
+// nay làm đúng vậy, và kiểm layout TRƯỚC format/DISM:
+//
+// - GPT + UEFI, thiếu ESP: thu nhỏ CHÍNH phân vùng đích
+//   280MB (ESP 260MB FAT32 đúng GUID loại + MSR 16MB nếu
+//   chưa có), hoặc dùng khoảng Unallocated sẵn có trên cùng
+//   đĩa nếu đủ lớn. Tuyệt đối không đụng phân vùng khác
+//   (D data giữ nguyên offset/dung lượng).
+// - MBR + BIOS, thiếu System Reserved: thu nhỏ đích 104MB
+//   tạo System Reserved 100MB NTFS active (nếu còn slot
+//   primary); hết slot thì boot từ chính phân vùng Windows
+//   và đặt active cho nó.
+// - Có ESP/System rồi: dùng lại (chỉ format lại khi hệ file
+//   không phải FAT32/NTFS tương ứng — phân vùng boot hỏng).
+// - finalize_boot gọi ensure_boot_partition trước, nên ca
+//   "Windows đã bung xong chỉ thiếu ESP" cứu được bằng nút
+//   Cứu boot mà không cài lại từ đầu.
+// ---------------------------------------------------------------------------
+
+pub const EFI_PART_MB: u64 = 260;
+pub const MSR_PART_MB: u64 = 16;
+pub const SYSTEM_PART_MB: u64 = 100;
+pub const RECOVERY_PART_MB: u64 = 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BootLayoutAction {
+    /// Đã có phân vùng boot dùng lại được.
+    Existing,
+    /// GPT/UEFI thiếu ESP: tạo ESP (+MSR nếu need_msr), thu
+    /// nhỏ phân vùng đích shrink_mb (0 = dùng Unallocated sẵn).
+    CreateEfi { shrink_mb: u64, need_msr: bool, need_recovery: bool },
+    /// Đã có ESP/System nhưng thiếu Recovery: cắt từ đích tạo
+    /// Recovery 1024MB như Setup, không đụng data (v0.7.62).
+    CreateRecovery { shrink_mb: u64 },
+    /// MBR/BIOS thiếu System Reserved: tạo mới, thu nhỏ đích.
+    CreateSystem { shrink_mb: u64, need_recovery: bool },
+    /// MBR hết slot primary: boot từ chính phân vùng Windows.
+    SelfBootActive,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootLayoutPlan {
+    pub disk_number: u32,
+    pub action: BootLayoutAction,
+    pub describe_vi: String,
+}
+
+/// Phán quyết layout thuần (test được không cần đĩa thật).
+pub fn plan_boot_layout(
+    style: PartitionStyle,
+    uefi: bool,
+    has_efi: bool,
+    has_msr: bool,
+    has_system: bool,
+    has_recovery: bool,
+    partition_count: usize,
+    largest_gap_mb: u64,
+) -> Result<BootLayoutAction, String> {
+    if uefi {
+        match style {
+            PartitionStyle::Gpt => {
+                if has_efi && has_recovery {
+                    Ok(BootLayoutAction::Existing)
+                } else if has_efi {
+                    let need = RECOVERY_PART_MB;
+                    let shrink_mb = if largest_gap_mb >= need + 4 { 0 } else { need + 4 };
+                    Ok(BootLayoutAction::CreateRecovery { shrink_mb })
+                } else {
+                    let need = EFI_PART_MB
+                        + if has_msr { 0 } else { MSR_PART_MB }
+                        + if has_recovery { 0 } else { RECOVERY_PART_MB };
+                    let shrink_mb = if largest_gap_mb >= need + 4 {
+                        0
+                    } else {
+                        need + 4
+                    };
+                    Ok(BootLayoutAction::CreateEfi {
+                        shrink_mb,
+                        need_msr: !has_msr,
+                        need_recovery: !has_recovery,
+                    })
+                }
+            }
+            PartitionStyle::Mbr => Err(
+                "đĩa đích là MBR nhưng máy đang boot UEFI — không tạo được ESP trên đĩa MBR. \
+                 Hãy chọn chế độ TOÀN BỘ Ổ ĐĨA (xoá & chia lại GPT, mất mọi phân vùng trên đĩa) \
+                 hoặc đổi firmware sang BIOS/Legacy rồi cài lại."
+                    .to_string(),
+            ),
+            PartitionStyle::Unknown => Err(
+                "không xác định được kiểu đĩa đích (GPT/MBR) — không phán quyết được layout boot. Dừng trước khi format."
+                    .to_string(),
+            ),
+        }
+    } else {
+        match style {
+            PartitionStyle::Mbr => {
+                if has_system && (has_recovery || partition_count >= 4) {
+                    Ok(BootLayoutAction::Existing)
+                } else if has_system {
+                    let need = RECOVERY_PART_MB;
+                    let shrink_mb = if largest_gap_mb >= need + 4 { 0 } else { need + 4 };
+                    Ok(BootLayoutAction::CreateRecovery { shrink_mb })
+                } else if partition_count >= 4 {
+                    Ok(BootLayoutAction::SelfBootActive)
+                } else {
+                    let need_recovery = !has_recovery && partition_count <= 2;
+                    let need = SYSTEM_PART_MB + if need_recovery { RECOVERY_PART_MB } else { 0 };
+                    let shrink_mb = if largest_gap_mb >= need + 4 { 0 } else { need + 4 };
+                    Ok(BootLayoutAction::CreateSystem { shrink_mb, need_recovery })
+                }
+            }
+            PartitionStyle::Gpt => Err(
+                "đĩa đích là GPT nhưng máy đang boot BIOS/Legacy — Windows BIOS không boot từ đĩa GPT. \
+                 Hãy bật UEFI trong firmware, hoặc chọn TOÀN BỘ Ổ ĐĨA để chia lại MBR."
+                    .to_string(),
+            ),
+            PartitionStyle::Unknown => Err(
+                "không xác định được kiểu đĩa đích (GPT/MBR) — không phán quyết được layout boot. Dừng trước khi format."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Khoảng Unallocated lớn nhất (MB) trên đĩa theo layout phân
+/// vùng — dùng để khỏi thu nhỏ đích nếu đã có chỗ trống.
+fn largest_gap_mb(disk: &PhysicalDisk) -> u64 {
+    let mut parts: Vec<&DiskPartition> = disk.partitions.iter().collect();
+    parts.sort_by_key(|p| p.offset);
+    let mut cursor: u64 = 0;
+    let mut best: u64 = 0;
+    for p in &parts {
+        if p.offset > cursor {
+            best = best.max((p.offset - cursor) / MB);
+        }
+        cursor = cursor.max(p.offset + p.size);
+    }
+    if disk.size > cursor {
+        best = best.max((disk.size - cursor) / MB);
+    }
+    best
+}
+
+fn disk_and_target(
+    windows_letter: char,
+) -> Result<(PhysicalDisk, DiskPartition, Vec<String>), String> {
+    let disk_number = volume_disk_number(windows_letter).ok_or_else(|| {
+        format!(
+            "không xác định được phân vùng {}: nằm trên đĩa vật lý nào — không kiểm layout boot được. Dừng.",
+            windows_letter
+        )
+    })?;
+    let enumeration = enumerate_disks();
+    let mut diag = enumeration.diag.clone();
+    let mut disk = enumeration
+        .disks
+        .iter()
+        .find(|d| d.number == disk_number)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "không liệt kê lại được đĩa {} (đĩa chứa phân vùng {}:). Dừng.",
+                disk_number, windows_letter
+            )
+        })?;
+    // (v0.7.63) Nhận diện ESP/MSR/Recovery bằng diskpart detail
+    // partition — đường chắc chắn trong WinPE không PowerShell,
+    // để ESP đã có không bị phán "chưa có" rồi tạo trùng.
+    merge_diskpart_kinds(&mut disk, &mut diag);
+    let target = disk
+        .partitions
+        .iter()
+        .find(|p| p.letter == Some(windows_letter))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "không thấy phân vùng {}: trong layout đĩa {}. Layout:\n{}",
+                windows_letter,
+                disk_number,
+                disk.describe_partitions()
+            )
+        })?;
+    Ok((disk, target, diag))
+}
+
+/// Tiền kiểm layout boot TRƯỚC format/DISM (v0.7.61): thiếu
+/// ESP/System mà tạo được thì ghi kế hoạch; không tạo được
+/// thì Err ngay — không bung ảnh xong mới chết ở bcdboot.
+/// `will_format`: đích sắp format nên không đòi chỗ trống
+/// hiện tại cho bước thu nhỏ (thu nhỏ sau format, ổ rỗng).
+pub fn preflight_boot_layout(
+    log: &Arc<Logger>,
+    windows_letter: char,
+    uefi: bool,
+    will_format: bool,
+) -> Result<BootLayoutPlan, String> {
+    let t0 = std::time::Instant::now();
+    let (disk, target, diag) = disk_and_target(windows_letter)?;
+    for line in &diag {
+        log.line(&format!("  [liệt kê tiền kiểm layout] {}", line));
+    }
+    log.line(&format!("[Thời gian] Tiền kiểm layout liệt kê: {:.1}s", t0.elapsed().as_secs_f32()));
+    if disk.from_fallback {
+        log.line("CẢNH BÁO tiền kiểm layout: đĩa liệt kê bằng đường dự phòng, danh sách phân vùng có thể thiếu ESP không ký tự ổ — vẫn phán quyết theo dữ liệu hiện có, bước tạo ESP sẽ đối chiếu lại bằng liệt kê thật trước khi đụng đĩa.");
+    }
+    let action = plan_boot_layout(
+        disk.style,
+        uefi,
+        disk.has_efi_partition(),
+        disk.partitions.iter().any(|p| p.kind == PartKind::Msr),
+        disk.partitions.iter().any(|p| p.kind == PartKind::System),
+        disk.partitions.iter().any(|p| p.kind == PartKind::Recovery),
+        disk.partitions.len(),
+        largest_gap_mb(&disk),
+    )?;
+    let shrink_mb = match &action {
+        BootLayoutAction::CreateEfi { shrink_mb, .. } => *shrink_mb,
+        BootLayoutAction::CreateRecovery { shrink_mb } => *shrink_mb,
+        BootLayoutAction::CreateSystem { shrink_mb, .. } => *shrink_mb,
+        _ => 0,
+    };
+    if shrink_mb > 0 {
+        if target.size < 20 * GB + shrink_mb * MB {
+            return Err(format!(
+                "phân vùng đích {}: chỉ có {} — thu nhỏ {}MB để tạo phân vùng boot sẽ làm phân vùng Windows quá chật. Dừng trước khi format.",
+                windows_letter,
+                sys::format_gb(target.size),
+                shrink_mb
+            ));
+        }
+        if !will_format {
+            let free = sys::list_fixed_drives()
+                .into_iter()
+                .find(|d| d.letter == windows_letter)
+                .map(|d| d.free)
+                .unwrap_or(0);
+            if free < (shrink_mb + 512) * MB {
+                return Err(format!(
+                    "phân vùng đích {}: còn trống {} — không đủ để thu nhỏ {}MB tạo phân vùng boot mà không format. \
+                     Hãy tick Format phân vùng đích, hoặc dọn trống thêm rồi thử lại. Dừng trước khi bung ảnh.",
+                    windows_letter,
+                    sys::format_gb(free),
+                    shrink_mb
+                ));
+            }
+        }
+    }
+    let describe_vi = match &action {
+        BootLayoutAction::Existing => format!(
+            "đĩa {} đã có phân vùng boot — dùng lại, không đụng layout",
+            disk.number
+        ),
+        BootLayoutAction::CreateRecovery { shrink_mb } => format!(
+            "đĩa {} đã có phân vùng boot nhưng thiếu Recovery — sẽ {}tạo Recovery {}MB NTFS như Windows Setup; phân vùng data giữ nguyên",
+            disk.number,
+            if *shrink_mb > 0 {
+                format!("thu nhỏ chính phân vùng {}: {}MB để ", windows_letter, shrink_mb)
+            } else {
+                String::new()
+            },
+            RECOVERY_PART_MB
+        ),
+        BootLayoutAction::CreateEfi { shrink_mb, need_msr, need_recovery } => {
+            if *shrink_mb > 0 {
+                format!(
+                    "đĩa {} GPT chưa có ESP — sẽ thu nhỏ chính phân vùng {}: {}MB để tạo ESP {}MB FAT32{}; các phân vùng khác giữ nguyên",
+                    disk.number,
+                    windows_letter,
+                    shrink_mb,
+                    EFI_PART_MB,
+                    &format!("{}{}", if *need_msr { " + MSR 16MB" } else { "" }, if *need_recovery { " + Recovery 1024MB" } else { "" })
+                )
+            } else {
+                format!(
+                    "đĩa {} GPT chưa có ESP — sẽ tạo ESP {}MB FAT32{} trong khoảng Unallocated sẵn có; các phân vùng khác giữ nguyên",
+                    disk.number,
+                    EFI_PART_MB,
+                    &format!("{}{}", if *need_msr { " + MSR 16MB" } else { "" }, if *need_recovery { " + Recovery 1024MB" } else { "" })
+                )
+            }
+        }
+        BootLayoutAction::CreateSystem { shrink_mb, need_recovery } => format!(
+            "đĩa {} MBR chưa có System Reserved — sẽ {}tạo System Reserved {}MB NTFS active{}; các phân vùng khác giữ nguyên",
+            disk.number,
+            if *shrink_mb > 0 {
+                format!("thu nhỏ chính phân vùng {}: {}MB để ", windows_letter, shrink_mb)
+            } else {
+                String::new()
+            },
+            SYSTEM_PART_MB,
+            if *need_recovery { " + Recovery 1024MB" } else { "" }
+        ),
+        BootLayoutAction::SelfBootActive => format!(
+            "đĩa {} MBR đã đủ 4 phân vùng primary — boot từ chính phân vùng {}: (đặt active)",
+            disk.number, windows_letter
+        ),
+    };
+    log.line(&format!("[Cơ chế] Tiền kiểm layout boot (v0.7.61): {}.", describe_vi));
+    log.line(&format!(
+        "Layout đĩa {} hiện tại:\n{}",
+        disk.number,
+        disk.describe_partitions()
+    ));
+    Ok(BootLayoutPlan {
+        disk_number: disk.number,
+        action,
+        describe_vi,
+    })
+}
+
+fn run_diskpart_logged(
+    log: &Arc<Logger>,
+    script: &str,
+    file_name: &str,
+    what: &str,
+) -> Result<(), String> {
+    log.line(&format!("--- diskpart script {} (nguyên văn) ---", what));
+    for line in script.lines() {
+        log.line(&format!("  | {}", line));
+    }
+    log.line("--- hết script ---");
+    let script_path = std::env::temp_dir().join(file_name);
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("không ghi được file script diskpart ({}): {}", what, e))?;
+    let sp = script_path.to_string_lossy().into_owned();
+    match cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(120)) {
+        Ok(out) if out.code == Some(0) => Ok(()),
+        Ok(out) => Err(format!(
+            "diskpart ({}) trả mã {:?} — xem output phía trên trong log",
+            what, out.code
+        )),
+        Err(e) => Err(format!("không chạy được diskpart ({}): {}", what, e)),
+    }
+}
+
+/// Thu nhỏ CHÍNH phân vùng đích lấy chỗ tạo phân vùng hệ thống
+/// (v0.7.62) — xác minh giảm thật, fail thì dừng, không đụng data.
+fn shrink_target(
+    log: &Arc<Logger>,
+    disk: &PhysicalDisk,
+    target: &DiskPartition,
+    windows_letter: char,
+    shrink_mb: u64,
+    what: &str,
+) -> Result<(), String> {
+    if shrink_mb == 0 {
+        return Ok(());
+    }
+    log.line(&format!(
+        "[Bước layout] Thu nhỏ chính phân vùng {}: {}MB để tạo {} — phân vùng data không đụng.",
+        windows_letter, shrink_mb, what
+    ));
+    let script = format!(
+        "select disk {}\r\nselect partition {}\r\nshrink desired={} minimum={}\r\nexit\r\n",
+        disk.number, target.number, shrink_mb, shrink_mb
+    );
+    run_diskpart_logged(log, &script, "qsu_shrink_target.txt", "thu nhỏ phân vùng đích")?;
+    let (_, target2, _) = disk_and_target(windows_letter)?;
+    if target2.size + 8 * MB > target.size {
+        return Err(format!(
+            "thu nhỏ phân vùng {}: không đạt (trước {}, sau {}) — không tạo phân vùng hệ thống mò. Hãy dọn trống/tắt hibernation rồi thử lại. Phân vùng data chưa bị đụng.",
+            windows_letter,
+            sys::format_gb(target.size),
+            sys::format_gb(target2.size)
+        ));
+    }
+    log.line(&format!(
+        "[Bước layout] Đã thu nhỏ {}: {} → {}.",
+        windows_letter,
+        sys::format_gb(target.size),
+        sys::format_gb(target2.size)
+    ));
+    Ok(())
+}
+
+/// Tạo Recovery 1024MB NTFS đúng loại (GPT GUID WinRE + attrs,
+/// MBR id 27) trong khoảng trống vừa cắt từ đích (v0.7.62).
+fn create_recovery_partition(
+    log: &Arc<Logger>,
+    disk: &PhysicalDisk,
+    windows_letter: char,
+    uefi: bool,
+) -> Result<char, String> {
+    let letter = pick_free_letter('R', &[windows_letter])
+        .ok_or_else(|| "không còn ký tự ổ trống để gán cho Recovery mới".to_string())?;
+    log.line(&format!(
+        "[Bước layout] Tạo Recovery {}MB NTFS trên đĩa {} (ký tự tạm {}:) như Windows Setup.",
+        RECOVERY_PART_MB, disk.number, letter
+    ));
+    let mut script = format!(
+        "select disk {}\r\ncreate partition primary size={}\r\nformat quick fs=ntfs label=\"Recovery\"\r\nassign letter={}\r\n",
+        disk.number, RECOVERY_PART_MB, letter
+    );
+    if uefi {
+        script.push_str("set id=\"de94bba4-06d1-4d40-a16a-bfd50179d6ac\"\r\ngpt attributes=0x8000000000000001\r\n");
+    } else {
+        script.push_str("set id=27\r\n");
+    }
+    script.push_str("exit\r\n");
+    run_diskpart_logged(log, &script, "qsu_create_recovery.txt", "tạo Recovery")?;
+    let (disk2, _, _) = disk_and_target(windows_letter)?;
+    if !disk2.partitions.iter().any(|p| p.kind == PartKind::Recovery) {
+        return Err(format!(
+            "diskpart báo xong nhưng liệt kê lại không thấy Recovery trên đĩa {}. Layout:\n{}",
+            disk.number,
+            disk2.describe_partitions()
+        ));
+    }
+    log.line("[Bước layout] Đã tạo Recovery đúng loại phân vùng, xác minh bằng liệt kê thật.");
+    Ok(letter)
+}
+
+/// Ký tự phân vùng boot ĐÃ CÓ (ESP/System), format lại ESP hỏng.
+fn existing_boot_letter(
+    log: &Arc<Logger>,
+    disk: &PhysicalDisk,
+    windows_letter: char,
+    uefi: bool,
+) -> Result<char, String> {
+    let boot = disk
+        .partitions
+        .iter()
+        .filter(|p| if uefi { p.kind == PartKind::Efi } else { p.kind == PartKind::System })
+        .max_by_key(|p| {
+            // Ưu tiên ESP có BCD/bootmgfw hợp lệ khi có nhiều ESP.
+            volume_letters(disk.number, p)
+                .iter()
+                .any(|&l| boot_files_valid(l)) as u8
+        })
+        .cloned()
+        .ok_or_else(|| "phân vùng boot biến mất giữa hai lần liệt kê".to_string())?;
+    log.line(&format!(
+        "[Bước layout] Đã có {} #{} trên đĩa {} — dùng lại, không tạo thêm.",
+        boot.kind.label_vi(),
+        boot.number,
+        disk.number
+    ));
+    if uefi && !boot.fs.is_empty() && !boot.fs.eq_ignore_ascii_case("FAT32") {
+        log.line(&format!(
+            "CẢNH BÁO: ESP trên đĩa {} có hệ file '{}' (không phải FAT32) — format lại FAT32 trước khi bcdboot.",
+            disk.number, boot.fs
+        ));
+        let script = format!(
+            "select disk {}\r\nselect partition {}\r\nformat quick fs=fat32 label=\"System\"\r\nexit\r\n",
+            disk.number, boot.number
+        );
+        run_diskpart_logged(log, &script, "qsu_esp_format.txt", "format lại ESP")?;
+    }
+    let ordinal = if boot.number > 0 { boot.number } else { 1 };
+    ensure_boot_letter(log, disk.number, &boot, ordinal, 'S', &[windows_letter])
+}
+
+/// Bảo đảm đĩa chứa phân vùng Windows đích có phân vùng boot
+/// dùng được (v0.7.61): thiếu thì tự tạo như Windows Setup
+/// (thu nhỏ chính phân vùng đích), có rồi thì dùng lại.
+/// Trả về ký tự ổ của phân vùng boot (None khi self-boot MBR
+/// — boot nằm trên chính phân vùng Windows).
+pub fn ensure_boot_partition(
+    log: &Arc<Logger>,
+    windows_letter: char,
+    uefi: bool,
+) -> Result<Option<char>, String> {
+    let t0 = std::time::Instant::now();
+    let (disk, target, diag) = disk_and_target(windows_letter)?;
+    for line in &diag {
+        log.line(&format!("  [liệt kê tạo phân vùng boot] {}", line));
+    }
+    log.line(&format!("[Thời gian] Ensure phân vùng boot liệt kê: {:.1}s", t0.elapsed().as_secs_f32()));
+    let action = plan_boot_layout(
+        disk.style,
+        uefi,
+        disk.has_efi_partition(),
+        disk.partitions.iter().any(|p| p.kind == PartKind::Msr),
+        disk.partitions.iter().any(|p| p.kind == PartKind::System),
+        disk.partitions.iter().any(|p| p.kind == PartKind::Recovery),
+        disk.partitions.len(),
+        largest_gap_mb(&disk),
+    )?;
+    match action {
+        BootLayoutAction::Existing => {
+            Ok(Some(existing_boot_letter(log, &disk, windows_letter, uefi)?))
+        }
+        BootLayoutAction::CreateRecovery { shrink_mb } => {
+            shrink_target(log, &disk, &target, windows_letter, shrink_mb, "Recovery")?;
+            create_recovery_partition(log, &disk, windows_letter, uefi)?;
+            let (disk2, _, _) = disk_and_target(windows_letter)?;
+            Ok(Some(existing_boot_letter(log, &disk2, windows_letter, uefi)?))
+        }
+        BootLayoutAction::SelfBootActive => {
+            let script = format!(
+                "select disk {}\r\nselect partition {}\r\nactive\r\nexit\r\n",
+                disk.number, target.number
+            );
+            run_diskpart_logged(log, &script, "qsu_set_active.txt", "đặt active phân vùng Windows")?;
+            log.line(&format!(
+                "[Cơ chế] Đã đặt active cho chính phân vùng Windows {}: trên đĩa {} (MBR hết slot primary).",
+                windows_letter, disk.number
+            ));
+            Ok(None)
+        }
+        BootLayoutAction::CreateEfi { shrink_mb, need_msr, need_recovery } => {
+            shrink_target(log, &disk, &target, windows_letter, shrink_mb, "ESP/MSR/Recovery")?;
+            let boot_letter = pick_free_letter('S', &[windows_letter])
+                .ok_or_else(|| "không còn ký tự ổ trống để gán cho ESP mới".to_string())?;
+            let mut script = format!(
+                "select disk {}\r\ncreate partition efi size={}\r\nformat quick fs=fat32 label=\"System\"\r\nassign letter={}\r\n",
+                disk.number, EFI_PART_MB, boot_letter
+            );
+            if need_msr {
+                script.push_str(&format!("create partition msr size={}\r\n", MSR_PART_MB));
+            }
+            script.push_str("exit\r\n");
+            run_diskpart_logged(log, &script, "qsu_create_esp.txt", "tạo ESP/MSR")?;
+            // Xác minh bằng liệt kê thật: ESP phải xuất hiện
+            // đúng GUID loại trên cùng đĩa.
+            let (disk3, _, _) = disk_and_target(windows_letter)?;
+            let esp = disk3
+                .partitions
+                .iter()
+                .find(|p| p.kind == PartKind::Efi)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "diskpart báo xong nhưng liệt kê lại không thấy ESP trên đĩa {}. Layout:\n{}",
+                        disk.number,
+                        disk3.describe_partitions()
+                    )
+                })?;
+            log.line(&format!(
+                "[Cơ chế] Đã tạo ESP {}MB FAT32 trên đĩa {} (phân vùng #{}){} — như Windows Setup, không đụng phân vùng data.",
+                EFI_PART_MB,
+                disk.number,
+                esp.number,
+                if need_msr { " + MSR 16MB" } else { "" }
+            ));
+            if need_recovery {
+                create_recovery_partition(log, &disk, windows_letter, true)?;
+            }
+            let ordinal = if esp.number > 0 { esp.number } else { 1 };
+            let letter = ensure_boot_letter(log, disk.number, &esp, ordinal, boot_letter, &[windows_letter])?;
+            Ok(Some(letter))
+        }
+        BootLayoutAction::CreateSystem { shrink_mb, need_recovery } => {
+            shrink_target(log, &disk, &target, windows_letter, shrink_mb, "System Reserved/Recovery")?;
+            let boot_letter = pick_free_letter('S', &[windows_letter])
+                .ok_or_else(|| "không còn ký tự ổ trống để gán cho System Reserved mới".to_string())?;
+            let script = format!(
+                "select disk {}\r\ncreate partition primary size={}\r\nformat quick fs=ntfs label=\"System Reserved\"\r\nactive\r\nassign letter={}\r\nexit\r\n",
+                disk.number, SYSTEM_PART_MB, boot_letter
+            );
+            run_diskpart_logged(log, &script, "qsu_create_system.txt", "tạo System Reserved")?;
+            let (disk3, _, _) = disk_and_target(windows_letter)?;
+            let sys_part = disk3
+                .partitions
+                .iter()
+                .find(|p| p.kind == PartKind::System)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "diskpart báo xong nhưng liệt kê lại không thấy System Reserved active trên đĩa {}. Layout:\n{}",
+                        disk.number,
+                        disk3.describe_partitions()
+                    )
+                })?;
+            log.line(&format!(
+                "[Cơ chế] Đã tạo System Reserved {}MB NTFS active trên đĩa {} (phân vùng #{}).",
+                SYSTEM_PART_MB, disk.number, sys_part.number
+            ));
+            if need_recovery {
+                create_recovery_partition(log, &disk, windows_letter, false)?;
+            }
+            let ordinal = if sys_part.number > 0 { sys_part.number } else { 1 };
+            let letter = ensure_boot_letter(log, disk.number, &sys_part, ordinal, boot_letter, &[windows_letter])?;
+            Ok(Some(letter))
+        }
+    }
+}
+
+#[cfg(test)]
+mod boot_layout_tests {
+    use super::*;
+
+    #[test]
+    fn gpt_uefi_thieu_esp_tao_esp_msr_thu_nho_dich() {
+        // Ca thật 30/12: GPT chỉ C + D data, không ESP/MSR.
+        let a = plan_boot_layout(PartitionStyle::Gpt, true, false, false, false, false, 2, 0).unwrap();
+        assert_eq!(a, BootLayoutAction::CreateEfi { shrink_mb: 1304, need_msr: true, need_recovery: true });
+    }
+
+    #[test]
+    fn gpt_uefi_co_esp_dung_lai() {
+        let a = plan_boot_layout(PartitionStyle::Gpt, true, true, true, false, true, 4, 0).unwrap();
+        assert_eq!(a, BootLayoutAction::Existing);
+    }
+
+    #[test]
+    fn gpt_uefi_thieu_esp_co_unallocated_khong_thu_nho() {
+        let a = plan_boot_layout(PartitionStyle::Gpt, true, false, true, false, false, 3, 2048).unwrap();
+        assert_eq!(a, BootLayoutAction::CreateEfi { shrink_mb: 0, need_msr: false, need_recovery: true });
+    }
+
+    #[test]
+    fn gpt_co_esp_thieu_recovery_cat_tu_dich() {
+        let a = plan_boot_layout(PartitionStyle::Gpt, true, true, true, false, false, 4, 0).unwrap();
+        assert_eq!(a, BootLayoutAction::CreateRecovery { shrink_mb: 1028 });
+    }
+
+    #[test]
+    fn mbr_uefi_dung_som() {
+        assert!(plan_boot_layout(PartitionStyle::Mbr, true, false, false, false, false, 2, 0).is_err());
+    }
+
+    #[test]
+    fn mbr_bios_thieu_system_tao_moi() {
+        let a = plan_boot_layout(PartitionStyle::Mbr, false, false, false, false, false, 2, 0).unwrap();
+        assert_eq!(a, BootLayoutAction::CreateSystem { shrink_mb: 1128, need_recovery: true });
+    }
+
+    #[test]
+    fn mbr_bios_het_slot_self_boot() {
+        let a = plan_boot_layout(PartitionStyle::Mbr, false, false, false, false, false, 4, 0).unwrap();
+        assert_eq!(a, BootLayoutAction::SelfBootActive);
+    }
+
+    #[test]
+    fn gpt_bios_dung_som() {
+        assert!(plan_boot_layout(PartitionStyle::Gpt, false, true, true, false, true, 4, 0).is_err());
+    }
+}
+
 /// Chốt boot cho ca cài THEO PHÂN VÙNG: xem khối chú thích ở
 /// trên. `windows_letter` là ký tự ổ của phân vùng Windows VỪA
 /// bung ảnh xong; `uefi` là chế độ firmware của ca cài.
@@ -1621,6 +3159,22 @@ pub fn finalize_boot(
     windows_letter: char,
     uefi: bool,
 ) -> Result<BootFinalize, String> {
+    finalize_boot_ex(log, windows_letter, uefi, true)
+}
+
+/// Như finalize_boot; `with_winre=false` cho hồ sơ Tiny11 Core
+/// (bỏ WinRE theo tuỳ chọn hiện có — Recovery vẫn tạo, để trống).
+pub fn finalize_boot_ex(
+    log: &Arc<Logger>,
+    windows_letter: char,
+    uefi: bool,
+    with_winre: bool,
+) -> Result<BootFinalize, String> {
+    // (v0.7.61) Thiếu ESP/System thì tự tạo như Windows Setup
+    // ngay tại chốt boot — cứu ca Windows đã bung xong chỉ
+    // thiếu phân vùng boot, không cài lại từ đầu.
+    ensure_boot_partition(log, windows_letter, uefi)
+        .map_err(|e| format!("tạo/kiểm phân vùng boot: {}", e))?;
     log.line("[Cơ chế] Chốt boot (v0.7.19): phân vùng boot được tìm TRÊN CÙNG ĐĨA VẬT LÝ với phân vùng Windows đích — GPT theo GUID loại phân vùng EFI System, MBR theo System Reserved đang active — thiếu ký tự ổ thì tự gán bằng cơ chế tự chữa của v0.7.16; bcdboot chỉ được tính là xong khi kiểm chứng được file boot thật trên phân vùng boot, và lỗi (nếu có) mang theo nguyên văn output của bcdboot.");
     let disk_number = volume_disk_number(windows_letter).ok_or_else(|| {
         format!(
@@ -1632,16 +3186,24 @@ pub fn finalize_boot(
     for line in &enumeration.diag {
         log.line(&format!("  [liệt kê trước chốt boot] {}", line));
     }
-    let disk = enumeration
+    let mut disk = enumeration
         .disks
         .iter()
         .find(|d| d.number == disk_number)
+        .cloned()
         .ok_or_else(|| {
             format!(
                 "không liệt kê lại được đĩa {} (đĩa chứa phân vùng Windows {}:) tại bước chốt boot. Dừng.",
                 disk_number, windows_letter
             )
         })?;
+    // (v0.7.63) Cùng nguồn nhận diện ESP như tiền kiểm/ensure.
+    let mut merge_diag: Vec<String> = Vec::new();
+    merge_diskpart_kinds(&mut disk, &mut merge_diag);
+    for line in &merge_diag {
+        log.line(&format!("  [liệt kê trước chốt boot] {}", line));
+    }
+    let disk = &disk;
     log.line(&format!(
         "Đĩa của phân vùng Windows {}:: {}",
         windows_letter,
@@ -1651,7 +3213,15 @@ pub fn finalize_boot(
     // --- Định vị phân vùng boot TRÊN CHÍNH ĐĨA NÀY ---
     let mut self_boot = false;
     let boot_part: DiskPartition = if uefi {
-        match disk.partitions.iter().find(|p| p.kind == PartKind::Efi) {
+        match disk
+            .partitions
+            .iter()
+            .filter(|p| p.kind == PartKind::Efi)
+            .max_by_key(|p| {
+                volume_letters(disk.number, p)
+                    .iter()
+                    .any(|&l| boot_files_valid(l)) as u8
+            }) {
             Some(p) => p.clone(),
             None => {
                 return Err(format!(
@@ -1710,47 +3280,47 @@ pub fn finalize_boot(
             .map_err(|e| format!("chốt boot: {}", e))?
     };
 
-    // --- Chạy bcdboot (thu trọn output) + kiểm chứng file thật ---
-    let bcdboot_path = std::path::Path::new(&format!(
-        "{}:\\Windows\\System32\\bcdboot.exe",
-        windows_letter
-    ))
-    .to_path_buf();
-    let bcdboot_s = if bcdboot_path.exists() {
-        bcdboot_path.to_string_lossy().into_owned()
-    } else {
-        "bcdboot".to_string()
-    };
-    let win_arg = format!("{}:\\Windows", windows_letter);
-    let s_arg = format!("{}:", boot_letter);
-    let fw = if uefi { "UEFI" } else { "BIOS" };
-    let mut last_detail = String::new();
-    for attempt in 1..=2u32 {
-        if attempt > 1 {
-            log.line("Chốt boot: lần chạy bcdboot trước chưa đạt (mã thoát hoặc thiếu file boot) — chạy lại một lần.");
-        }
-        let out = cmd::run_logged(log, &bcdboot_s, &[&win_arg, "/s", &s_arg, "/f", fw])
-            .map_err(|e| format!("không chạy được bcdboot: {}", e))?;
-        let missing = verify_boot_files(boot_letter, uefi);
-        if out.code == Some(0) && missing.is_empty() {
+    // --- Chốt boot 3 đường .64 (trực tiếp/SYSTEM/thủ công) ---
+    match finalize_boot_files(log, windows_letter, boot_letter, uefi) {
+        Ok(route) => {
             log.line(&format!(
-                "[Cơ chế] Chốt boot xong: đĩa {} — phân vùng boot #{} = {}: — bcdboot /f {} đạt, đã kiểm chứng file boot thật trên {}: ({}).",
-                disk_number,
-                boot_part.number,
-                boot_letter,
-                fw,
-                boot_letter,
-                if uefi {
-                    "EFI\\Microsoft\\Boot\\bootmgfw.efi + BCD"
-                } else {
-                    "bootmgr + Boot\\BCD"
-                }
+                "[Cơ chế] Chốt boot xong: đĩa {} — phân vùng boot #{} = {}: — đường {} đạt, đã kiểm chứng file boot thật trên {}: ({}).",
+                disk_number, boot_part.number, boot_letter, route, boot_letter,
+                if uefi { "EFI\\Microsoft\\Boot\\bootmgfw.efi + BCD" } else { "bootmgr + Boot\\BCD" }
             ));
-            // v0.7.25: chuẩn hoá entry boot ngay trong bước chốt
-            // boot dùng chung — path/systemroot có thể bị bcdboot
-            // dựng sai từ BCD-Template của ảnh rút gọn (lỗi 0xEF
-            // ở lần boot đầu, xem normalize_boot_entry).
             normalize_boot_entry(log, boot_letter, uefi);
+            if with_winre {
+                let rec = disk.partitions.iter().find(|p| p.kind == PartKind::Recovery).cloned()
+                    .or_else(|| enumerate_disks().disks.iter().find(|d| d.number == disk_number)
+                        .and_then(|d| d.partitions.iter().find(|p| p.kind == PartKind::Recovery).cloned()));
+                if let Some(rec) = rec {
+                    let ordinal = if rec.number > 0 { rec.number } else { 1 };
+                    match ensure_boot_letter(log, disk_number, &rec, ordinal, 'R', &[windows_letter, boot_letter]) {
+                        Ok(rec_letter) => {
+                            log.line(&format!("[Bước WinRE] Chép Winre.wim vào Recovery {}: + đăng ký reagentc.", rec_letter));
+                            copy_winre(log, windows_letter, rec_letter);
+                        }
+                        Err(e) => log.line(&format!("CẢNH BÁO: không gán được ký tự cho Recovery để chép WinRE: {}", e)),
+                    }
+                }
+            }
+            // (v0.7.63) Gỡ ký tự ổ tạm của ESP/Recovery sau khi
+            // chốt xong — không để SYSTEM/Recovery sót ký tự
+            // G-U trong This PC như ca 14:08.
+            if !self_boot {
+                for l in volume_letters(disk_number, &boot_part) {
+                    if l != windows_letter {
+                        remove_drive_letter(log, l);
+                    }
+                }
+                if let Some(rec) = disk.partitions.iter().find(|p| p.kind == PartKind::Recovery) {
+                    for l in volume_letters(disk_number, rec) {
+                        if l != windows_letter {
+                            remove_drive_letter(log, l);
+                        }
+                    }
+                }
+            }
             return Ok(BootFinalize {
                 boot_letter,
                 disk_number,
@@ -1759,23 +3329,11 @@ pub fn finalize_boot(
                 self_boot,
             });
         }
-        last_detail = format!(
-            "bcdboot trả mã {:?}; kiểm chứng trên {}: còn thiếu: {} — output bcdboot: {}",
-            out.code,
-            boot_letter,
-            if missing.is_empty() {
-                "(không thiếu file nào — mã thoát là vấn đề)".to_string()
-            } else {
-                missing.join(", ")
-            },
-            bcdboot_output_text(&out)
-        );
-        log.line(&format!("Chốt boot lần {} chưa đạt: {}", attempt, last_detail));
+        Err(e) => Err(format!(
+            "chốt boot thất bại (đích boot: phân vùng #{} trên đĩa {}, ký tự {}:). {}",
+            boot_part.number, disk_number, boot_letter, e
+        )),
     }
-    Err(format!(
-        "bcdboot thất bại sau 2 lần chạy (đích boot: phân vùng #{} trên đĩa {}, ký tự {}:). {}",
-        boot_part.number, disk_number, boot_letter, last_detail
-    ))
 }
 
 /// Kết quả sau wipe/rebuild: ký tự ổ THẬT của các phân vùng mới
@@ -1851,7 +3409,7 @@ pub fn execute_wipe(
     std::fs::write(&script_path, &script)
         .map_err(|e| format!("không ghi được file script diskpart: {}", e))?;
     let sp = script_path.to_string_lossy().into_owned();
-    let out = cmd::run_logged(log, "diskpart", &["/s", &sp])
+    let out = cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(180))
         .map_err(|e| format!("không chạy được diskpart: {}", e))?;
     if out.code != Some(0) {
         return Err(format!("diskpart trả mã {:?} — kiểm tra log.", out.code));
@@ -2218,7 +3776,7 @@ pub fn execute_rebuild(
     std::fs::write(&script_path, &script)
         .map_err(|e| format!("không ghi được file script diskpart: {}", e))?;
     let sp = script_path.to_string_lossy().into_owned();
-    let out = cmd::run_logged(log, "diskpart", &["/s", &sp])
+    let out = cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(180))
         .map_err(|e| format!("không chạy được diskpart: {}", e))?;
     if out.code != Some(0) {
         return Err(format!("diskpart trả mã {:?} — kiểm tra log.", out.code));
@@ -2461,10 +4019,11 @@ pub fn copy_winre(log: &Arc<Logger>, windows_letter: char, recovery_letter: char
     // Đăng ký WinRE offline (best-effort)
     let path_arg = format!("{}:\\Recovery\\WindowsRE", recovery_letter);
     let target_arg = format!("{}:\\Windows", windows_letter);
-    match cmd::run_logged(
+    match sys::run_privileged_logged_timeout(
         log,
         "reagentc",
         &["/setreimage", "/path", &path_arg, "/target", &target_arg],
+        std::time::Duration::from_secs(120),
     ) {
         Ok(out) if out.code == Some(0) => log.line("reagentc /setreimage: OK."),
         Ok(out) => log.line(&format!(
@@ -2477,4 +4036,15 @@ pub fn copy_winre(log: &Arc<Logger>, windows_letter: char, recovery_letter: char
         )),
     }
     true
+}
+
+#[cfg(test)]
+mod boot64_tests {
+    use super::parse_bcd_guid;
+    #[test]
+    fn parse_guid_osloader() {
+        assert_eq!(parse_bcd_guid("The entry {12345678-1234-1234-1234-123456789abc} was successfully created.").as_deref(),
+            Some("{12345678-1234-1234-1234-123456789abc}"));
+        assert_eq!(parse_bcd_guid("no guid {bootmgr}"), None);
+    }
 }

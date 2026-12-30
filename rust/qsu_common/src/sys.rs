@@ -251,10 +251,754 @@ pub fn check_dism_rights(log: &Arc<Logger>) -> Result<(), String> {
         log.line(&status);
         Ok(())
     } else {
-        let msg = format!("{}. Chưa bật được {}. Có nguy cơ lỗi 1314. Dùng WinPE chuẩn có đủ quyền triển khai Windows.", status, missing.join(", "));
+        // (v0.7.55) Nếu đã thử tự chữa qua shell mà vẫn thiếu quyền,
+        // thông báo phải nói rõ — tránh anh tưởng bản này chưa tự chữa.
+        let healed = if std::env::var_os(HEAL_TRIED_ENV).is_some() {
+            " Đã thử tự chữa bằng cách mở lại qua explorer.exe (token của shell) mà vẫn thiếu quyền."
+        } else {
+            ""
+        };
+        let msg = format!("{}. Chưa bật được {}.{} Có nguy cơ lỗi 1314. Dùng WinPE chuẩn có đủ quyền triển khai Windows.", status, missing.join(", "), healed);
         log.line(&msg);
         Err(msg)
     }
+}
+
+/// Biến môi trường đánh dấu "đã thử tự chữa token qua shell trong
+/// phiên này" — launcher đặt trước UI, module nhúng thừa hưởng, để
+/// preflight nói rõ đã thử tự chữa (v0.7.55).
+pub const HEAL_TRIED_ENV: &str = "QSU_HEAL_TRIED";
+
+/// (v0.7.57) Đánh dấu bản mở lại qua shell đang chờ báo sống —
+/// giá trị là stem của exe. Module gọi report_heal_alive() sau
+/// khi cửa sổ UI dựng xong; trước đó tuyệt đối không báo sống.
+pub const HEAL_ALIVE_PENDING_ENV: &str = "QSU_HEAL_ALIVE_PENDING";
+
+/// Báo cho bản gốc đang chờ rằng bản mở lại qua shell ĐÃ dựng
+/// xong giao diện. Gọi ngay sau build_ui. Không có dấu chờ thì
+/// không làm gì (mở bình thường).
+pub fn report_heal_alive() {
+    let Some(stem) = std::env::var_os(HEAL_ALIVE_PENDING_ENV) else {
+        return;
+    };
+    std::env::remove_var(HEAL_ALIVE_PENDING_ENV);
+    let alive = std::env::temp_dir().join(format!(
+        "qsu_shell_relaunch_{}.alive",
+        stem.to_string_lossy()
+    ));
+    let _ = std::fs::write(&alive, format!("{}", std::process::id()));
+    crate::log::unified_line(
+        "heal: giao diện đã dựng xong — báo sống cho bản gốc",
+    );
+}
+
+/// Quyết định tự chữa token (v0.7.56) — tách thuần để unit test:
+/// ngoài WinPE không bao giờ tự chữa; tem tươi nghĩa là đây là bản
+/// đã mở lại qua shell (chạy tiếp hiện UI, báo sống cho bản gốc);
+/// quyền đủ thì mở thẳng; còn lại mới thử mở lại qua shell.
+#[derive(Debug, PartialEq, Eq)]
+enum HealDecision {
+    SkipNotWinPe,
+    RelaunchedCopy,
+    SkipRightsOk,
+    TryRelaunch,
+}
+
+fn heal_decision(in_winpe: bool, stamp_fresh: bool, rights_ok: bool) -> HealDecision {
+    if !in_winpe {
+        HealDecision::SkipNotWinPe
+    } else if stamp_fresh {
+        HealDecision::RelaunchedCopy
+    } else if rights_ok {
+        HealDecision::SkipRightsOk
+    } else {
+        HealDecision::TryRelaunch
+    }
+}
+
+/// (v0.7.54, sửa v0.7.56) Tự chữa token thiếu quyền DISM trong WinPE:
+/// mở lại chính tiến trình qua explorer.exe (tiến trình do shell tạo,
+/// nhận token của shell). Kích hoạt khi BẤT KỲ quyền nào trong 5
+/// quyền không bật được. Launcher gọi trước UI nên module nhúng một
+/// cửa sổ kế thừa token sạch; module gọi khi chạy độc lập.
+///
+/// v0.7.55 lỗi thực địa "mở launcher tự out": bản gốc thoát ngay khi
+/// ShellExecuteW trả >32, nhưng mã đó chỉ nói explorer.exe nhận
+/// lệnh — shell WinPE mod có thể không sinh tiến trình mới nào,
+/// thành ra không còn cửa sổ nào. v0.7.56: bản gốc CHỜ tối đa 15
+/// giây file báo sống (chỉ ghi sau khi UI dựng xong, v0.7.57) của bản mở lại; xác nhận được bản mới sống
+/// mới thoát, không xác nhận được thì bản gốc CHẠY TIẾP hiện UI
+/// (không bao giờ out trắng) và preflight dừng trước format.
+/// Trả true = bản mới đã sống, tiến trình hiện tại thoát ngay.
+pub fn heal_dism_token_via_explorer() -> bool {
+    // Tem + file báo sống theo từng exe (v0.7.55): tem launcher
+    // không chặn oan module chạy độc lập và ngược lại.
+    let stem = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "qsu".into());
+    let stamp = std::env::temp_dir().join(format!("qsu_shell_relaunch_{}.stamp", stem));
+    let alive = std::env::temp_dir().join(format!("qsu_shell_relaunch_{}.alive", stem));
+    let stamp_fresh = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e.as_secs() < 120).unwrap_or(false))
+        .unwrap_or(false);
+    let in_winpe = running_in_winpe();
+    // Chỉ kiểm quyền khi thật sự cần quyết định mở lại: ngoài WinPE
+    // và bản đã mở lại đều không kiểm (tránh log nhiễu + chậm mở).
+    let rights_ok = if in_winpe && !stamp_fresh {
+        let log = Arc::new(Logger::new(crate::log::unified_log_path(), None));
+        check_dism_rights(&log).is_ok()
+    } else {
+        false
+    };
+    match heal_decision(in_winpe, stamp_fresh, rights_ok) {
+        HealDecision::SkipNotWinPe | HealDecision::SkipRightsOk => false,
+        HealDecision::RelaunchedCopy => {
+            // Đây là bản mở lại qua shell. (v0.7.57) KHÔNG báo sống
+            // ở đây: .56 báo sống trước UI, bản mở lại panic lúc
+            // dựng UI (thiếu feature image-decoder) mà bản gốc đã
+            // thoát theo — mở lên không còn cửa sổ nào. Chỉ đánh
+            // dấu chờ báo sống; module gọi report_heal_alive() SAU
+            // khi cửa sổ UI dựng xong. Xoá tem ngay để lần mở tay
+            // sau thử tự chữa lại, không lặp vô hạn trong phiên
+            // này vì bản này không tự mở lại nữa.
+            let _ = std::fs::remove_file(&stamp);
+            std::env::set_var(HEAL_TRIED_ENV, "1");
+            std::env::set_var(HEAL_ALIVE_PENDING_ENV, &stem);
+            // (v0.7.58) Bản gốc đang nhúng trong launcher thì để lại
+            // dấu .hosted trước khi nhờ shell mở lại (env không qua
+            // được explorer.exe). Bản mở lại thấy dấu tươi thì tự
+            // nhận vai nhúng: cửa sổ ẩn chờ launcher ghép vào một
+            // cửa sổ, thay vì mở cửa sổ riêng sau lưng launcher
+            // khiến anh phải bấm 2-3 lần mới thấy module (.57).
+            let hosted_mark =
+                std::env::temp_dir().join(format!("qsu_shell_relaunch_{}.hosted", stem));
+            let hosted_fresh = std::fs::metadata(&hosted_mark)
+                .and_then(|m| m.modified())
+                .map(|t| t.elapsed().map(|e| e.as_secs() < 120).unwrap_or(false))
+                .unwrap_or(false);
+            if hosted_fresh {
+                let _ = std::fs::remove_file(&hosted_mark);
+                std::env::set_var(crate::ui::HOSTED, "1");
+                crate::log::unified_line(
+                    "heal: bản mở lại nhận vai nhúng trong launcher — chờ launcher ghép cửa sổ",
+                );
+            }
+            crate::log::unified_line(
+                "heal: bản mở lại qua shell đang dựng giao diện — chỉ báo sống sau khi cửa sổ hiện",
+            );
+            false
+        }
+        HealDecision::TryRelaunch => {
+            let _ = std::fs::remove_file(&alive);
+            let _ = std::fs::write(&stamp, "qsu");
+            // (v0.7.58) Đánh dấu cho bản mở lại biết mình thuộc
+            // phiên nhúng của launcher (xem RelaunchedCopy).
+            let hosted_mark =
+                std::env::temp_dir().join(format!("qsu_shell_relaunch_{}.hosted", stem));
+            if std::env::var_os(crate::ui::HOSTED).is_some() {
+                let _ = std::fs::write(&hosted_mark, "qsu");
+            } else {
+                let _ = std::fs::remove_file(&hosted_mark);
+            }
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+            let explorer = std::env::var("SystemRoot")
+                .map(|r| format!("{}\\explorer.exe", r.trim_end_matches('\\')))
+                .unwrap_or_else(|_| "explorer.exe".to_string());
+            let op = wide("open");
+            let file = wide(&explorer);
+            let params = wide(&format!("\"{}\"", exe.to_string_lossy()));
+            let dir = wide(
+                &exe.parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            let rc = unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    dir.as_ptr(),
+                    winapi::um::winuser::SW_SHOWNORMAL,
+                ) as isize
+            };
+            if rc <= 32 {
+                let _ = std::fs::remove_file(&stamp);
+                std::env::set_var(HEAL_TRIED_ENV, "1");
+                crate::log::unified_line(&format!(
+                    "heal: mở lại qua explorer.exe THẤT BẠI (mã {}) — chạy tiếp hiện giao diện, preflight sẽ dừng trước format",
+                    rc
+                ));
+                return false;
+            }
+            crate::log::unified_line(
+                "heal: token thiếu quyền DISM — đã nhờ explorer.exe mở lại, chờ bản mới dựng xong giao diện, báo sống tối đa 15 giây",
+            );
+            // Chờ xác nhận bản mới sống. ShellExecuteW > 32 KHÔNG
+            // chứng minh tiến trình mới tồn tại (lỗi .55).
+            for _ in 0..150 {
+                if alive.exists() {
+                    crate::log::unified_line(
+                        "heal: bản mới đã báo sống — tiến trình gốc thoát, một cửa sổ duy nhất",
+                    );
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            // Không xác nhận được: KHÔNG out trắng. Xoá tem để lần
+            // mở tay sau thử lại, bản gốc hiện UI như thường.
+            let _ = std::fs::remove_file(&stamp);
+            std::env::set_var(HEAL_TRIED_ENV, "1");
+            crate::log::unified_line(
+                "heal: bản mới không báo sống sau giao diện trong 15 giây — tiến trình gốc CHẠY TIẾP hiện giao diện, preflight sẽ dừng trước format",
+            );
+            false
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// (v0.7.59) DISM dưới SYSTEM qua service tạm — không phụ thuộc token shell
+// ---------------------------------------------------------------------------
+// Thực địa PhoenixPE 30/12: token shell cũng bị tước 3 quyền cốt lõi
+// (2/5), heal qua explorer.exe vô ích. Service Windows chạy dưới
+// LocalSystem, token SYSTEM có đủ 5 quyền DISM. Cơ chế: chính exe
+// module/engine tự đăng ký làm service tạm (binPath kèm
+// --qsu-system-service), SCM khởi động nó dưới SYSTEM, nó chạy DISM
+// ghi output ra file, tiến trình chính đọc file đó như stream rồi
+// XOÁ service trong mọi lối ra. Preflight probe bằng đúng đường này
+// TRƯỚC format: probe 5/5 mới cho format.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DismRoute {
+    /// Token tiến trình hiện tại đủ 5/5 — chạy DISM trực tiếp.
+    Direct,
+    /// Token thiếu quyền nhưng service SYSTEM probe đủ 5/5.
+    SystemService,
+    /// Mọi đường kiểm trước đều không xác nhận được — vẫn thử
+    /// DISM trực tiếp như bản cũ chạy OK (.49 không preflight
+    /// chặn); chỉ dừng khi DISM thật sự trả lỗi.
+    DirectFallback,
+}
+
+/// Quyết định đường chạy DISM trước mọi thao tác ổ đĩa. Thiếu quyền
+/// token hiện tại KHÔNG còn dừng cài nếu đường SYSTEM sẵn sàng; chỉ
+/// dừng khi cả hai đường đều không dùng được.
+static DEPLOYMENT_ROUTE: std::sync::Mutex<Option<DismRoute>> = std::sync::Mutex::new(None);
+
+pub fn plan_dism_route(log: &Arc<Logger>) -> Result<DismRoute, String> {
+    let route = plan_dism_route_inner(log)?;
+    *DEPLOYMENT_ROUTE.lock().unwrap() = Some(route);
+    Ok(route)
+}
+
+fn plan_dism_route_inner(log: &Arc<Logger>) -> Result<DismRoute, String> {
+    match check_dism_rights(log) {
+        Ok(()) => {
+            log.line("[Cơ chế] Đường DISM: trực tiếp (token hiện tại đủ 5/5 quyền).");
+            Ok(DismRoute::Direct)
+        }
+        Err(direct_err) => {
+            log.line("[Cơ chế] Token hiện tại thiếu quyền DISM — thử đường service SYSTEM (v0.7.59), chưa format/chia lại đĩa.");
+            match probe_system_service(log) {
+                Ok(()) => {
+                    log.line("[Cơ chế] Đường DISM: service SYSTEM tạm (probe đủ 5/5 quyền dưới LocalSystem).");
+                    Ok(DismRoute::SystemService)
+                }
+                Err(svc_err) => {
+                    // (v0.7.59, anh chốt: bản cũ đã chạy OK) Không
+                    // chặn cứng: cảnh báo + thử DISM trực tiếp như
+                    // .49; DISM thật sự lỗi mới dừng ở bước bung.
+                    log.line(&format!(
+                        "CẢNH BÁO quyền DISM: {} Đường service SYSTEM: {} Vẫn thử DISM trực tiếp như bản cũ (không chặn cứng preflight).",
+                        direct_err, svc_err
+                    ));
+                    Ok(DismRoute::DirectFallback)
+                }
+            }
+        }
+    }
+}
+
+fn quote_arg(a: &str) -> String {
+    format!("\"{}\"", a.replace('"', "\\\""))
+}
+
+/// Chạy một job qua service SYSTEM tạm, stream từng segment output
+/// qua callback như run_streaming_progress. Job file: dòng 1 mode
+/// (probe|run), dòng 2 program, các dòng sau là từng arg.
+fn run_via_system_service<F: FnMut(&str)>(
+    log: &Arc<Logger>,
+    mode: &str,
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    mut on_segment: F,
+) -> Result<Option<i32>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let stamp = format!(
+        "{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir();
+    let job = dir.join(format!("qsu_dism_{}.job", stamp));
+    let out = dir.join(format!("qsu_dism_{}.out", stamp));
+    let done = dir.join(format!("qsu_dism_{}.done", stamp));
+    let svc_name = format!("QsuDismTmp{}", std::process::id());
+    let cleanup_files = |job: &std::path::Path, out: &std::path::Path, done: &std::path::Path| {
+        let _ = std::fs::remove_file(job);
+        let _ = std::fs::remove_file(out);
+        let _ = std::fs::remove_file(done);
+    };
+    let mut job_text = format!("{}\n{}\n{}\n", mode, program, timeout.as_secs());
+    for a in args {
+        job_text.push_str(a);
+        job_text.push('\n');
+    }
+    std::fs::write(&job, &job_text).map_err(|e| format!("không ghi được job file service: {}", e))?;
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&done);
+
+    let exe = std::env::current_exe().map_err(|e| format!("không xác định được exe hiện tại: {}", e))?;
+    let bin_path = format!(
+        "{} --qsu-system-service {} {} {} {}",
+        quote_arg(&exe.to_string_lossy()),
+        quote_arg(&svc_name),
+        quote_arg(&job.to_string_lossy()),
+        quote_arg(&out.to_string_lossy()),
+        quote_arg(&done.to_string_lossy())
+    );
+    log.line(&format!(
+        "service SYSTEM tạm '{}': tạo + khởi động (binPath là chính exe này, xoá ngay sau job)",
+        svc_name
+    ));
+
+    // Guard xoá service trong MỌI lối ra.
+    struct SvcGuard {
+        scm: winapi::um::winsvc::SC_HANDLE,
+        svc: winapi::um::winsvc::SC_HANDLE,
+    }
+    impl Drop for SvcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.svc.is_null() {
+                    // Dừng nếu còn chạy rồi xoá — không để lại service.
+                    let mut st: winapi::um::winsvc::SERVICE_STATUS = std::mem::zeroed();
+                    winapi::um::winsvc::ControlService(
+                        self.svc,
+                        winapi::um::winsvc::SERVICE_CONTROL_STOP,
+                        &mut st,
+                    );
+                    winapi::um::winsvc::DeleteService(self.svc);
+                    winapi::um::winsvc::CloseServiceHandle(self.svc);
+                }
+                if !self.scm.is_null() {
+                    winapi::um::winsvc::CloseServiceHandle(self.scm);
+                }
+            }
+        }
+    }
+
+    let result = (|| -> Result<Option<i32>, String> {
+        unsafe {
+            use winapi::um::winsvc::*;
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
+            if scm.is_null() {
+                return Err(format!("OpenSCManager thất bại (lỗi {})", GetLastError()));
+            }
+            let mut guard = SvcGuard { scm, svc: ptr::null_mut() };
+            // Xoá service cùng tên sót từ lần chạy trước (nếu có).
+            let wname = wide(&svc_name);
+            let old = OpenServiceW(scm, wname.as_ptr(), SERVICE_ALL_ACCESS);
+            if !old.is_null() {
+                let mut st: SERVICE_STATUS = std::mem::zeroed();
+                ControlService(old, SERVICE_CONTROL_STOP, &mut st);
+                DeleteService(old);
+                CloseServiceHandle(old);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            let wbin = wide(&bin_path);
+            let svc = CreateServiceW(
+                scm,
+                wname.as_ptr(),
+                wname.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                winapi::um::winnt::SERVICE_WIN32_OWN_PROCESS,
+                winapi::um::winnt::SERVICE_DEMAND_START,
+                winapi::um::winnt::SERVICE_ERROR_NORMAL,
+                wbin.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(), // LocalSystem
+                ptr::null(),
+            );
+            if svc.is_null() {
+                return Err(format!("CreateService thất bại (lỗi {})", GetLastError()));
+            }
+            guard.svc = svc;
+            if StartServiceW(svc, 0, ptr::null_mut()) == 0 {
+                return Err(format!("StartService thất bại (lỗi {})", GetLastError()));
+            }
+            // Đọc output file tăng dần + chờ done file.
+            let deadline = std::time::Instant::now() + timeout;
+            let started = std::time::Instant::now();
+            let mut last_heartbeat = std::time::Instant::now();
+            let mut offset: u64 = 0;
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                if let Ok(mut f) = std::fs::File::open(&out) {
+                    if f.seek(SeekFrom::Start(offset)).is_ok() {
+                        let mut buf = Vec::new();
+                        if let Ok(n) = f.read_to_end(&mut buf) {
+                            if n > 0 {
+                                offset += n as u64;
+                                pending.extend_from_slice(&buf);
+                                let mut start = 0usize;
+                                let mut i = 0usize;
+                                while i < pending.len() {
+                                    if pending[i] == b'\r' || pending[i] == b'\n' {
+                                        let seg = String::from_utf8_lossy(&pending[start..i]).into_owned();
+                                        on_segment(&seg);
+                                        if pending[i] == b'\r' && i + 1 < pending.len() && pending[i + 1] == b'\n' {
+                                            i += 1;
+                                        }
+                                        i += 1;
+                                        start = i;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                pending.drain(..start);
+                            }
+                        }
+                    }
+                }
+                if let Ok(text) = std::fs::read_to_string(&done) {
+                    if !pending.is_empty() {
+                        let seg = String::from_utf8_lossy(&pending).into_owned();
+                        on_segment(&seg);
+                    }
+                    let code = text.trim().parse::<i32>().ok();
+                    log.line(&format!(
+                        "service SYSTEM tạm '{}': job xong, mã {:?} — xoá service",
+                        svc_name, code
+                    ));
+                    return Ok(code);
+                }
+                if last_heartbeat.elapsed() >= std::time::Duration::from_secs(5) {
+                    last_heartbeat = std::time::Instant::now();
+                    log.line(&format!(
+                        "[Heartbeat] Đang chờ service SYSTEM chạy {}… đã {:.0}s (timeout {}s)",
+                        if program.is_empty() { "probe" } else { program },
+                        started.elapsed().as_secs_f32(),
+                        timeout.as_secs()
+                    ));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "service SYSTEM không xong trong {} giây — đã dừng + xoá service",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    })();
+    cleanup_files(&job, &out, &done);
+    result
+}
+
+/// Probe đường SYSTEM: service tạm tự kiểm 5 quyền dưới LocalSystem.
+/// Ok chỉ khi probe báo đủ 5/5.
+fn probe_system_service(log: &Arc<Logger>) -> Result<(), String> {
+    let mut lines: Vec<String> = Vec::new();
+    let code = run_via_system_service(
+        log,
+        "probe",
+        "",
+        &[],
+        std::time::Duration::from_secs(60),
+        |seg| {
+            let t = seg.trim();
+            if !t.is_empty() {
+                lines.push(t.to_string());
+            }
+        },
+    )?;
+    for l in &lines {
+        log.line(&format!("  [SYSTEM probe] {}", l));
+    }
+    if code == Some(0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "probe dưới SYSTEM trả mã {:?}: {}",
+            code,
+            lines.join(" | ")
+        ))
+    }
+}
+
+/// Chạy DISM theo đường đã chọn ở preflight. Direct = như cũ;
+/// SystemService = qua service tạm, output stream về callback.
+pub fn run_dism<F: FnMut(&str)>(
+    log: &Arc<Logger>,
+    route: DismRoute,
+    dism: &str,
+    args: &[&str],
+    on_segment: F,
+) -> std::io::Result<Option<i32>> {
+    match route {
+        DismRoute::Direct | DismRoute::DirectFallback => crate::cmd::run_streaming_progress(dism, args, on_segment),
+        DismRoute::SystemService => {
+            log.line("[Cơ chế] DISM chạy dưới SYSTEM qua service tạm (token hiện tại thiếu quyền).");
+            run_via_system_service(
+                log,
+                "run",
+                dism,
+                args,
+                std::time::Duration::from_secs(4 * 3600),
+                on_segment,
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        }
+    }
+}
+
+/// (v0.7.62) Mọi lệnh cần quyền triển khai (bcdboot, bcdedit,
+/// reagentc, diskpart thao tác phân vùng, format, reg load hive)
+/// đi CÙNG đường với DISM: token đủ 5/5 chạy trực tiếp như cũ;
+/// token bị tước (PhoenixPE 2/5 — bcdboot chết 1314
+/// "Could not open the BCD template store" c0000061 dù DISM đã
+/// bung xong qua SYSTEM) thì chạy qua service SYSTEM tạm.
+/// Ngoài WinPE luôn trực tiếp (wizard Windows không đăng ký
+/// service; exe wizard cũng không có handler service).
+fn use_system_for_privileged(in_winpe: bool, route: DismRoute) -> bool {
+    in_winpe && route == DismRoute::SystemService
+}
+
+pub fn run_privileged_logged(
+    log: &Arc<Logger>,
+    program: &str,
+    args: &[&str],
+) -> std::io::Result<crate::cmd::CmdOut> {
+    run_privileged_logged_timeout(log, program, args, std::time::Duration::from_secs(1800))
+}
+
+pub fn run_privileged_logged_timeout(
+    log: &Arc<Logger>,
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<crate::cmd::CmdOut> {
+    if !running_in_winpe() {
+        return crate::cmd::run_logged_timeout(log, program, args, timeout);
+    }
+    let route = match *DEPLOYMENT_ROUTE.lock().unwrap() {
+        Some(r) => r,
+        None => plan_dism_route(log)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?,
+    };
+    if !use_system_for_privileged(true, route) {
+        return crate::cmd::run_logged_timeout(log, program, args, timeout);
+    }
+    log.line(&format!(
+        "[Cơ chế] {} chạy dưới SYSTEM qua service tạm (token hiện tại thiếu quyền triển khai).",
+        program
+    ));
+    log.line(&format!("$ {} {}", program, args.join(" ")));
+    let mut lines: Vec<String> = Vec::new();
+    let code = run_via_system_service(log, "run", program, args, timeout, |seg| {
+        let t = seg.trim_end().to_string();
+        if !t.trim().is_empty() {
+            lines.push(t);
+        }
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    for l in &lines {
+        log.line(&format!("  | {}", l));
+    }
+    log.line(&format!("  -> exit {:?}", code));
+    Ok(crate::cmd::CmdOut {
+        code,
+        stdout: lines.join("\n"),
+        stderr: String::new(),
+    })
+}
+
+
+/// (v0.7.64) Chạy TRỰC TIẾP token hiện tại, timeout cứng.
+pub fn run_direct_logged_timeout(log: &Arc<Logger>, program: &str, args: &[&str], timeout: std::time::Duration) -> std::io::Result<crate::cmd::CmdOut> {
+    crate::cmd::run_logged_timeout(log, program, args, timeout)
+}
+
+/// (v0.7.64) Ép đường SYSTEM service (WinPE), timeout ngắn +
+/// kill thật ở cả service lẫn tiến trình con. Ngoài WinPE trực tiếp.
+pub fn run_system_logged_timeout(log: &Arc<Logger>, program: &str, args: &[&str], timeout: std::time::Duration) -> std::io::Result<crate::cmd::CmdOut> {
+    if !running_in_winpe() {
+        return crate::cmd::run_logged_timeout(log, program, args, timeout);
+    }
+    log.line(&format!("[Cơ chế] {} chạy dưới SYSTEM qua service tạm (timeout {}s, kill thật khi quá hạn).", program, timeout.as_secs()));
+    log.line(&format!("$ {} {}", program, args.join(" ")));
+    let mut lines: Vec<String> = Vec::new();
+    let code = run_via_system_service(log, "run", program, args, timeout, |seg| {
+        let t = seg.trim_end().to_string();
+        if !t.trim().is_empty() { lines.push(t); }
+    }).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    for l in &lines { log.line(&format!("  | {}", l)); }
+    log.line(&format!("  -> exit {:?}", code));
+    Ok(crate::cmd::CmdOut { code, stdout: lines.join("\n"), stderr: String::new() })
+}
+
+static SVC_JOB: std::sync::Mutex<Option<(String, String, String)>> = std::sync::Mutex::new(None);
+static SVC_STATUS_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn svc_ctrl_handler(
+    _ctrl: DWORD,
+    _event_type: DWORD,
+    _event_data: *mut winapi::ctypes::c_void,
+    _ctx: *mut winapi::ctypes::c_void,
+) -> DWORD {
+    0
+}
+
+fn svc_set_status(state: DWORD) {
+    let h = SVC_STATUS_HANDLE.load(std::sync::atomic::Ordering::SeqCst);
+    if h == 0 {
+        return;
+    }
+    unsafe {
+        let mut st: winapi::um::winsvc::SERVICE_STATUS = std::mem::zeroed();
+        st.dwServiceType = winapi::um::winnt::SERVICE_WIN32_OWN_PROCESS;
+        st.dwCurrentState = state;
+        st.dwControlsAccepted = if state == winapi::um::winsvc::SERVICE_RUNNING {
+            winapi::um::winsvc::SERVICE_ACCEPT_STOP
+        } else {
+            0
+        };
+        st.dwWaitHint = 5000;
+        winapi::um::winsvc::SetServiceStatus(
+            h as winapi::um::winsvc::SERVICE_STATUS_HANDLE,
+            &mut st,
+        );
+    }
+}
+
+unsafe extern "system" fn svc_main(_argc: DWORD, _argv: *mut *mut u16) {
+    let (name, job, out, done) = {
+        let g = SVC_JOB.lock().unwrap();
+        match g.as_ref() {
+            Some((j, o, d)) => (String::new(), j.clone(), o.clone(), d.clone()),
+            None => return,
+        }
+    };
+    let _ = name;
+    // Tên service lấy từ argv của SCM nếu có, không thì tên mặc định.
+    let svc_name = if _argc > 0 && !_argv.is_null() && !(*_argv).is_null() {
+        let mut len = 0usize;
+        while *(*_argv).add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(*_argv, len))
+    } else {
+        "QsuDismTmp".to_string()
+    };
+    let wname = wide(&svc_name);
+    let h = winapi::um::winsvc::RegisterServiceCtrlHandlerExW(
+        wname.as_ptr(),
+        Some(svc_ctrl_handler),
+        ptr::null_mut(),
+    );
+    SVC_STATUS_HANDLE.store(h as usize, std::sync::atomic::Ordering::SeqCst);
+    svc_set_status(winapi::um::winsvc::SERVICE_RUNNING);
+
+    let code: i32 = (|| {
+        let text = match std::fs::read_to_string(&job) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = std::fs::write(&out, format!("không đọc được job file: {}\n", e));
+                return 2;
+            }
+        };
+        let mut lines = text.lines();
+        let mode = lines.next().unwrap_or("").trim().to_string();
+        let program = lines.next().unwrap_or("").trim().to_string();
+        let job_timeout = lines.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(120);
+        let args: Vec<String> = lines.map(|s| s.to_string()).collect();
+        if mode == "probe" {
+            let log = Arc::new(Logger::new(std::path::PathBuf::from(&out), None));
+            log.line(&format!("probe SYSTEM: {}", audit_token_privileges()));
+            match check_dism_rights(&log) {
+                Ok(()) => 0,
+                Err(e) => {
+                    log.line(&e);
+                    1314
+                }
+            }
+        } else {
+            // Chạy DISM, ghi output thô (giữ \r tiến độ) ra out file.
+            use std::io::Write as _;
+            let out_file = std::sync::Mutex::new(
+                std::fs::OpenOptions::new().create(true).append(true).open(&out).ok(),
+            );
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            // Bật quyền trong token SYSTEM trước khi DISM kế thừa.
+            let log = Arc::new(Logger::new(std::path::PathBuf::from(&out), None));
+            let _ = check_dism_rights(&log);
+            match crate::cmd::run_streaming_progress_timeout(&program, &arg_refs, std::time::Duration::from_secs(job_timeout), |seg| {
+                if let Ok(mut g) = out_file.lock() {
+                    if let Some(f) = g.as_mut() {
+                        let _ = writeln!(f, "{}", seg);
+                        let _ = f.flush();
+                    }
+                }
+            }) {
+                Ok(Some(c)) => c,
+                Ok(None) => 3,
+                Err(e) => {
+                    let _ = std::fs::write(&out, format!("không chạy được DISM dưới SYSTEM: {}\n", e));
+                    4
+                }
+            }
+        }
+    })();
+    let _ = std::fs::write(&done, format!("{}", code));
+    svc_set_status(winapi::um::winsvc::SERVICE_STOPPED);
+}
+
+/// Gọi ĐẦU main của module WinPE + engine: nếu tiến trình này được
+/// SCM khởi động làm service tạm thì chạy job rồi trả true (main
+/// thoát ngay). Mở bình thường trả false.
+pub fn maybe_run_system_service() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 6 || args[1] != "--qsu-system-service" {
+        return false;
+    }
+    // args: [exe, --qsu-system-service, name, job, out, done]
+    *SVC_JOB.lock().unwrap() = Some((args[3].clone(), args[4].clone(), args[5].clone()));
+    let wname = wide(&args[2]);
+    unsafe {
+        let table = [
+            winapi::um::winsvc::SERVICE_TABLE_ENTRYW {
+                lpServiceName: wname.as_ptr() as *mut u16,
+                lpServiceProc: Some(svc_main),
+            },
+            winapi::um::winsvc::SERVICE_TABLE_ENTRYW {
+                lpServiceName: ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        winapi::um::winsvc::StartServiceCtrlDispatcherW(table.as_ptr());
+    }
+    true
 }
 
 pub fn dism_apply_error(result: std::io::Result<Option<i32>>) -> String {
@@ -865,6 +1609,22 @@ mod dism_preflight_tests {
         assert_eq!(missing_dism_rights(|_| false).len(), DISM_PRIVILEGES.len());
         assert_eq!(missing_dism_rights(|p| !matches!(p, "SeBackupPrivilege" | "SeRestorePrivilege" | "SeTakeOwnershipPrivilege")),
             vec!["SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege"]);
+    }
+
+    #[test]
+    fn heal_never_triggers_outside_winpe() {
+        // Windows thường: token user/admin thiếu quyền DISM cũng
+        // không tự chữa — mở thẳng UI (lỗi .55 mở launcher tự out).
+        assert_eq!(heal_decision(false, false, false), HealDecision::SkipNotWinPe);
+        assert_eq!(heal_decision(false, true, false), HealDecision::SkipNotWinPe);
+    }
+
+    #[test]
+    fn heal_relaunched_copy_always_shows_ui() {
+        assert_eq!(heal_decision(true, true, false), HealDecision::RelaunchedCopy);
+        assert_eq!(heal_decision(true, true, true), HealDecision::RelaunchedCopy);
+        assert_eq!(heal_decision(true, false, true), HealDecision::SkipRightsOk);
+        assert_eq!(heal_decision(true, false, false), HealDecision::TryRelaunch);
     }
 
     #[test]

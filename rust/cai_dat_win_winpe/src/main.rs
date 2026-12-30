@@ -292,7 +292,7 @@ use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW};
 use winapi::um::winuser::{
     GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, InvalidateRect, IsWindowEnabled, IsWindowVisible, ScreenToClient,
-    SetWindowLongPtrW, ES_PASSWORD, ES_READONLY, GA_ROOT, GWL_STYLE, SM_CYSCREEN,
+    MessageBoxW, SetWindowLongPtrW, ES_PASSWORD, MB_ICONERROR, MB_OK, ES_READONLY, GA_ROOT, GWL_STYLE, SM_CYSCREEN,
 };
 
 const GB: u64 = 1_073_741_824;
@@ -417,6 +417,12 @@ fn diag_init(_exe_dir: &Path) {
 fn diag_spawn_heartbeat(shared: SharedRef) {
     std::thread::spawn(move || {
         let mut beat: u64 = 0;
+        // (v0.7.55) Chỉ ghi khi số liệu đổi hoặc mỗi 30 nhịp (60s)
+        // làm bằng chứng còn sống: idle không còn ghi+flush đĩa mỗi
+        // 2s (1.800 dòng/giờ -> tối đa 60 dòng/giờ khi đứng yên).
+        // Chẩn đoán treo giữ nguyên: dòng cuối vẫn chỉ đúng trạng
+        // thái lúc kẹt, nhịp 60s phân biệt còn sống với đã chết.
+        let mut last: Option<(u64, String, bool)> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             beat += 1;
@@ -424,6 +430,15 @@ fn diag_spawn_heartbeat(shared: SharedRef) {
                 Ok(s) => format!("{}", s.busy),
                 Err(_) => "?(mutex đang bị giữ)".to_string(),
             };
+            let snap = (
+                DIAG_EVENTS.load(Ordering::SeqCst),
+                busy_txt.clone(),
+                DIAG_RUNNING.load(Ordering::SeqCst),
+            );
+            if last.as_ref() == Some(&snap) && beat % 30 != 0 {
+                continue;
+            }
+            last = Some(snap);
             // (v0.7.45) Nhịp tim ghi thêm bảng đếm theo loại sự
             // kiện — đọc một nhịp là biết các sự kiện đã qua
             // gồm những gì (nhấn chuột có tới không, hay toàn
@@ -1041,153 +1056,13 @@ fn enumerate_volumes() -> Vec<VolumeInfo> {
     out
 }
 
-/// Đối chiếu chéo bằng diskpart: phân tích `list volume` lấy ký tự ổ +
-/// dung lượng gần đúng. Output diskpart bị bản địa hoá nên việc phân
-/// tích chỉ dựa trên MẪU không phụ thuộc ngôn ngữ: một dòng dữ liệu có
-/// cặp <số> <đơn vị KB/MB/GB/TB>, và ký tự ổ là token 1 ký tự chữ cái
-/// đứng ngay sau số thứ tự volume. Không phân tích được thì bỏ qua —
-/// số liệu Win32 vẫn là chuẩn.
-fn diskpart_list_volume() -> Vec<(char, u64)> {
-    let script_path = std::env::temp_dir().join("qsu_dp_list.txt");
-    if std::fs::write(&script_path, "list volume\r\n").is_err() {
-        return Vec::new();
-    }
-    let sp = script_path.to_string_lossy().into_owned();
-    // (v0.7.38) Có giới hạn 20 giây: đây là bước ĐỐI CHIẾU
-    // best-effort trong luồng liệt kê mở đầu — diskpart treo
-    // (dịch vụ Virtual Disk không lên trên WinPE mod) từng làm
-    // luồng liệt kê không bao giờ kết thúc, cờ busy không nhả và
-    // toàn bộ nút của module kẹt cứng (thực địa 2026-12-03).
-    // Quá hạn thì bỏ qua đối chiếu như mọi lỗi đọc khác.
-    diag_log("subprocess: diskpart (list volume) — bắt đầu, timeout 20s");
-    let t0 = Instant::now();
-    let res = cmd::run_capture_timeout("diskpart", &["/s", &sp], std::time::Duration::from_secs(20));
-    diag_log(&format!(
-        "subprocess: diskpart — kết thúc sau {}ms ({})",
-        t0.elapsed().as_millis(),
-        if res.is_ok() { "ok" } else { "lỗi/timeout — bỏ qua đối chiếu" }
-    ));
-    let out = match res {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let unit_mult = |u: &str| -> Option<f64> {
-        match u.to_ascii_uppercase().as_str() {
-            "KB" => Some(1024.0),
-            "MB" => Some(1024.0 * 1024.0),
-            "GB" => Some(1024.0 * 1024.0 * 1024.0),
-            "TB" => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
-            _ => None,
-        }
-    };
-    let mut res = Vec::new();
-    for line in out.stdout.lines() {
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        // Tìm cặp <số> <đơn vị> trong dòng
-        let mut size: Option<u64> = None;
-        for w in toks.windows(2) {
-            if let (Ok(num), Some(m)) = (
-                w[0].replace(',', ".").parse::<f64>(),
-                unit_mult(w[1]),
-            ) {
-                size = Some((num * m) as u64);
-                break;
-            }
-        }
-        let size = match size {
-            Some(s) => s,
-            None => continue,
-        };
-        // Ký tự ổ: token 1 ký tự chữ cái, token ngay trước nó là số thứ tự
-        for i in 1..toks.len() {
-            let t = toks[i];
-            if t.chars().count() == 1
-                && t.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-                && toks[i - 1].parse::<u32>().is_ok()
-            {
-                res.push((t.chars().next().unwrap().to_ascii_uppercase(), size));
-                break;
-            }
-        }
-    }
-    res
-}
-
-/// Đối chiếu serial bằng lệnh `vol X:` — mẫu hex XXXX-XXXX trong output
-/// không phụ thuộc ngôn ngữ hiển thị.
-fn vol_serial_of(letter: char) -> Option<String> {
-    let arg = format!("{}:", letter);
-    // (v0.7.38) Có giới hạn: cùng lý do với diskpart ở trên —
-    // bước đối chiếu không được treo luồng liệt kê.
-    diag_log(&format!("subprocess: vol {} — bắt đầu, timeout 5s", arg));
-    let t0 = Instant::now();
-    let res = cmd::run_capture_timeout("vol", &[&arg], std::time::Duration::from_secs(5));
-    diag_log(&format!(
-        "subprocess: vol {} — kết thúc sau {}ms ({})",
-        arg,
-        t0.elapsed().as_millis(),
-        if res.is_ok() { "ok" } else { "lỗi/timeout" }
-    ));
-    let out = res.ok()?;
-    for tok in out.stdout.split_whitespace() {
-        let t = tok.trim();
-        let bytes = t.as_bytes();
-        if bytes.len() == 9
-            && bytes[4] == b'-'
-            && bytes.iter().enumerate().all(|(i, b)| i == 4 || b.is_ascii_hexdigit())
-        {
-            return Some(t.to_ascii_uppercase());
-        }
-    }
-    None
-}
-
-/// Chạy đối chiếu chéo và trả dòng tóm tắt (ghi log + hiện trạng thái).
 fn cross_check(volumes: &[VolumeInfo]) -> String {
-    diag_log(&format!("cross_check: bắt đầu ({} volume)", volumes.len()));
-    let mut notes: Vec<String> = Vec::new();
-    // 1) diskpart: ký tự + dung lượng
-    let dp = diskpart_list_volume();
-    if dp.is_empty() {
-        notes.push("diskpart: không phân tích được output (bỏ qua, dùng số liệu Win32)".to_string());
-    } else {
-        let mut matched = 0usize;
-        for (letter, approx) in &dp {
-            if let Some(v) = volumes.iter().find(|v| v.letter == *letter) {
-                let diff = (v.total as i64 - *approx as i64).abs();
-                if v.total == 0 || diff <= (v.total / 33) as i64 + GB as i64 {
-                    matched += 1;
-                } else {
-                    notes.push(format!(
-                        "diskpart: ổ {} lệch dung lượng (Win32 {} / diskpart ~{})",
-                        letter,
-                        sys::format_gb(v.total),
-                        sys::format_gb(*approx)
-                    ));
-                }
-            }
-        }
-        notes.push(format!("diskpart: khớp {}/{} ổ về ký tự + dung lượng", matched, dp.len()));
-    }
-    // 2) vol: serial
-    let mut ok = 0usize;
-    let mut total = 0usize;
-    for v in volumes {
-        total += 1;
-        match vol_serial_of(v.letter) {
-            Some(s) if s == format_serial(v.serial) => ok += 1,
-            Some(s) => notes.push(format!(
-                "vol: ổ {} lệch serial (Win32 {} / vol {})",
-                v.letter,
-                format_serial(v.serial),
-                s
-            )),
-            None => {}
-        }
-    }
-    notes.push(format!("vol: serial khớp {}/{} ổ", ok, total));
-    let summary = notes.join(" · ");
-    diag_log(&format!("cross_check: xong — {}", summary));
+    // (v0.7.64) Mở module nhanh: KHÔNG chạy diskpart list volume
+    // (timeout cũ 20s) + vol từng ổ (5s/ổ) lúc mở nữa — số liệu
+    // Win32 là chuẩn, layout đĩa thật do list_physical_disks lo.
+    // Trước: worst-case 20s + 5s x số ổ chỉ để đối chiếu hiển thị.
+    let summary = format!("Win32: {} ổ (bỏ đối chiếu diskpart/vol lúc mở — .64 mở nhanh)", volumes.len());
+    diag_log(&format!("cross_check nhanh: {}", summary));
     summary
 }
 
@@ -1627,6 +1502,26 @@ fn set_progress(shared: &SharedRef, sender: &nwg::NoticeSender, pct: u32, label:
     sender.notice();
 }
 
+
+/// (v0.7.64) Heartbeat UI: nhãn tiến trình cập nhật mỗi 2s kèm
+/// số giây đã chờ — chốt boot không còn đứng im giữa chừng.
+fn spawn_progress_heartbeat(shared: &SharedRef, sender: &nwg::NoticeSender, pct: u32, label: &'static str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let sh = shared.clone();
+    let snd = sender.clone();
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                set_progress(&sh, &snd, pct, &format!("{} (đã {:.0}s)", label, t0.elapsed().as_secs_f32()));
+            }
+        }
+    });
+    stop
+}
+
 // ---------------------------------------------------------------------------
 // Hộp thoại
 // ---------------------------------------------------------------------------
@@ -1701,15 +1596,25 @@ fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
     {
         shared.lock().unwrap().busy = true;
     }
-    set_status(&shared, &sender, "Đang liệt kê phân vùng (Win32 + đối chiếu diskpart/vol)...");
+    set_status(&shared, &sender, "Đang liệt kê phân vùng…");
     std::thread::spawn(move || {
         diag_log("enum-thread: bắt đầu");
         // Bọc bắt lỗi toàn diện như luồng nạp nguồn (v0.7.19):
         // panic trong liệt kê cũng phải nhả `busy`, nếu không
         // mọi nút bấm kẹt cứng tới khi mở lại module.
+        let t_open = Instant::now();
         let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let vols = enumerate_volumes();
             let summary = cross_check(&vols);
+            // (v0.7.64) Hiện danh sách ổ NGAY, quét đĩa vật lý
+            // chạy tiếp nền có trạng thái rõ.
+            {
+                let mut st = shared.lock().unwrap();
+                st.volumes = Some((vols.clone(), Vec::new(), summary.clone()));
+                st.status = Some("Đã có danh sách ổ — đang quét đĩa vật lý…".to_string());
+            }
+            sender.notice();
+            diag_log(&format!("[Thời gian mở] danh sách ổ hiện sau {}ms", t_open.elapsed().as_millis()));
             // Đĩa vật lý cho tuỳ chọn đích "Toàn bộ ổ đĩa" (§6b)
             diag_log("enum-thread: disk::list_physical_disks — bắt đầu");
             let t0 = Instant::now();
@@ -1724,7 +1629,7 @@ fn spawn_enumerate(shared: SharedRef, sender: nwg::NoticeSender) {
         match work {
             Ok((vols, disks, summary)) => {
                 push_log(&shared, &sender, &format!("Đối chiếu chéo: {}", summary));
-                push_log(&shared, &sender, &format!("Đã liệt kê {} đĩa vật lý.", disks.len()));
+                push_log(&shared, &sender, &format!("Đã liệt kê {} đĩa vật lý. [Thời gian mở] quét xong {}ms.", disks.len(), t_open.elapsed().as_millis()));
                 let mut s = shared.lock().unwrap();
                 s.volumes = Some((vols, disks, summary));
                 s.busy = false;
@@ -1959,6 +1864,72 @@ struct InstallPlan {
 // ---------------------------------------------------------------------------
 // Luồng nền: thực thi cài đặt (kỷ luật winpe_install)
 // ---------------------------------------------------------------------------
+/// (v0.7.61) Cứu boot cho phân vùng đã có Windows mà thiếu
+/// ESP/System hoặc bcdboot chưa chốt: tạo phân vùng boot
+/// (thu nhỏ chính phân vùng đó) + finalize_boot. Không
+/// format, không bung lại ảnh, không đụng phân vùng data.
+fn spawn_rescue_boot(shared: SharedRef, sender: nwg::NoticeSender, letter: char, uefi: bool, log_dir: PathBuf) {
+    {
+        shared.lock().unwrap().busy = true;
+    }
+    std::thread::spawn(move || {
+        let log_path = log_dir.join(format!("winpe-rescue-boot-{}.log", qsu_common::log::log_stamp()));
+        let sh = shared.clone();
+        let snd = sender;
+        let sink = Box::new(move |line: &str| push_log(&sh, &snd, line));
+        let log = Arc::new(Logger::new(log_path, Some(sink)));
+        set_progress(&shared, &sender, 20, "Cứu boot: kiểm layout đĩa…");
+        let t0 = std::time::Instant::now();
+        log.line(&format!("=== Cứu boot phân vùng {}: (UEFI={}) — không format, không bung lại ảnh ===", letter, uefi));
+        let res = disk::preflight_boot_layout(&log, letter, uefi, false)
+            .and_then(|_| {
+                set_progress(&shared, &sender, 60, "Cứu boot: chốt boot (trực tiếp/SYSTEM/thủ công)…");
+                let hb = spawn_progress_heartbeat(&shared, &sender, 60, "Cứu boot: chốt boot…");
+                let r = disk::finalize_boot(&log, letter, uefi);
+                hb.store(true, std::sync::atomic::Ordering::Relaxed);
+                r
+            })
+            .map(|f| format!(
+                "Đã chốt boot cho Windows trên ổ {}: — phân vùng boot {}: trên đĩa {}.\nBấm Khởi động lại để vào Windows.\nLog: {}",
+                letter, f.boot_letter, f.disk_number, log.path().display()
+            ))
+            .map(|m| format!("{} (thời gian cứu boot: {:.0}s)", m, t0.elapsed().as_secs_f32()))
+            .map_err(|e| format!("Cứu boot thất bại sau {:.0}s: {}\nLog: {}", t0.elapsed().as_secs_f32(), e, log.path().display()));
+        {
+            let mut s = shared.lock().unwrap();
+            s.install_done = Some(res);
+            s.busy = false;
+        }
+        sender.notice();
+    });
+}
+
+/// (v0.7.63) Dọn phân vùng boot trùng + ký tự ổ thừa trên đĩa
+/// chứa Windows đích, sau khi xác nhận serial đĩa.
+fn spawn_cleanup_boot(shared: SharedRef, sender: nwg::NoticeSender, letter: char, serial: String, log_dir: PathBuf) {
+    {
+        shared.lock().unwrap().busy = true;
+    }
+    std::thread::spawn(move || {
+        let log_path = log_dir.join(format!("winpe-cleanup-boot-{}.log", qsu_common::log::log_stamp()));
+        let sh = shared.clone();
+        let snd = sender;
+        let sink = Box::new(move |line: &str| push_log(&sh, &snd, line));
+        let log = Arc::new(Logger::new(log_path, Some(sink)));
+        set_progress(&shared, &sender, 50, "Đang dọn phân vùng boot trùng…");
+        log.line(&format!("=== Dọn phân vùng boot trùng trên đĩa chứa {}: — giữ 1 ESP/1 MSR/1 Recovery, không đụng data ===", letter));
+        let res = disk::cleanup_boot_dups(&log, letter, &serial)
+            .map(|m| format!("{}\nLog: {}", m, log.path().display()))
+            .map_err(|e| format!("Dọn boot trùng thất bại: {}\nLog: {}", e, log.path().display()));
+        {
+            let mut s = shared.lock().unwrap();
+            s.install_done = Some(res);
+            s.busy = false;
+        }
+        sender.notice();
+    });
+}
+
 fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan) {
     diag_log("spawn_install: được gọi — đặt busy=true, sinh luồng cài đặt");
     {
@@ -2000,11 +1971,17 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         // Before serial revalidation, wipeDisk, diskpart or format.
         set_progress(&shared, &sender, 1, "Kiểm tra quyền DISM…");
         log.line(&format!("Trước thao tác ổ đĩa: {}", sys::audit_token_privileges()));
-        if let Err(e) = sys::check_dism_rights(&log) {
-            let msg = format!("Chưa format hoặc chia lại đĩa trong lần chạy này.\n{}\nNhật ký: {}", e, log.path().display());
-            done(&shared, &sender, fail("Kiểm tra quyền WinPE", msg));
-            return;
-        }
+        // (v0.7.59) Không chặn cứng như .53+: token thiếu quyền
+        // thì chuyển đường service SYSTEM; mọi đường kiểm trước
+        // fail vẫn thử DISM trực tiếp như bản .49 chạy OK.
+        let dism_route = match sys::plan_dism_route(&log) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Chưa format hoặc chia lại đĩa trong lần chạy này.\n{}\nNhật ký: {}", e, log.path().display());
+                done(&shared, &sender, fail("Kiểm tra quyền WinPE", msg));
+                return;
+            }
+        };
         let mut eff_letter = plan.target_letter;
         let mut wipe_boot: Option<char> = None;
         let mut wipe_recovery: Option<char> = None;
@@ -2061,6 +2038,17 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         if !plan.image_path.exists() {
             done(&shared, &sender, fail("Kiểm tra nguồn", format!("không thấy file image {}", plan.image_path.display())));
             return;
+        }
+
+        // (v0.7.61) Tiền kiểm layout boot TRƯỚC format/DISM khi
+        // cài theo phân vùng: thiếu ESP/System mà không tạo
+        // được thì dừng sớm, không bung xong mới chết bcdboot.
+        if plan.wipe.is_none() {
+            set_progress(&shared, &sender, 3, "Kiểm tra layout phân vùng boot…");
+            if let Err(e) = disk::preflight_boot_layout(&log, plan.target_letter, plan.uefi, plan.format) {
+                done(&shared, &sender, fail("Kiểm tra layout boot", format!("Chưa format hay bung ảnh.\n{}", e)));
+                return;
+            }
         }
 
         // --- Bước 0 (chỉ wipeDisk): xoá & chia lại toàn bộ ổ đĩa ---
@@ -2149,12 +2137,18 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             log.line("Format xong.");
         }
 
-        // --- Bước 2: DISM /Apply-Image ---
-        if let Err(e) = sys::check_dism_rights(&log) {
-            let msg = format!("{}\nỔ đích có thể đã định dạng. Không format lại để thử.\nNhật ký: {}", e, log.path().display());
-            done(&shared, &sender, fail("Kiểm tra lại quyền DISM", msg));
-            return;
+        // (v0.7.61) Tạo phân vùng boot còn thiếu NGAY SAU format
+        // (thu nhỏ phân vùng đích rỗng dễ nhất) và TRƯỚC DISM —
+        // như Windows Setup. Không đụng phân vùng data.
+        if plan.wipe.is_none() {
+            set_progress(&shared, &sender, 7, "Chuẩn bị phân vùng boot (EFI/System)…");
+            if let Err(e) = disk::ensure_boot_partition(&log, eff_letter, plan.uefi) {
+                done(&shared, &sender, fail("Tạo phân vùng boot", format!("Chưa bung ảnh.\n{}", e)));
+                return;
+            }
         }
+
+        // --- Bước 2: DISM /Apply-Image (đường đã chọn ở preflight) ---
         let scratch = disk::prepare_scratch_dir(&log, eff_letter);
         let dism = dism_exe();
         let image_arg = format!("/ImageFile:{}", plan.image_path.to_string_lossy());
@@ -2172,7 +2166,7 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         set_progress(&shared, &sender, 10, "Đang apply image (DISM)...");
         let sh2 = shared.clone();
         let snd2 = sender;
-        let apply_res = cmd::run_streaming(&dism, &arg_refs, |line| {
+        let apply_res = sys::run_dism(&log, dism_route, &dism, &arg_refs, |line| {
             let t = line.trim();
             if t.is_empty() {
                 return;
@@ -2215,10 +2209,14 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             let img_arg = format!("/Image:{}", target_root);
             let drv_arg = format!("/Driver:{}", drv.to_string_lossy());
             log.line(&format!("Đang inject driver từ {}...", drv.display()));
-            match cmd::run_logged(&log, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"]) {
-                Ok(out) if out.code == Some(0) => log.line("Inject driver xong."),
-                Ok(out) => {
-                    let w = format!("inject driver trả mã {:?} — Windows vẫn dùng được, kiểm tra lại driver sau khi vào Windows", out.code);
+            log.line(&format!("$ {} {} /Add-Driver {} /Recurse", dism, img_arg, drv_arg));
+            match sys::run_dism(&log, dism_route, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"], |line| {
+                let t = line.trim();
+                if !t.is_empty() { log.line(&format!("  | {}", t)); }
+            }) {
+                Ok(Some(0)) => log.line("Inject driver xong."),
+                Ok(code) => {
+                    let w = format!("inject driver trả mã {:?} — Windows vẫn dùng được, kiểm tra lại driver sau khi vào Windows", code);
                     log.line(&format!("CẢNH BÁO: {}", w));
                     warnings.push(w);
                 }
@@ -2367,7 +2365,8 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         }
 
         // --- Bước 6: chốt boot (bcdboot) ---
-        set_progress(&shared, &sender, 95, "Đang tạo boot (bcdboot)...");
+        set_progress(&shared, &sender, 95, "Đang chốt boot (trực tiếp/SYSTEM/thủ công)...");
+        let hb_boot = spawn_progress_heartbeat(&shared, &sender, 95, "Đang chốt boot...");
         let boot_res: Result<char, String> = if let Some(bl) = wipe_boot {
             // wipeDisk: trỏ vào phân vùng boot MỚI vừa chia (EFI mới /
             // System Reserved mới), không dùng phân vùng EFI cũ.
@@ -2381,20 +2380,10 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             let win_arg = format!("{}\\Windows", target_root);
             let s_arg = format!("{}:", bl);
             let fw = if plan.uefi { "UEFI" } else { "BIOS" };
-            match cmd::run_logged(&log, &bcdboot_s, &[&win_arg, "/s", &s_arg, "/f", fw]) {
-                Ok(o) if o.code == Some(0) => {
-                    // v0.7.25: chuẩn hoá entry boot (path/systemroot)
-                    // — sửa lỗi 0xEF do BCD-Template của ảnh rút gọn
-                    // (xem disk::normalize_boot_entry).
-                    disk::normalize_boot_entry(&log, bl, plan.uefi);
-                    Ok(bl)
-                }
-                Ok(o) => Err(format!(
-                    "bcdboot vào phân vùng boot mới {}: trả mã {:?} — output của bcdboot đã ghi trong log phía trên; Windows mới chưa khởi động được.",
-                    bl, o.code
-                )),
-                Err(e) => Err(format!("không chạy được bcdboot: {}", e)),
-            }
+            let _ = (&bcdboot_s, &win_arg, &s_arg, fw);
+            // (v0.7.64) Cùng 3 đường chốt boot không treo như
+            // Cứu boot/cài phân vùng.
+            disk::finalize_boot_on_letter(&log, eff_letter, bl, plan.uefi).map(|_| bl)
         } else {
             // Cài theo phân vùng (v0.7.19): helper DÙNG CHUNG
             // disk::finalize_boot — tìm phân vùng boot TRÊN CÙNG
@@ -2404,8 +2393,9 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
             // find_efi_letter() cũ (ca thực địa 2026-11-18: bung
             // ảnh 100% nhưng bước này thất bại vì phân vùng EFI
             // của SSD không có ký tự ổ).
-            disk::finalize_boot(&log, eff_letter, plan.uefi).map(|f| f.boot_letter)
+            disk::finalize_boot_ex(&log, eff_letter, plan.uefi, !plan.core_profile).map(|f| f.boot_letter)
         };
+        hb_boot.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = boot_res {
             done(&shared, &sender, fail("bcdboot", e));
             return;
@@ -2443,6 +2433,9 @@ struct Model {
     swm_pattern: Option<String>,
     editions: Vec<EditionInfo>,
     pending_plan: Option<InstallPlan>,
+    /// (v0.7.63) Chờ xác nhận serial để dọn boot trùng:
+    /// (ký tự Windows, serial đĩa, mô tả kế hoạch).
+    pending_cleanup: Option<(char, String, String)>,
     running: bool,
     succeeded: bool,
     log_rendered: usize,
@@ -2485,6 +2478,8 @@ struct App {
     lst_targets: nwg::ListView,
     chk_override: nwg::CheckBox,
     btn_check_rights: nwg::Button,
+    btn_rescue_boot: nwg::Button,
+    btn_cleanup_boot: nwg::Button,
     btn_refresh_vols: nwg::Button,
     lbl_target_info: nwg::Label,
     chk_ts: nwg::CheckBox,
@@ -2500,7 +2495,9 @@ struct App {
     inp_pw1: nwg::TextInput,
     inp_pw2: nwg::TextInput,
     lbl_serial: nwg::Label,
+    btn_copy_serial: nwg::Button,
     inp_serial: nwg::TextInput,
+    btn_paste_serial: nwg::Button,
     btn_confirm_format: nwg::Button,
     bar: nwg::ProgressBar,
     lbl_progress: nwg::Label,
@@ -2720,13 +2717,18 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .build(&mut chk_override)
         .expect("checkbox");
     chk_override.set_position(16, 268 + dy);
-    chk_override.set_size(624, 20);
+    chk_override.set_size(580, 20);
     let lbl_target_info = add_label!(
         "Chọn phân vùng đích. Chọn TOÀN BỘ Ổ ĐĨA sẽ xóa tất cả phân vùng trên ổ đó.",
-        f_small, (16, 291 + dy), (624, 22)
+        f_small, (16, 291 + dy), (580, 22)
     );
-    let btn_check_rights = add_button!("Kiểm tra quyền DISM", (646, 272 + dy), (152, 32));
-    let btn_refresh_vols = add_button!("Quét lại ổ đĩa", (806, 272 + dy), (162, 32));
+    let btn_check_rights = add_button!("Quyền DISM", (604, 272 + dy), (92, 32));
+    // (v0.7.61) Cứu boot: Windows đã bung xong chỉ thiếu ESP/bcdboot
+    // thì tạo ESP (thu nhỏ phân vùng đích) + bcdboot, không cài lại.
+    let btn_rescue_boot = add_button!("Cứu boot EFI", (700, 272 + dy), (92, 32));
+    // (v0.7.63) Dọn ESP/MSR/Recovery trùng + ký tự ổ thừa.
+    let btn_cleanup_boot = add_button!("Dọn boot trùng", (796, 272 + dy), (104, 32));
+    let btn_refresh_vols = add_button!("Quét lại", (904, 272 + dy), (64, 32));
 
     let (grp_setup, lbl_g4) = add_group!("  04    Thiết lập Windows", (16, 316 + dy), (952, 232));
     let mut chk_format = Default::default();
@@ -2803,9 +2805,14 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     let lbl_pw_note = add_label!("(Không vào log.)", f_small, (856, 484 + dy), (112, 20));
 
     // Hàng xác nhận serial cho format (ẩn cho tới khi cần)
-    let lbl_serial = add_label!("", f_normal, (16, 518 + dy), (430, 20));
-    let inp_serial = add_input!((466, 514 + dy), (190, 28));
-    let btn_confirm_format = add_button!("Xác nhận serial và cài", (664, 512 + dy), (304, 32));
+    // Hàng xác nhận serial (v0.7.60): serial đầy đủ trên nhãn +
+    // nút Copy serial / Dán — không bắt gõ tay nhiều ký tự.
+    // Ô nhập vẫn nhận Ctrl+V như ô Windows thường.
+    let lbl_serial = add_label!("", f_normal, (16, 518 + dy), (300, 20));
+    let btn_copy_serial = add_button!("Copy serial", (324, 514 + dy), (108, 28));
+    let inp_serial = add_input!((440, 514 + dy), (150, 28));
+    let btn_paste_serial = add_button!("Dán", (598, 514 + dy), (62, 28));
+    let btn_confirm_format = add_button!("Xác nhận serial và cài", (668, 512 + dy), (300, 32));
 
     // Nhóm tiến trình + hàng nút dưới cùng căn phải (v0.7.28):
     // BẮT ĐẦU CÀI ĐẶT là nút chính duy nhất của cửa sổ.
@@ -2813,10 +2820,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     let mut bar = Default::default();
     nwg::ProgressBar::builder().parent(&window).build(&mut bar).expect("bar");
     bar.set_position(16, 580 + dy);
-    bar.set_size(664, 14);
+    bar.set_size(470, 14);
     bar.set_range(0..101);
     bar.set_pos(0);
-    let lbl_progress = add_label!("", f_small, (696, 578 + dy), (256, 18));
+    let lbl_progress = add_label!("Sẵn sàng — chọn nguồn và ổ đích", f_small, (496, 578 + dy), (452, 18));
     let btn_start = add_button!("BẮT ĐẦU CÀI ĐẶT", (696, 598 + dy), (272, 32));
     qsu_common::ui::make_primary(&btn_start);
     let btn_reboot = add_button!("Khởi động lại", (696, 634 + dy), (132, 28));
@@ -2854,7 +2861,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // Ở chế độ WinPE, trạng thái + log nằm trong nhóm 5 (Tiến
     // trình và nhật ký); ở chế độ Chuẩn bị chúng được dời xuống
     // dưới cụm chuẩn bị (xem khối bố cục theo chế độ bên dưới).
-    let lbl_status = add_label!("Đang khởi tạo...", f_small, (16, 596 + dy), (664, 18));
+    let lbl_status = add_label!("Đang liệt kê ổ đĩa…", f_small, (16, 596 + dy), (664, 18));
     let mut txt_log = Default::default();
     nwg::TextBox::builder().font(Some(f_mono)).parent(&window).build(&mut txt_log).expect("log");
     txt_log.set_position(16, 616 + dy);
@@ -2946,6 +2953,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         lst_targets,
         chk_override,
         btn_check_rights,
+        btn_rescue_boot,
+        btn_cleanup_boot,
         btn_refresh_vols,
         lbl_target_info,
         chk_ts, chk_wifi, chk_updates,
@@ -2959,7 +2968,9 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         inp_pw1,
         inp_pw2,
         lbl_serial,
+        btn_copy_serial,
         inp_serial,
+        btn_paste_serial,
         btn_confirm_format,
         bar,
         lbl_progress,
@@ -2995,6 +3006,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
             swm_pattern: None,
             editions: Vec::new(),
             pending_plan: None,
+            pending_cleanup: None,
             running: false,
             succeeded: false,
             log_rendered: 0,
@@ -3025,6 +3037,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.lst_targets.handle.clone(),
         app.chk_override.handle.clone(),
         app.btn_check_rights.handle.clone(),
+        app.btn_rescue_boot.handle.clone(),
+        app.btn_cleanup_boot.handle.clone(),
         app.btn_refresh_vols.handle.clone(),
         app.lbl_target_info.handle.clone(),
         app.grp_setup.handle.clone(),
@@ -3152,7 +3166,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
 fn apply_mode_visibility(app: &Rc<App>) {
     let (in_winpe, serial_waiting) = {
         let m = app.model.borrow();
-        (m.in_winpe, m.pending_plan.is_some())
+        (m.in_winpe, m.pending_plan.is_some() || m.pending_cleanup.is_some())
     };
     let m = app.model.borrow();
     for h in &m.install_handles {
@@ -3163,7 +3177,9 @@ fn apply_mode_visibility(app: &Rc<App>) {
     }
     drop(m);
     set_ctrl_visible(&app.lbl_serial.handle, serial_waiting);
+    set_ctrl_visible(&app.btn_copy_serial.handle, serial_waiting);
     set_ctrl_visible(&app.inp_serial.handle, serial_waiting);
+    set_ctrl_visible(&app.btn_paste_serial.handle, serial_waiting);
     set_ctrl_visible(&app.btn_confirm_format.handle, serial_waiting);
 }
 
@@ -3197,7 +3213,9 @@ fn browser_show(app: &Rc<App>) {
         }
     }
     set_ctrl_visible(&app.lbl_serial.handle, false);
+    set_ctrl_visible(&app.btn_copy_serial.handle, false);
     set_ctrl_visible(&app.inp_serial.handle, false);
+    set_ctrl_visible(&app.btn_paste_serial.handle, false);
     set_ctrl_visible(&app.btn_confirm_format.handle, false);
     set_ctrl_visible(&app.lbl_status.handle, false);
     set_ctrl_visible(&app.txt_log.handle, false);
@@ -3381,6 +3399,8 @@ fn set_busy_ui(app: &Rc<App>) {
         &app.btn_browse_source,
         &app.btn_load_source,
         &app.btn_check_rights,
+        &app.btn_rescue_boot,
+        &app.btn_cleanup_boot,
         &app.btn_refresh_vols,
         &app.btn_browse_driver,
         &app.btn_start,
@@ -3577,8 +3597,8 @@ fn on_start(app: &Rc<App>) {
         // phần cứng của cả ĐĨA ĐÍCH.
         if let Some(w) = &plan.wipe {
             app.lbl_serial.set_text(&format!(
-                "XÓA TOÀN BỘ ĐĨA {}   •   Nhập serial đĩa để xác nhận",
-                w.disk_number
+                "XÓA ĐĨA {} — serial {}",
+                w.disk_number, w.disk_serial
             ));
             app.lbl_status.set_text(&format!(
                 "Đang chờ xác nhận XOÁ TOÀN BỘ ĐĨA {}: nhập serial {} vào ô xác nhận.",
@@ -3586,8 +3606,8 @@ fn on_start(app: &Rc<App>) {
             ));
         } else {
             app.lbl_serial.set_text(&format!(
-                "FORMAT ổ {}: — nhập đúng serial của ổ đích để xác nhận:",
-                plan.target_letter
+                "FORMAT ổ {}: — serial {}",
+                plan.target_letter, plan.confirm_display
             ));
             app.lbl_status.set_text(&format!(
                 "Đang chờ xác nhận FORMAT: nhập serial {} của ổ {}: vào ô xác nhận.",
@@ -3595,7 +3615,9 @@ fn on_start(app: &Rc<App>) {
             ));
         }
         set_ctrl_visible(&app.lbl_serial.handle, true);
+        set_ctrl_visible(&app.btn_copy_serial.handle, true);
         set_ctrl_visible(&app.inp_serial.handle, true);
+        set_ctrl_visible(&app.btn_paste_serial.handle, true);
         set_ctrl_visible(&app.btn_confirm_format.handle, true);
         app.inp_serial.set_text("");
         app.inp_serial.set_focus();
@@ -3608,6 +3630,22 @@ fn on_start(app: &Rc<App>) {
 }
 
 fn on_confirm_format(app: &Rc<App>) {
+    // (v0.7.63) Hàng serial dùng chung cho Dọn boot trùng.
+    if let Some((letter, serial, _desc)) = app.model.borrow_mut().pending_cleanup.take() {
+        let typed = disk::normalize_disk_serial(&app.inp_serial.text());
+        if typed != disk::normalize_disk_serial(&serial) {
+            error_box("Dọn boot trùng", &format!("Serial vừa nhập không khớp serial đĩa ({}). Kiểm tra lại rồi nhập lại.", serial));
+            app.model.borrow_mut().pending_cleanup = Some((letter, serial, _desc));
+            return;
+        }
+        hide_serial_row(app);
+        app.btn_confirm_format.set_text("Xác nhận serial và cài");
+        let log_dir = match app.model.borrow().exe_letter { Some(l) if l != letter => PathBuf::from(format!("{}:\\QSU-Logs", l)), _ => app.model.borrow().exe_dir.join("QSU-Logs") };
+        app.model.borrow_mut().running = true;
+        set_busy_ui(app);
+        spawn_cleanup_boot(app.shared.clone(), app.notice.sender(), letter, serial, log_dir);
+        return;
+    }
     let plan = match app.model.borrow_mut().pending_plan.take() {
         Some(p) => p,
         None => return,
@@ -3634,7 +3672,9 @@ fn on_confirm_format(app: &Rc<App>) {
 
 fn hide_serial_row(app: &Rc<App>) {
     set_ctrl_visible(&app.lbl_serial.handle, false);
+    set_ctrl_visible(&app.btn_copy_serial.handle, false);
     set_ctrl_visible(&app.inp_serial.handle, false);
+    set_ctrl_visible(&app.btn_paste_serial.handle, false);
     set_ctrl_visible(&app.btn_confirm_format.handle, false);
 }
 
@@ -3713,18 +3753,11 @@ fn build_plan(app: &Rc<App>, _for_format_confirm: bool) -> Option<InstallPlan> {
                     return None;
                 }
             }
-            // --- Tiền kiểm EFI (v0.7.28): đích là PHÂN VÙNG có sẵn
-            // trên đĩa GPT + firmware UEFI mà đĩa KHÔNG có phân
-            // vùng EFI System → bước chốt boot (disk::finalize_boot)
-            // chắc chắn thất bại SAU khi bung ảnh xong (thực địa
-            // 2026-11-26: apply 100% mới chết ở bcdboot "không tìm
-            // thấy phân vùng EFI System ... trên đĩa 0"). Chặn ngay
-            // tại đây — trước format/apply — và nói rõ đường xử lý.
-            // Phán quyết dùng ĐÚNG liệt kê đĩa của qsu_common::disk
-            // (PartKind::Efi theo GUID loại) mà finalize_boot dùng;
-            // đĩa liệt kê dự phòng (from_fallback) có thể thiếu
-            // phân vùng EFI không ký tự ổ nên bỏ qua kiểm tra để
-            // tránh chặn nhầm.
+            // --- Tiền kiểm EFI (v0.7.61): đĩa GPT/UEFI chưa có
+            // ESP thì tool TỰ tạo như Windows Setup (thu nhỏ
+            // chính phân vùng đích 280MB, ESP 260MB + MSR 16MB)
+            // trước DISM — không chặn cứng như v0.7.28, không
+            // đụng phân vùng data. Chỉ hỏi xác nhận một lần.
             if app.model.borrow().uefi {
                 let host_disk = {
                     let m = app.model.borrow();
@@ -3738,21 +3771,20 @@ fn build_plan(app: &Rc<App>, _for_format_confirm: bool) -> Option<InstallPlan> {
                         && d.style == sys::PartitionStyle::Gpt
                         && !d.has_efi_partition()
                     {
-                        error_box(
+                        if !confirm_box(
                             title,
                             &format!(
-                                "Đĩa chứa phân vùng đích {}: (đĩa {} — {}) là đĩa GPT nhưng KHÔNG có phân vùng EFI System.\n\n\
-                                 Cài theo phân vùng trên đĩa này sẽ không tạo được boot UEFI: bước tạo boot (bcdboot) chắc chắn thất bại sau khi bung ảnh xong.\n\n\
-                                 Cách xử lý:\n\
-                                 • Chọn dòng \"ĐĨA {} — TOÀN BỘ Ổ ĐĨA\" trong danh sách đích để XOÁ & CHIA LẠI TỪ ĐẦU — tool tự tạo phân vùng EFI/MSR/Recovery/Windows (toàn bộ dữ liệu trên đĩa đích sẽ bị xoá), hoặc\n\
-                                 • Chọn một phân vùng đích trên đĩa đã có sẵn phân vùng EFI System.",
+                                "Đĩa chứa phân vùng đích {}: (đĩa {} — {}) là đĩa GPT nhưng chưa có phân vùng EFI System.\n\n\
+                                 Tool sẽ tự tạo như Windows Setup: thu nhỏ chính phân vùng {}: khoảng 280MB để tạo ESP 260MB FAT32 + MSR 16MB trước khi bung ảnh. Các phân vùng khác (data) giữ nguyên.\n\nTiếp tục?",
                                 target.letter,
                                 d.number,
                                 if d.model.is_empty() { "không rõ model".to_string() } else { d.model.clone() },
-                                d.number,
+                                target.letter,
                             ),
-                        );
-                        return None;
+                            false,
+                        ) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -4540,9 +4572,72 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                 let log = Arc::new(Logger::new(qsu_common::log::unified_log_path(), None));
                 let title = "Kiểm tra quyền DISM";
                 log.line(&format!("WinPE: {}", sys::audit_token_privileges()));
-                match sys::check_dism_rights(&log) {
-                    Ok(()) => info_box(title, "Đã xác nhận 5 quyền triển khai trong phiên hiện tại. Chưa chạy DISM hoặc thay đổi phân vùng."),
+                match sys::plan_dism_route(&log) {
+                    Ok(sys::DismRoute::Direct) => info_box(title, "Đã xác nhận 5 quyền triển khai trong phiên hiện tại. Chưa chạy DISM hoặc thay đổi phân vùng."),
+                    Ok(sys::DismRoute::SystemService) => info_box(title, "Token hiện tại thiếu quyền, nhưng đường service SYSTEM đủ 5/5 — bấm cài sẽ bung ảnh dưới SYSTEM. Chưa thay đổi phân vùng."),
+                    Ok(sys::DismRoute::DirectFallback) => info_box(title, "Chưa xác nhận được quyền ở mọi đường kiểm trước — khi cài vẫn thử DISM trực tiếp như bản cũ, không chặn cứng. Chi tiết trong UtilityRebuild.log."),
                     Err(msg) => error_box(title, &format!("{}\nKhông thay đổi phân vùng.\nNhật ký: {}", msg, log.path().display())),
+                }
+            } else if handle == app.btn_rescue_boot.handle {
+                // (v0.7.61) Cứu boot: chọn phân vùng đã có Windows.
+                if !app.model.borrow().in_winpe || app.model.borrow().running { return; }
+                let title = "Cứu boot EFI";
+                let sel = app.lst_targets.selected_item();
+                let entry = sel.and_then(|i| app.model.borrow().targets.get(i).cloned());
+                match entry {
+                    Some(TargetEntry::Volume(v)) => {
+                        let winload = Path::new(&format!("{}:\\Windows\\System32\\winload.efi", v.letter)).exists()
+                            || Path::new(&format!("{}:\\Windows\\System32\\winload.exe", v.letter)).exists();
+                        if !winload {
+                            error_box(title, &format!("Phân vùng {}: chưa thấy Windows (\\Windows\\System32\\winload.*). Cứu boot chỉ dành cho phân vùng đã bung Windows xong mà thiếu EFI/bcdboot — hãy cài Windows trước.", v.letter));
+                            return;
+                        }
+                        if confirm_box(title, &format!("Cứu boot cho Windows trên ổ {}:?\n\nTool sẽ kiểm layout đĩa: thiếu ESP thì thu nhỏ chính phân vùng {}: khoảng 280MB để tạo ESP 260MB + MSR 16MB, rồi chạy bcdboot. Không format, không bung lại ảnh, không đụng phân vùng data.", v.letter, v.letter), false) {
+                            let uefi = app.model.borrow().uefi;
+                            let log_dir = match app.model.borrow().exe_letter { Some(l) if l != v.letter => PathBuf::from(format!("{}:\\QSU-Logs", l)), _ => app.model.borrow().exe_dir.join("QSU-Logs") };
+                            app.model.borrow_mut().running = true;
+                            set_busy_ui(app);
+                            spawn_rescue_boot(app.shared.clone(), app.notice.sender(), v.letter, uefi, log_dir);
+                        }
+                    }
+                    _ => error_box(title, "Hãy chọn một PHÂN VÙNG đã có Windows trong danh sách đích (mục 03), không chọn dòng TOÀN BỘ Ổ ĐĨA."),
+                }
+            } else if handle == app.btn_cleanup_boot.handle {
+                // (v0.7.63) Dọn boot trùng: liệt kê kế hoạch trước,
+                // xác nhận serial đĩa ở hàng serial (Copy/Dán).
+                if !app.model.borrow().in_winpe || app.model.borrow().running { return; }
+                let title = "Dọn boot trùng";
+                let sel = app.lst_targets.selected_item();
+                let entry = sel.and_then(|i| app.model.borrow().targets.get(i).cloned());
+                match entry {
+                    Some(TargetEntry::Volume(v)) => {
+                        let log = Arc::new(Logger::new(qsu_common::log::unified_log_path(), None));
+                        match disk::plan_boot_dup_cleanup(&log, v.letter) {
+                            Ok(plan) => {
+                                if plan.delete.is_empty() && plan.extra_letters.is_empty() {
+                                    info_box(title, &format!("Không có phân vùng boot trùng hay ký tự ổ thừa trên đĩa chứa {}:.\n\n{}", v.letter, plan.describe_vi));
+                                    return;
+                                }
+                                if plan.disk_serial.trim().is_empty() {
+                                    error_box(title, "Không đọc được serial đĩa — không chắc chắn, không dọn. Chi tiết trong UtilityRebuild.log.");
+                                    return;
+                                }
+                                app.lbl_serial.set_text(&format!("DỌN BOOT TRÙNG đĩa {} — serial {}", plan.disk_number, plan.disk_serial));
+                                app.lbl_status.set_text(&format!("Kế hoạch dọn:\n{}\nNhập serial đĩa vào ô xác nhận (Copy serial → Dán) để dọn.", plan.describe_vi));
+                                app.btn_confirm_format.set_text("Xác nhận serial và dọn");
+                                set_ctrl_visible(&app.lbl_serial.handle, true);
+                                set_ctrl_visible(&app.btn_copy_serial.handle, true);
+                                set_ctrl_visible(&app.inp_serial.handle, true);
+                                set_ctrl_visible(&app.btn_paste_serial.handle, true);
+                                set_ctrl_visible(&app.btn_confirm_format.handle, true);
+                                app.inp_serial.set_text("");
+                                app.inp_serial.set_focus();
+                                app.model.borrow_mut().pending_cleanup = Some((v.letter, plan.disk_serial.clone(), plan.describe_vi.clone()));
+                            }
+                            Err(e) => error_box(title, &format!("Không lập được kế hoạch dọn: {}\nKhông thay đổi phân vùng.", e)),
+                        }
+                    }
+                    _ => error_box(title, "Hãy chọn PHÂN VÙNG Windows (ví dụ C:) trong danh sách đích mục 03, không chọn dòng TOÀN BỘ Ổ ĐĨA."),
                 }
             } else if handle == app.btn_refresh_vols.handle || handle == app.btn_prep_refresh.handle {
                 diag_log(if handle == app.btn_refresh_vols.handle {
@@ -4558,6 +4653,29 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
             } else if handle == app.btn_start.handle {
                 diag_log("event: CLICK start — handler bắt đầu");
                 on_start(app);
+            } else if handle == app.btn_copy_serial.handle {
+                // (v0.7.60) Copy serial đầy đủ của đích đang chờ
+                // xác nhận vào clipboard — khỏi gõ tay.
+                let serial = app.model.borrow().pending_plan.as_ref().map(|p| p.confirm_display.clone())
+                    .or_else(|| app.model.borrow().pending_cleanup.as_ref().map(|c| c.1.clone()));
+                match serial {
+                    Some(s) if qsu_common::ui::copy_text_to_clipboard(&s) => {
+                        app.lbl_status.set_text(&format!("Đã copy serial {}. Bấm Dán (hoặc Ctrl+V) vào ô xác nhận rồi Xác nhận serial và cài.", s));
+                    }
+                    _ => app.lbl_status.set_text("Không copy được serial vào clipboard — gõ tay serial như cũ."),
+                }
+                app.inp_serial.set_focus();
+            } else if handle == app.btn_paste_serial.handle {
+                // (v0.7.60) Dán từ clipboard vào ô xác nhận; chốt
+                // so khớp ở on_confirm_format giữ nguyên.
+                match qsu_common::ui::paste_text_from_clipboard() {
+                    Some(s) => {
+                        app.inp_serial.set_text(&s);
+                        app.lbl_status.set_text("Đã dán vào ô xác nhận — kiểm tra khớp serial đích rồi bấm Xác nhận serial và cài.");
+                    }
+                    None => app.lbl_status.set_text("Clipboard trống — bấm Copy serial trước, hoặc gõ tay."),
+                }
+                app.inp_serial.set_focus();
             } else if handle == app.btn_confirm_format.handle {
                 diag_log("event: CLICK confirm_format — handler bắt đầu");
                 on_confirm_format(app);
@@ -4600,6 +4718,11 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
 }
 
 fn main() {
+    // (v0.7.59) SCM khởi động exe này làm service SYSTEM tạm để
+    // chạy DISM khi token shell bị tước quyền — xử lý trước UI.
+    if sys::maybe_run_system_service() {
+        return;
+    }
     // (v0.7.44) Nhật ký chẩn đoán mở TRƯỚC mọi việc khác để các
     // mốc khởi động đầu tiên cũng có mặt trong file. exe_dir tính
     // một lần ở đây (cùng biểu thức như trước) và dùng lại bên
@@ -4609,6 +4732,32 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     diag_init(&exe_dir);
+    // (v0.7.57) Panic phải hiện hộp thoại lỗi rõ, không out trắng
+    // (log .56: panic image-decoder lúc load icon, anh chỉ thấy
+    // bấm không lên gì).
+    std::panic::set_hook(Box::new(|info| {
+        diag_log(&format!("PANIC module WinPE: {}", info));
+        qsu_common::log::unified_line(&format!("PANIC module WinPE: {}", info));
+        let text: Vec<u16> = format!(
+            "Module Cài Win WinPE gặp lỗi và phải đóng.\n\n{}\n\nChi tiết trong UtilityRebuild.log.",
+            info
+        )
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let title: Vec<u16> = "Utility Rebuild — lỗi khởi động"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
     diag_log("main: tiến trình bắt đầu");
     let in_winpe = detect_winpe();
     diag_log(&format!("main: detect_winpe = {}", in_winpe));
@@ -4621,8 +4770,19 @@ fn main() {
     // giữa các đường khởi động.
     diag_log(&format!("main: {}", sys::token_identity_line()));
     diag_log(&format!("main: {}", sys::parent_process_line()));
-    // WinPE có thể chạy với quyền giới hạn. Kiểm tra ở chính tiến trình
-    // cài đặt trước khi ghi ổ đĩa, không tự mở lại qua Explorer.
+    // (v0.7.57) Tự chữa token nằm Ở ĐÂY — lúc người dùng bấm mở
+    // module Cài Win WinPE, nơi thật sự cần quyền DISM. Launcher
+    // không tự chữa lúc khởi động nữa (mở là hiện cửa sổ ngay).
+    // Kể cả đang nhúng trong launcher: token thiếu quyền thì module
+    // tự mở lại qua shell, bản mới hiện cửa sổ riêng với token
+    // shell, bản nhúng chỉ thoát khi bản mới ĐÃ dựng xong UI và
+    // báo sống; fail thì bản nhúng chạy tiếp, preflight dừng
+    // trước format kèm thông báo rõ.
+    if in_winpe && sys::heal_dism_token_via_explorer() {
+        return;
+    }
+    // WinPE có thể chạy với quyền giới hạn. Preflight check_dism_rights
+    // ở chính tiến trình cài đặt dừng trước mọi thao tác ổ đĩa.
     if !in_winpe && !sys::is_admin() {
         diag_log("main: Windows thường + chưa có quyền admin — tự nâng quyền rồi thoát tiến trình này");
         if sys::relaunch_as_admin() {
@@ -4635,6 +4795,10 @@ fn main() {
     diag_log("main: build_ui — bắt đầu");
     let (_window, app) = build_ui(exe_dir, in_winpe);
     diag_log("main: build_ui — xong");
+    // (v0.7.57) Chỉ báo sống cho bản gốc SAU khi UI dựng xong
+    // (icon đã load) — .56 báo sống trước UI nên panic dựng UI
+    // kéo cả hai bản cùng mất cửa sổ.
+    sys::report_heal_alive();
     // (v0.7.45) Probe trạng thái hiển thị/bật-tắt ngay sau
     // build_ui: cửa sổ chính, từng nút bấm, cửa sổ trình
     // duyệt file — đọc thẳng Win32, chỉ đọc không đổi.

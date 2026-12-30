@@ -4389,7 +4389,9 @@ struct App {
     lst_disk_parts: nwg::ListView,
     lbl_disk_warn: nwg::Label,
     lbl_serial_cap: nwg::Label,
+    btn_copy_serial: nwg::Button,
     inp_disk_serial: nwg::TextInput,
+    btn_paste_serial: nwg::Button,
     /// Dòng định danh đĩa đích đầy đủ (số đĩa — model — dung lượng
     /// — serial, KHÔNG cắt) ngay trên ô nhập serial (v0.7.17).
     lbl_disk_id: nwg::Label,
@@ -4814,12 +4816,22 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // (v0.7.17): số đĩa — model — dung lượng — serial trọn vẹn
     // trên một dòng rộng hết trang, không bị cắt như trong ô chọn
     // đĩa; nội dung do `update_serial_ui` đổ theo đĩa đang chọn.
-    let lbl_disk_id = add_label!(&tab_opt, "", font_normal, (8, 300), (961, 22));
+    let lbl_disk_id = add_label!(&tab_opt, "", font_normal, (8, 300), (845, 22));
+    // (v0.7.60) Copy serial đầy đủ của đĩa đích + Dán vào ô xác
+    // nhận — không bắt gõ tay nhiều ký tự (anh chốt 30/12).
+    let mut btn_copy_serial = Default::default();
+    nwg::Button::builder().text("Copy serial").font(Some(font_button)).parent(&tab_opt).build(&mut btn_copy_serial).expect("btn");
+    btn_copy_serial.set_position(861, 298);
+    btn_copy_serial.set_size(108, 26);
     let lbl_serial_cap = add_label!(&tab_opt, "Nhập serial của ổ đĩa đích để xác nhận XOÁ TOÀN BỘ:", font_normal, (8, 328), (434, 22));
     let mut inp_disk_serial = Default::default();
     nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_opt).build(&mut inp_disk_serial).expect("input");
     inp_disk_serial.set_position(446, 326);
-    inp_disk_serial.set_size(214, 26);
+    inp_disk_serial.set_size(150, 26);
+    let mut btn_paste_serial = Default::default();
+    nwg::Button::builder().text("Dán").font(Some(font_button)).parent(&tab_opt).build(&mut btn_paste_serial).expect("btn");
+    btn_paste_serial.set_position(604, 326);
+    btn_paste_serial.set_size(60, 26);
     // LƯU Ý: ô nhập serial KHÔNG đặt ES_PASSWORD — serial phải
     // hiện rõ từng ký tự đang gõ để đối chiếu với dòng định danh
     // bên trên (khác hẳn hai ô mật khẩu ở dưới, có che).
@@ -4995,8 +5007,10 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     lay!(lst_disk_parts, GROUP_TAB2, XMode::Fixed, WMode::Grow, Some(FLEX_PARTS));
     lay!(lbl_disk_warn, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_disk_id, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_copy_serial, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_serial_cap, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(inp_disk_serial, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_paste_serial, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_serial_fb, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(_lc, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(inp_computer, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
@@ -5100,7 +5114,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         btn_mode_inplace, btn_mode_clean, btn_tweaks, btn_core, btn_start, btn_close,
         lbl_reentry_sec, chk_reentry, lbl_reentry_key, inp_ts_key, lbl_reentry_warn,
         btn_part_preserve, btn_part_wipe, btn_part_rebuild,
-        lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, inp_disk_serial,
+        lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, btn_copy_serial, inp_disk_serial, btn_paste_serial,
         lbl_disk_id, lbl_serial_fb,
         chk_notify, inp_tg_token, inp_tg_chat, inp_zalo_url, inp_zalo_secret,
         btn_tg_fetch, btn_tg_test, btn_zalo_test, btn_zalo_qr, btn_zalo_poll, btn_qr_readme, btn_notify_save, lbl_notify_status,
@@ -5635,7 +5649,9 @@ fn update_part_ui(app: &Rc<App>) {
     set_ctrl_visible(&app.lst_disk_parts.handle, show_disk);
     set_ctrl_visible(&app.lbl_disk_warn.handle, show_disk);
     set_ctrl_visible(&app.lbl_serial_cap.handle, show_disk);
+    set_ctrl_visible(&app.btn_copy_serial.handle, show_disk);
     set_ctrl_visible(&app.inp_disk_serial.handle, show_disk);
+    set_ctrl_visible(&app.btn_paste_serial.handle, show_disk);
     set_ctrl_visible(&app.lbl_disk_id.handle, show_disk);
     set_ctrl_visible(&app.lbl_serial_fb.handle, show_disk);
     if show_disk {
@@ -7173,6 +7189,27 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 set_partition_mode(app, PartMode::WipeDisk);
             } else if handle == app.btn_part_rebuild.handle {
                 set_partition_mode(app, PartMode::Rebuild);
+            } else if handle == app.btn_copy_serial.handle {
+                // (v0.7.60) Copy serial đầy đủ của đĩa đích đang
+                // chọn vào clipboard — khỏi gõ tay.
+                match selected_disk(app) {
+                    Some(d) if !d.serial.trim().is_empty() && qsu_common::ui::copy_text_to_clipboard(d.serial.trim()) => {
+                        app.lbl_serial_fb.set_text(&format!("Đã copy serial {} — bấm Dán hoặc Ctrl+V vào ô xác nhận.", d.serial.trim()));
+                    }
+                    _ => app.lbl_serial_fb.set_text("Không copy được serial — gõ tay như cũ."),
+                }
+                app.inp_disk_serial.set_focus();
+            } else if handle == app.btn_paste_serial.handle {
+                // (v0.7.60) Dán từ clipboard; phản hồi khớp + chốt
+                // so khớp lúc TIẾN HÀNH giữ nguyên.
+                match qsu_common::ui::paste_text_from_clipboard() {
+                    Some(t) => {
+                        app.inp_disk_serial.set_text(&t);
+                        update_serial_feedback(app);
+                    }
+                    None => app.lbl_serial_fb.set_text("Clipboard trống — bấm Copy serial trước, hoặc gõ tay."),
+                }
+                app.inp_disk_serial.set_focus();
             } else if handle == app.btn_tweaks.handle {
                 let on = {
                     let mut m = app.model.borrow_mut();

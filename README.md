@@ -7,7 +7,48 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại v0.7.53** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+**Phiên bản hiện tại v0.7.64** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+
+## Luồng đầy đủ v0.7.64 (2026-12-30)
+
+**Launcher một cửa sổ:** mở `UtilityRebuild.exe` là hiện cửa sổ ngay,
+không tự chữa/tự thoát lúc mở. Bấm công cụ thì module nhúng trong cùng
+cửa sổ (một lần bấm là vào, có màn hình chờ + heartbeat); quay lại bằng
+nút Tất cả công cụ. Gói tối ưu từ .55: 11 EXE ~7MB, zip ~4MB
+(opt-level s + LTO + strip, NWG chỉ feature thật dùng + image-decoder).
+
+**Cài Windows trong WinPE (luồng chuẩn, một lần bấm):**
+1. Mở module: khung giao diện + danh sách ổ hiện ngay, quét đĩa vật lý
+   chạy nền có trạng thái (log `[Thời gian mở]`); không đối chiếu
+   diskpart/vol thừa lúc mở.
+2. Chọn nguồn ISO/WIM/ESD/SWM → Nạp nguồn → chọn phiên bản.
+3. Chọn đích:
+   - **Phân vùng C:** (giữ D data): format NTFS phân vùng đích; thiếu
+     EFI/MSR/Recovery thì tự cắt từ chính C tạo đủ EFI 260MB FAT32 +
+     MSR 16MB + Recovery 1024MB như Windows Setup, D không đụng.
+   - **Toàn bộ ổ đĩa:** xoá & chia lại từ đầu (GPT: EFI/MSR/Recovery/
+     Windows; MBR: System/Windows/Recovery) — mất mọi phân vùng trên
+     đĩa đó, gồm D nếu cùng đĩa.
+4. Xác nhận serial: nút **Copy serial → Dán** (hoặc Ctrl+V), không gõ
+   tay; sai serial vẫn chặn.
+5. Quyền triển khai: token đủ thì DISM/bcdboot trực tiếp; token bị
+   tước (WinPE mod 2/5) thì DISM + lệnh triển khai chạy dưới SYSTEM
+   qua service tạm tự xoá. Không chặn cứng preflight.
+6. Bung DISM → chốt boot 3 đường dưới ~60s: bcdboot trực tiếp 15s →
+   bcdboot SYSTEM 20s (kill thật) → thủ công chép bootmgfw/bootx64 +
+   `bcdedit /createstore` tạo BCD/osloader. Kiểm chứng BCD + bootmgfw
+   thật, heartbeat UI mỗi 2s kèm giây chờ, không đứng im.
+7. WinRE vào Recovery (trừ Tiny11 Core), unattend/tự thiết lập,
+   khởi động lại vào Windows mới.
+
+**Cứu boot EFI / Dọn boot trùng:** chỉ cho ca cũ/lỗi giữa chừng
+(Windows đã bung mà thiếu BCD/ESP, ký tự ổ thừa) — luồng cài mới
+không cần bấm hai nút này. Idempotent: dùng lại ESP sẵn có, không
+tạo phân vùng trùng, không đụng D data/ổ công cụ.
+
+**Ca test WinPE chốt:** VM/máy thật, chọn C giữ D, cài từ đầu →
+DISM 100% → chốt boot ghi đường đạt → reboot vào Windows, D nguyên.
+Log: `QSU-Logs\winpe-manual-*.log`, `winpe-rescue-boot-*.log`.
 
 ## Trạng thái
 

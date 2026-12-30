@@ -256,3 +256,49 @@ pub fn dispatch_module(window: &nwg::Window, busy: impl Fn() -> bool + 'static, 
     unsafe { KillTimer(hwnd,STATUS); KillTimer(hwnd,TIMEOUT); RemovePropW(hwnd,key.as_ptr()); }
     let _ = nwg::unbind_raw_event_handler(&hook);
 }
+
+// ---------------------------------------------------------------------------
+// Clipboard văn bản (v0.7.60): Copy/Dán serial xác nhận ổ đích —
+// anh chốt không bắt gõ tay nhiều ký tự serial. CF_UNICODETEXT
+// qua Win32 thuần, không thêm dependency. Dán sai serial vẫn bị
+// chốt so khớp ở module chặn như gõ tay.
+// ---------------------------------------------------------------------------
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use winapi::um::winuser::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, CF_UNICODETEXT};
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if mem.is_null() { CloseClipboard(); return false; }
+        let dst = GlobalLock(mem) as *mut u16;
+        if dst.is_null() { CloseClipboard(); return false; }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(mem);
+        // SetClipboardData thành công thì hệ thống sở hữu khối nhớ.
+        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+pub fn paste_text_from_clipboard() -> Option<String> {
+    use winapi::um::winbase::{GlobalLock, GlobalUnlock};
+    use winapi::um::winuser::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, CF_UNICODETEXT};
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 { return None; }
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        let mem = GetClipboardData(CF_UNICODETEXT);
+        if mem.is_null() { CloseClipboard(); return None; }
+        let src = GlobalLock(mem) as *const u16;
+        if src.is_null() { CloseClipboard(); return None; }
+        let mut len = 0usize;
+        while *src.add(len) != 0 && len < 4096 { len += 1; }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(src, len));
+        GlobalUnlock(mem);
+        CloseClipboard();
+        let text = text.trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}

@@ -198,7 +198,7 @@ fn disable_windows_update_offline(log: &Arc<Logger>, os_root: &str) {
         }
     };
     let run = |args: &[&str]| -> bool {
-        match cmd::run_logged(log, &reg, args) {
+        match sys::run_privileged_logged(log, &reg, args) {
             Ok(out) => out.code == Some(0),
             Err(_) => false,
         }
@@ -213,7 +213,7 @@ fn disable_windows_update_offline(log: &Arc<Logger>, os_root: &str) {
         let au = "HKLM\\QSU_OFF_SOFT\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU";
         let added = run(&["add", au, "/v", "NoAutoUpdate", "/t", "REG_DWORD", "/d", "1", "/f"]);
         let verified = added
-            && match cmd::run_capture(&reg, &["query", au, "/v", "NoAutoUpdate"]) {
+            && match sys::run_privileged_logged(log, &reg, &["query", au, "/v", "NoAutoUpdate"]) {
                 Ok(out) => out.stdout.contains("0x1"),
                 Err(_) => false,
             };
@@ -234,7 +234,7 @@ fn disable_windows_update_offline(log: &Arc<Logger>, os_root: &str) {
         let mut svc_total = 0usize;
         for cs in ["ControlSet001", "ControlSet002"] {
             let probe = format!("HKLM\\QSU_OFF_SYS\\{}\\Services\\wuauserv", cs);
-            let cs_exists = matches!(cmd::run_capture(&reg, &["query", &probe]),
+            let cs_exists = matches!(sys::run_privileged_logged(log, &reg, &["query", &probe]),
                 Ok(out) if out.code == Some(0));
             if !cs_exists {
                 continue;
@@ -292,6 +292,10 @@ fn parse_dism_percent(seg: &str) -> Option<u32> {
 }
 
 fn main() {
+    // (v0.7.59) Service SYSTEM tạm chạy DISM (xem qsu_common::sys).
+    if qsu_common::sys::maybe_run_system_service() {
+        return;
+    }
     // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
     // ghi vào một file UtilityRebuild.log ở thư mục gốc (log
     // cài đặt riêng của engine trên ổ Data giữ nguyên).
@@ -431,10 +435,13 @@ fn run(ui: &ProgressUi) -> i32 {
 
     // Check before any preserve, wipeDisk or rebuild operation.
     log.line(&format!("Trước thao tác ổ đĩa: {}", sys::audit_token_privileges()));
-    if let Err(e) = sys::check_dism_rights(&log) {
-        log.line(&format!("LỖI: Chưa format hoặc chia lại đĩa trong lần chạy này. {}", e));
-        return 8;
-    }
+    let dism_route = match sys::plan_dism_route(&log) {
+        Ok(r) => r,
+        Err(e) => {
+            log.line(&format!("LỖI: Chưa format hoặc chia lại đĩa trong lần chạy này. {}", e));
+            return 8;
+        }
+    };
 
     // --- Chế độ phân vùng: preserve (mặc định) / wipeDisk (§6b) /
     // rebuild (v0.7.13) ---
@@ -646,6 +653,16 @@ fn run(ui: &ProgressUi) -> i32 {
         return 6;
     }
 
+    // (v0.7.61) Tiền kiểm layout boot TRƯỚC format/DISM cho
+    // preserve: thiếu ESP/System không tạo được thì dừng sớm.
+    if !wipe_mode && !rebuild_mode {
+        ui.set_phase("Kiểm tra layout phân vùng boot", 7);
+        if let Err(e) = disk::preflight_boot_layout(&log, os_letter, uefi, true) {
+            log.line(&format!("LỖI layout boot: Chưa format hay bung ảnh. {}", e));
+            return 14;
+        }
+    }
+
     // --- Format phân vùng OS (wipeDisk/rebuild đã format khi chia lại) ---
     if wipe_mode || rebuild_mode {
         log.line("Chế độ chia lại phân vùng: phân vùng Windows đã được format trong script diskpart — bỏ qua bước format riêng.");
@@ -655,6 +672,16 @@ fn run(ui: &ProgressUi) -> i32 {
         if !format_os_partition(&log, os_letter) {
             log.line("LỖI: format thất bại. Dừng.");
             return 7;
+        }
+    }
+
+    // (v0.7.61) Tạo phân vùng boot còn thiếu sau format,
+    // trước DISM — như Windows Setup, không đụng data.
+    if !wipe_mode && !rebuild_mode {
+        ui.set_phase("Chuẩn bị phân vùng boot (EFI/System)", 9);
+        if let Err(e) = disk::ensure_boot_partition(&log, os_letter, uefi) {
+            log.line(&format!("LỖI tạo phân vùng boot: Chưa bung ảnh. {}", e));
+            return 14;
         }
     }
 
@@ -681,10 +708,7 @@ fn run(ui: &ProgressUi) -> i32 {
     // (v0.7.49) Như module WinPE: kiểm tra/bật privilege DISM cần
     // (engine chạy SYSTEM nên thường đã đủ — vẫn ghi log để đối
     // chiếu) và scratch DISM trên ổ OS thật thay vì ramdisk X:.
-    if let Err(e) = sys::check_dism_rights(&log) {
-        log.line(&format!("LỖI: {} Ổ đích có thể đã định dạng. Không format lại để thử.", e));
-        return 8;
-    }
+    // Đường DISM đã chọn ở preflight trước format (v0.7.59).
     let scratch = disk::prepare_scratch_dir(&log, os_letter);
     let scratch_arg;
     if let Some(d) = &scratch {
@@ -703,7 +727,7 @@ fn run(ui: &ProgressUi) -> i32 {
     // DISM vì thanh tiến độ của nó kết thúc bằng \r chứ không phải
     // \n; bộ đọc theo dòng cũ giữ mọi phần trăm trong buffer tới
     // khi DISM xong mới nhả (v0.7.18).
-    let apply_res = cmd::run_streaming_progress(&dism, &args, |seg| {
+    let apply_res = sys::run_dism(&log, dism_route, &dism, &args, |seg| {
         let t = seg.trim();
         if t.is_empty() {
             return;
@@ -768,7 +792,10 @@ fn run(ui: &ProgressUi) -> i32 {
         let img_arg = format!("/Image:{}", os_root);
         let drv_arg = format!("/Driver:{}", drivers_dir.to_string_lossy());
         log.line("Đang inject driver offline...");
-        let _ = cmd::run_logged(&log, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"]);
+        let _ = sys::run_dism(&log, dism_route, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"], |seg| {
+            let t = seg.trim();
+            if !t.is_empty() { log.line(&format!("  | {}", t)); }
+        });
     } else if !core_profile {
         log.line("Staging không có thư mục Drivers — bỏ qua inject driver.");
     }
@@ -801,7 +828,10 @@ fn run(ui: &ProgressUi) -> i32 {
                 "Đang inject driver đã sao lưu từ {}...",
                 backup_dir.to_string_lossy()
             ));
-            let _ = cmd::run_logged(&log, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"]);
+            let _ = sys::run_dism(&log, dism_route, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"], |seg| {
+            let t = seg.trim();
+            if !t.is_empty() { log.line(&format!("  | {}", t)); }
+        });
         } else {
             log.line("Không có thư mục driver đã sao lưu để inject — bỏ qua.");
         }
@@ -1061,11 +1091,11 @@ fn run(ui: &ProgressUi) -> i32 {
         // Đăng ký RunOnce trong SOFTWARE hive offline của bản Windows mới
         let hive = Path::new(&os_root).join("Windows").join("System32").join("config").join("SOFTWARE");
         let hive_s = hive.to_string_lossy().into_owned();
-        if cmd::run_logged(&log, "reg", &["load", "HKLM\\QSU_OFFLINE", &hive_s])
+        if sys::run_privileged_logged(&log, "reg", &["load", "HKLM\\QSU_OFFLINE", &hive_s])
             .map(|o| o.code == Some(0))
             .unwrap_or(false)
         {
-            let _ = cmd::run_logged(
+            let _ = sys::run_privileged_logged(
                 &log,
                 "reg",
                 &[
@@ -1082,7 +1112,7 @@ fn run(ui: &ProgressUi) -> i32 {
             );
             let runonce_key =
                 "HKLM\\QSU_OFFLINE\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
-            let _ = cmd::run_logged(
+            let _ = sys::run_privileged_logged(
                 &log,
                 "reg",
                 &[
@@ -1097,7 +1127,7 @@ fn run(ui: &ProgressUi) -> i32 {
                     "/f",
                 ],
             );
-            let _ = cmd::run_logged(&log, "reg", &["unload", "HKLM\\QSU_OFFLINE"]);
+            let _ = sys::run_privileged_logged(&log, "reg", &["unload", "HKLM\\QSU_OFFLINE"]);
             log.line("Đã đăng ký RunOnce cho PostInstall.");
         } else {
             log.line("CẢNH BÁO: không load được SOFTWARE hive offline — PostInstall sẽ không tự chạy ở first logon.");
@@ -1142,17 +1172,12 @@ fn run(ui: &ProgressUi) -> i32 {
         // ở thực địa v0.7.18.)
         let s_arg = format!("{}:", bl);
         let fw = if uefi { "UEFI" } else { "BIOS" };
-        let ok = cmd::run_logged(&log, &bcdboot_s, &[&win_arg, "/s", &s_arg, "/f", fw])
-            .map(|o| o.code == Some(0))
-            .unwrap_or(false);
-        if ok {
-            // v0.7.25: chuẩn hoá entry boot (path/systemroot) —
-            // bcdboot dựng entry theo BCD-Template của ảnh; ảnh
-            // rút gọn có template sai khiến boot đầu lỗi 0xEF
-            // (xem disk::normalize_boot_entry).
-            disk::normalize_boot_entry(&log, bl, uefi);
+        let _ = (&bcdboot_s, &win_arg, &s_arg, fw);
+        // (v0.7.64) Cùng 3 đường chốt boot không treo.
+        match disk::finalize_boot_on_letter(&log, os_letter, bl, uefi) {
+            Ok(route) => { log.line(&format!("Chốt boot wipe/rebuild xong bằng đường {}.", route)); true }
+            Err(e) => { log.line(&format!("LỖI chốt boot wipe/rebuild: {}", e)); false }
         }
-        ok
     } else {
         // preserve (v0.7.19): chốt boot bằng helper DÙNG CHUNG
         // disk::finalize_boot — tìm phân vùng boot TRÊN CÙNG ĐĨA
@@ -1162,7 +1187,7 @@ fn run(ui: &ProgressUi) -> i32 {
         // bcdboot + kiểm chứng file boot thật. Thay hẳn
         // find_efi_letter() cũ (quét thư mục \EFI theo ký tự ổ +
         // mountvol /s — rủi ro R1, xem chú thích ở disk.rs).
-        match disk::finalize_boot(&log, os_letter, uefi) {
+        match disk::finalize_boot_ex(&log, os_letter, uefi, !core_profile) {
             Ok(f) => {
                 log.line(&format!(
                     "Chốt boot preserve xong: phân vùng boot = {}: (đĩa {}, phân vùng #{}{}).",
