@@ -290,9 +290,9 @@ use winapi::um::winbase::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE,
 use winapi::um::winnt::KEY_READ;
 use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW};
 use winapi::um::winuser::{
-    GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetAncestor, GetClientRect, GetCursorPos, GetDpiForWindow, GetWindowLongPtrW,
     GetWindowRect, InvalidateRect, IsWindowEnabled, IsWindowVisible, ScreenToClient,
-    MessageBoxW, SetWindowLongPtrW, ES_PASSWORD, MB_ICONERROR, MB_OK, ES_READONLY, GA_ROOT, GWL_STYLE, SM_CYSCREEN,
+    MessageBoxW, SendMessageW, SetWindowLongPtrW, ES_PASSWORD, MB_ICONERROR, MB_OK, ES_READONLY, GA_ROOT, GWL_STYLE,
 };
 
 const GB: u64 = 1_073_741_824;
@@ -2570,20 +2570,14 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     let f_mono = qsu_common::ui::font_mono();
 
     // Dành chỗ cho viền cửa sổ và thanh điều hướng khi chạy trong launcher.
-    let dy = if in_winpe {
-        use winapi::um::winuser::{SystemParametersInfoW, SPI_GETWORKAREA};
-        let mut work: RECT = unsafe { std::mem::zeroed() };
-        let ok = unsafe {
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0)
-        };
-        let height = if ok != 0 { work.bottom - work.top } else { unsafe { GetSystemMetrics(SM_CYSCREEN) } };
-        let chrome = if std::env::var_os(qsu_common::ui::HOSTED).is_some() { 104 } else { 48 };
-        (height - chrome - 666).clamp(0, 160)
-    } else { 0 };
+    // (v0.7.65) Bố cục cố định 984x618 vừa WinPE 1024x768 cả khi
+    // nhúng trong launcher (header launcher 44 + chrome cửa sổ):
+    // không cuộn trang, log cố định ở đáy luôn thấy dòng mới nhất.
+    let _dy = 0;
 
     let mut window = Default::default();
     nwg::Window::builder()
-        .size((984, 666 + dy))
+        .size((984, 618))
         .position((10, 4))
         .title("Cài Windows từ WinPE — Utility Rebuild")
         .flags(qsu_common::ui::module_flags())
@@ -2650,30 +2644,30 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     } else {
         ("Chuẩn bị công cụ WinPE", "Chép công cụ vào USB hoặc ổ dữ liệu. Khởi động vào WinPE để cài Windows.", "Windows   /   Chuẩn bị")
     };
-    let _t1 = add_label!(title, qsu_common::ui::font_title(), (16, 4), (720, 30));
-    let _t2 = add_label!(subtitle, f_normal, (16, 34), (952, 22));
-    let _mode = add_label!(mode, f_section, (770, 10), (198, 22));
+    let _t1 = add_label!(title, qsu_common::ui::font_title(), (16, 2), (720, 26));
+    let _t2 = add_label!(subtitle, f_small, (16, 29), (952, 17));
+    let _mode = add_label!(mode, f_section, (770, 4), (198, 22));
 
-    let (grp_source, lbl_g1) = add_group!("  01    Nguồn cài đặt", (16, 60), (510, 94));
-    let inp_source = add_input!((16, 88), (260, 28));
-    let btn_browse_source = add_button!("Chọn file...", (284, 86), (112, 32));
-    let btn_load_source = add_button!("Nạp nguồn", (404, 86), (122, 32));
+    let (grp_source, lbl_g1) = add_group!("  01    Nguồn cài đặt", (16, 48), (596, 68));
+    let inp_source = add_input!((16, 72), (276, 28));
+    let btn_browse_source = add_button!("Chọn file...", (300, 70), (104, 32));
+    let btn_load_source = add_button!("Nạp nguồn", (412, 70), (104, 32));
 
-    let (grp_edition, lbl_g2) = add_group!("  02    Phiên bản Windows", (538, 60), (430, 94));
+    let (grp_edition, lbl_g2) = add_group!("  02    Phiên bản Windows", (620, 48), (348, 68));
     let lbl_source_info = add_label!(
         "Chọn tệp ISO, WIM, ESD hoặc SWM rồi bấm Nạp nguồn.",
-        f_small, (16, 122), (510, 32)
+        f_small, (16, 100), (596, 15)
     );
     let mut lst_editions = Default::default();
     nwg::ListBox::builder().font(Some(f_normal)).parent(&window).build(&mut lst_editions).expect("listbox");
-    lst_editions.set_position(538, 86);
-    lst_editions.set_size(430, 46);
+    lst_editions.set_position(620, 70);
+    lst_editions.set_size(348, 30);
     let lbl_edition_info = add_label!(
         "Nạp nguồn để xem các phiên bản Windows.",
-        f_small, (538, 132), (430, 22)
+        f_small, (620, 100), (348, 15)
     );
 
-    let (grp_target, lbl_g3) = add_group!("  03    Ổ đĩa đích", (16, 158), (952, (154 + dy) as u32));
+    let (grp_target, lbl_g3) = add_group!("  03    Ổ đĩa đích", (16, 120), (952, 132));
     let mut lst_targets = Default::default();
     nwg::ListView::builder()
         .parent(&window)
@@ -2687,8 +2681,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // dùng font GUI mặc định của hệ thống, vốn đã hiển thị
     // tiếng Việt đúng ở thực địa; giữ nguyên như bản .47–.50.
     lst_targets.set_headers_enabled(true);
-    lst_targets.set_position(16, 184);
-    lst_targets.set_size(952, (82 + dy) as u32);
+    lst_targets.set_position(16, 144);
+    lst_targets.set_size(952, 66);
     for (i, (name, w)) in [
         ("Ổ", 44),
         ("Nhãn", 110),
@@ -2716,21 +2710,21 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .parent(&window)
         .build(&mut chk_override)
         .expect("checkbox");
-    chk_override.set_position(16, 268 + dy);
+    chk_override.set_position(16, 214);
     chk_override.set_size(580, 20);
     let lbl_target_info = add_label!(
         "Chọn phân vùng đích. Chọn TOÀN BỘ Ổ ĐĨA sẽ xóa tất cả phân vùng trên ổ đó.",
-        f_small, (16, 291 + dy), (580, 22)
+        f_small, (16, 234), (580, 16)
     );
-    let btn_check_rights = add_button!("Quyền DISM", (604, 272 + dy), (92, 32));
+    let btn_check_rights = add_button!("Quyền DISM", (604, 216), (92, 30));
     // (v0.7.61) Cứu boot: Windows đã bung xong chỉ thiếu ESP/bcdboot
     // thì tạo ESP (thu nhỏ phân vùng đích) + bcdboot, không cài lại.
-    let btn_rescue_boot = add_button!("Cứu boot EFI", (700, 272 + dy), (92, 32));
+    let btn_rescue_boot = add_button!("Cứu boot EFI", (700, 216), (92, 30));
     // (v0.7.63) Dọn ESP/MSR/Recovery trùng + ký tự ổ thừa.
-    let btn_cleanup_boot = add_button!("Dọn boot trùng", (796, 272 + dy), (104, 32));
-    let btn_refresh_vols = add_button!("Quét lại", (904, 272 + dy), (64, 32));
+    let btn_cleanup_boot = add_button!("Dọn boot trùng", (796, 216), (104, 30));
+    let btn_refresh_vols = add_button!("Quét lại", (904, 216), (64, 30));
 
-    let (grp_setup, lbl_g4) = add_group!("  04    Thiết lập Windows", (16, 316 + dy), (952, 232));
+    let (grp_setup, lbl_g4) = add_group!("  04    Thiết lập Windows", (16, 256), (952, 198));
     let mut chk_format = Default::default();
     nwg::CheckBox::builder()
         .text("Định dạng nhanh NTFS trước khi cài. Xóa toàn bộ dữ liệu trên phân vùng đích.")
@@ -2738,7 +2732,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .parent(&window)
         .build(&mut chk_format)
         .expect("checkbox");
-    chk_format.set_position(16, 342 + dy);
+    chk_format.set_position(16, 280);
     chk_format.set_size(618, 20);
     let custom_dir = exe_dir.join("custom");
     let custom_text = if custom_dir.is_dir() {
@@ -2747,10 +2741,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         "Thư mục custom: không có (bỏ qua)"
     };
     // Trạng thái thư mục custom nằm ở hàng tiêu đề của nhóm (v0.7.28)
-    let lbl_custom = add_label!(custom_text, f_small, (640, 344 + dy), (328, 18));
-    let lbl_driver_cap = add_label!("Thư mục driver (tuỳ chọn):", f_normal, (16, 372 + dy), (190, 20));
-    let inp_driver = add_input!((214, 368 + dy), (590, 28));
-    let btn_browse_driver = add_button!("Duyệt...", (812, 366 + dy), (156, 32));
+    let lbl_custom = add_label!(custom_text, f_small, (640, 282), (328, 18));
+    let lbl_driver_cap = add_label!("Thư mục driver (tuỳ chọn):", f_normal, (16, 308), (190, 20));
+    let inp_driver = add_input!((214, 304), (590, 28));
+    let btn_browse_driver = add_button!("Duyệt...", (812, 302), (156, 32));
     let mut chk_unattend = Default::default();
     nwg::CheckBox::builder()
         .text("Tự thiết lập Windows, đăng nhập và cài 6 ứng dụng (gồm UltraViewer)")
@@ -2759,7 +2753,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .check_state(nwg::CheckBoxState::Checked)
         .build(&mut chk_unattend)
         .expect("checkbox");
-    chk_unattend.set_position(16, 400 + dy);
+    chk_unattend.set_position(16, 336);
     chk_unattend.set_size(504, 20);
     // Ô chọn hồ sơ CORE cho ảnh rút gọn (v0.7.21; định nghĩa lại
     // ở v0.7.22) — nằm ngay dưới ô autounattend trong nhóm Thông
@@ -2773,13 +2767,13 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .parent(&window)
         .build(&mut chk_core)
         .expect("checkbox");
-    chk_core.set_position(526, 400 + dy);
+    chk_core.set_position(526, 336);
     chk_core.set_size(442, 20);
     let option = |caption: &str, x: i32, width: u32| {
         let mut c = nwg::CheckBox::default();
         nwg::CheckBox::builder().parent(&window).font(Some(f_normal)).text(caption)
             .build(&mut c).expect("desktop option");
-        c.set_position(x, 423 + dy);
+        c.set_position(x, 358);
         c.set_size(width, 21);
         c
     };
@@ -2790,44 +2784,44 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // Lưới thông tin tài khoản (v0.7.28): nhãn căn trái thẳng cột
     // ở x=28 (cột nhãn rộng 262 cho vừa câu chú thích mật khẩu) và
     // x=510; ô nhập thẳng hàng ở x=298 và x=668.
-    let lbl_comp_cap = add_label!("Tên máy tính:", f_normal, (16, 452 + dy), (262, 20));
-    let inp_computer = add_input!((290, 448 + dy), (200, 28));
+    let lbl_comp_cap = add_label!("Tên máy tính:", f_small, (16, 380), (232, 15));
+    let inp_computer = add_input!((16, 395), (232, 26));
     inp_computer.set_text("QSU-PC");
-    let lbl_user_cap = add_label!("Tài khoản admin:", f_normal, (508, 452 + dy), (150, 20));
-    let inp_user = add_input!((666, 448 + dy), (180, 28));
+    let lbl_user_cap = add_label!("Tài khoản admin:", f_small, (256, 380), (232, 15));
+    let inp_user = add_input!((256, 395), (232, 26));
     inp_user.set_text("Admin");
-    let lbl_pw_cap = add_label!("Mật khẩu (có thể để trống)", f_normal, (16, 484 + dy), (262, 20));
-    let inp_pw1 = add_input!((290, 480 + dy), (200, 28));
+    let lbl_pw_cap = add_label!("Mật khẩu (trống được, không vào log)", f_small, (496, 380), (232, 15));
+    let inp_pw1 = add_input!((496, 395), (232, 26));
     set_edit_style(inp_pw1.handle.hwnd(), ES_PASSWORD);
-    let lbl_pw2_cap = add_label!("Nhập lại mật khẩu:", f_normal, (508, 484 + dy), (150, 20));
-    let inp_pw2 = add_input!((666, 480 + dy), (180, 28));
+    let lbl_pw2_cap = add_label!("Nhập lại mật khẩu:", f_small, (736, 380), (232, 15));
+    let inp_pw2 = add_input!((736, 395), (232, 26));
     set_edit_style(inp_pw2.handle.hwnd(), ES_PASSWORD);
-    let lbl_pw_note = add_label!("(Không vào log.)", f_small, (856, 484 + dy), (112, 20));
+    let lbl_pw_note = add_label!("", f_small, (736, 380), (1, 1));
 
     // Hàng xác nhận serial cho format (ẩn cho tới khi cần)
     // Hàng xác nhận serial (v0.7.60): serial đầy đủ trên nhãn +
     // nút Copy serial / Dán — không bắt gõ tay nhiều ký tự.
     // Ô nhập vẫn nhận Ctrl+V như ô Windows thường.
-    let lbl_serial = add_label!("", f_normal, (16, 518 + dy), (300, 20));
-    let btn_copy_serial = add_button!("Copy serial", (324, 514 + dy), (108, 28));
-    let inp_serial = add_input!((440, 514 + dy), (150, 28));
-    let btn_paste_serial = add_button!("Dán", (598, 514 + dy), (62, 28));
-    let btn_confirm_format = add_button!("Xác nhận serial và cài", (668, 512 + dy), (300, 32));
+    let lbl_serial = add_label!("", f_normal, (16, 428), (300, 20));
+    let btn_copy_serial = add_button!("Copy serial", (324, 424), (108, 28));
+    let inp_serial = add_input!((440, 424), (150, 28));
+    let btn_paste_serial = add_button!("Dán", (598, 424), (62, 28));
+    let btn_confirm_format = add_button!("Xác nhận serial và cài", (668, 422), (300, 30));
 
     // Nhóm tiến trình + hàng nút dưới cùng căn phải (v0.7.28):
     // BẮT ĐẦU CÀI ĐẶT là nút chính duy nhất của cửa sổ.
-    let (grp_progress, lbl_g5) = add_group!("  05    Tiến trình và nhật ký", (16, 552 + dy), (952, 110));
+    let (grp_progress, lbl_g5) = add_group!("  05    Tiến trình và nhật ký", (16, 458), (952, 154));
     let mut bar = Default::default();
     nwg::ProgressBar::builder().parent(&window).build(&mut bar).expect("bar");
-    bar.set_position(16, 580 + dy);
+    bar.set_position(16, 484);
     bar.set_size(470, 14);
     bar.set_range(0..101);
     bar.set_pos(0);
-    let lbl_progress = add_label!("Sẵn sàng — chọn nguồn và ổ đích", f_small, (496, 578 + dy), (452, 18));
-    let btn_start = add_button!("BẮT ĐẦU CÀI ĐẶT", (696, 598 + dy), (272, 32));
+    let lbl_progress = add_label!("Sẵn sàng — chọn nguồn và ổ đích", f_small, (496, 482), (452, 18));
+    let btn_start = add_button!("BẮT ĐẦU CÀI ĐẶT", (696, 520), (272, 36));
     qsu_common::ui::make_primary(&btn_start);
-    let btn_reboot = add_button!("Khởi động lại", (696, 634 + dy), (132, 28));
-    let btn_close = add_button!("Đóng", (836, 634 + dy), (132, 28));
+    let btn_reboot = add_button!("Khởi động lại", (696, 564), (132, 32));
+    let btn_close = add_button!("Đóng", (836, 564), (132, 32));
 
     // ================= Cụm CHUẨN BỊ (Windows thường) =================
     let lbl_prep_drive_cap = add_label!("01    Chọn USB hoặc ổ dữ liệu", f_section, (16, 78), (952, 24));
@@ -2861,11 +2855,11 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // Ở chế độ WinPE, trạng thái + log nằm trong nhóm 5 (Tiến
     // trình và nhật ký); ở chế độ Chuẩn bị chúng được dời xuống
     // dưới cụm chuẩn bị (xem khối bố cục theo chế độ bên dưới).
-    let lbl_status = add_label!("Đang liệt kê ổ đĩa…", f_small, (16, 596 + dy), (664, 18));
+    let lbl_status = add_label!("Đang liệt kê ổ đĩa…", f_small, (16, 502), (664, 16));
     let mut txt_log = Default::default();
     nwg::TextBox::builder().font(Some(f_mono)).parent(&window).build(&mut txt_log).expect("log");
-    txt_log.set_position(16, 616 + dy);
-    txt_log.set_size(664, 44);
+    txt_log.set_position(16, 520);
+    txt_log.set_size(664, 84);
     set_edit_style(txt_log.handle.hwnd(), ES_READONLY);
 
     let mut notice = Default::default();
@@ -3079,6 +3073,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         lbl_prep_note.handle.clone(),
     ];
     // Các danh sách handle chỉ giữ HWND, không giữ quyền sở hữu Label.
+    let group_title_handles: Vec<nwg::ControlHandle> = vec![
+        lbl_g1.handle.clone(), lbl_g2.handle.clone(), lbl_g3.handle.clone(),
+        lbl_g4.handle.clone(), lbl_g5.handle.clone(),
+    ];
     Rc::get_mut(&mut app).unwrap()._static_labels.extend([
         lbl_g1, lbl_g2, lbl_g3, lbl_g4, lbl_g5, lbl_custom, lbl_driver_cap,
         lbl_comp_cap, lbl_user_cap, lbl_pw_cap, lbl_pw2_cap, lbl_pw_note,
@@ -3099,10 +3097,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         // Chế độ chuẩn bị: đưa vùng trạng thái + log xuống dưới
         // cụm chuẩn bị cho dễ theo dõi (vị trí WinPE nằm trong
         // nhóm 5, cụm đó đang ẩn ở chế độ này).
-        app.lbl_status.set_position(16, 636);
+        app.lbl_status.set_position(16, 594);
         app.lbl_status.set_size(792, 22);
-        app.txt_log.set_position(16, 480);
-        app.txt_log.set_size(952, 138);
+        app.txt_log.set_position(16, 450);
+        app.txt_log.set_size(952, 140);
     }
 
     // Panel trình duyệt file: ẩn cho tới khi được mở.
@@ -3130,6 +3128,20 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
                     0,
                     winapi::um::winuser::SWP_NOMOVE
                         | winapi::um::winuser::SWP_NOSIZE
+                        | winapi::um::winuser::SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    // (v0.7.65) Nhãn tiêu đề nhóm lên TRÊN cùng: ảnh .64 nhãn
+    // 01/02/04 biến mất vì Frame che nhãn tạo trước control sau.
+    for h in &group_title_handles {
+        if let Some(hwnd) = h.hwnd() {
+            unsafe {
+                winapi::um::winuser::SetWindowPos(
+                    hwnd, winapi::um::winuser::HWND_TOP, 0, 0, 0, 0,
+                    winapi::um::winuser::SWP_NOMOVE | winapi::um::winuser::SWP_NOSIZE
                         | winapi::um::winuser::SWP_NOACTIVATE,
                 );
             }
@@ -3384,6 +3396,13 @@ fn render_log(app: &Rc<App>) {
     };
     if total != app.model.borrow().log_rendered {
         app.txt_log.set_text(&text);
+        // (v0.7.65) Log luôn cuộn tới dòng mới nhất ở đáy.
+        if let Some(hwnd) = app.txt_log.handle.hwnd() {
+            unsafe {
+                SendMessageW(hwnd, 0x00B1, usize::MAX, -1);
+                SendMessageW(hwnd, 0x00B7, 0, 0);
+            }
+        }
         app.model.borrow_mut().log_rendered = total;
     }
 }

@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.64)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.65)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -19,6 +19,21 @@
 > liệt kê đầy đủ — không tự ý chọn một phía.
 
 ---
+
+## Luồng đầy đủ v0.7.65 (2026-12-30)
+
+- Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
+  không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
+  01 Nguồn + 02 Phiên bản một hàng gọn (chỉ nạp bộ cài), 03 Ổ đĩa
+  đích, 04 Thiết lập 2 cột gọn (tài khoản 1 hàng 4 ô), 05 Tiến
+  trình + log cố định chiều cao ở đáy, log tự cuộn dòng mới nhất,
+  nút BẮT ĐẦU CÀI ĐẶT/Khởi động lại/Đóng luôn thấy. Nhãn mục
+  01-05 luôn hiện (không bị Frame che).
+- Chốt boot: ký tự ESP chỉ dùng khi xác minh extent khớp đúng
+  phân vùng + hệ file FAT32 + ghi thử được — ký tự xung đột
+  DVD/ISO/stale (F:/W: ca 14:49-14:53) bị bỏ qua, gán ký tự
+  trống thật khác. Token thiếu quyền: bỏ bcdboot trực tiếp
+  (treo 15s trong PhoenixPE), đi SYSTEM trước rồi thủ công.
 
 ## Luồng đầy đủ v0.7.64 (2026-12-30)
 

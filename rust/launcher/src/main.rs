@@ -268,7 +268,7 @@ impl Dashboard {
         match s.poll() {
             host::Poll::Running => {
                 if s.view.is_null() && s.attach(self.viewport.handle.hwnd().unwrap()) {
-                    self.title.set_text("Bộ công cụ Windows");
+                    self.title.set_text("");
                     self.last_busy.set(-1);
                 }
                 if !s.view.is_null() {
@@ -290,7 +290,7 @@ impl Dashboard {
                 drop(finished);
                 self.viewport.set_visible(false);
                 self.back.set_visible(false);
-                self.title.set_text("Bộ công cụ Windows");
+                self.title.set_text("");
                 host::fit(self.viewport.handle.hwnd().unwrap(), self.home_height);
                 self.home.set_visible(true);
                 if let Some((_, btn)) = self.buttons.iter().find(|(n, _)| *n == i) {
@@ -334,9 +334,9 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
     let mut title = Default::default();
     nwg::Label::builder()
         .parent(&window)
-        .text("Bộ công cụ Windows")
+        .text("")
         .font(Some(ui::font_title()))
-        .position((22, 14))
+        .position((22, 8))
         .size((w - 210, 34))
         .build(&mut title)
         .unwrap();
@@ -345,8 +345,8 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
         .parent(&window)
         .text("←  Tất cả công cụ")
         .font(Some(ui::font_button()))
-        .position((w - 184, 10))
-        .size((164, 36))
+        .position((w - 184, 6))
+        .size((164, 32))
         .build(&mut back)
         .unwrap();
     back.set_visible(false);
@@ -355,8 +355,8 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
     for frame in [&mut home, &mut viewport] {
         nwg::Frame::builder()
             .parent(&window)
-            .position((0, 54))
-            .size((w, h - 54))
+            .position((0, 44))
+            .size((w, h - 44))
             .flags(nwg::FrameFlags::VISIBLE)
             .build(frame)
             .unwrap();
@@ -433,7 +433,7 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
         }
         buttons.push((index, b));
     };
-    let row = ((h - 54 - 244) / 4).clamp(48, 140);
+    let row = ((h - 44 - 244) / 4).clamp(48, 140);
     label("Cài đặt Windows", 44, ui::font_section());
     let half = (w - 60) / 2;
     add(6, 24, 78, half, row + 24, "Chuẩn bị từ Windows đang dùng");
@@ -466,7 +466,7 @@ fn build_ui() -> (nwg::Window, Rc<Dashboard>) {
     }
     let state = Rc::new(Dashboard {
         home,
-        home_height: h - 54,
+        home_height: h - 44,
         viewport,
         back,
         title,

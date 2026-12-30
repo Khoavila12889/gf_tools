@@ -37,7 +37,8 @@ use winapi::shared::minwindef::DWORD;
 use winapi::um::errhandlingapi::GetLastError;
 use winapi::um::fileapi::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileAttributesW,
-    GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
+    GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNamesForVolumeNameW,
     INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 use winapi::um::winbase::{DeleteVolumeMountPointA, SetVolumeMountPointW};
@@ -2077,6 +2078,97 @@ fn assign_letter_mountpoint(log: &Arc<Logger>, disk_number: u32, part: &DiskPart
 ///   thử tối đa 2 lần.
 /// - Err chỉ khi không còn ký tự trống, hoặc cả 2 lần thử đều
 ///   không cho đường dẫn truy cập được.
+/// (v0.7.65) Xác minh ký tự ổ THẬT SỰ trỏ đúng phân vùng boot:
+/// extent của volume tại ký tự phải khớp (đĩa, offset) của phân
+/// vùng, hệ file đúng loại (ESP=FAT32, System/Recovery=NTFS) và
+/// GHI THỬ được. Ca thật 14:53: ESP được gán ký tự F: nhưng F: là
+/// DVD ISO tiny191126 — probe gốc "F:\\" đạt (DVD tồn tại) nên
+/// bản cũ dùng lại F:, bcdboot/chép tay chết "device is not
+/// ready" (21). Probe gốc không đủ; extent + ghi thử mới là chốt.
+fn verify_boot_letter(
+    log: &Arc<Logger>,
+    disk_number: u32,
+    part: &DiskPartition,
+    letter: char,
+) -> bool {
+    let mount = sys::wide(&format!("{}:\\", letter));
+    let mut name_buf = vec![0u16; 1024];
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            mount.as_ptr(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as DWORD,
+        )
+    };
+    if ok == 0 {
+        log.line(&format!(
+            "  xác minh ký tự {}: không lấy được tên volume (GetLastError={}) — không dùng.",
+            letter,
+            unsafe { GetLastError() }
+        ));
+        return false;
+    }
+    let volume_name = sys::from_wide(&name_buf);
+    match volume_extent(&volume_name) {
+        Some((d, off, _)) if d == disk_number && off == part.offset => {}
+        other => {
+            log.line(&format!(
+                "  xác minh ký tự {}: volume tại ký tự này thuộc {:?}, không phải phân vùng boot (đĩa {}, offset {}) — ký tự xung đột/stale (DVD/ISO/ổ khác), không dùng, không gỡ ký tự của ổ khác.",
+                letter, other, disk_number, part.offset
+            ));
+            return false;
+        }
+    }
+    // Hệ file đúng loại phân vùng.
+    let mut fs_buf = vec![0u16; 64];
+    let fs_ok = unsafe {
+        GetVolumeInformationW(
+            mount.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as DWORD,
+        )
+    } != 0;
+    let fs = if fs_ok { sys::from_wide(&fs_buf) } else { String::new() };
+    let want = match part.kind {
+        PartKind::Efi => Some("FAT32"),
+        PartKind::System | PartKind::Recovery => Some("NTFS"),
+        _ => None,
+    };
+    if let Some(want) = want {
+        if !fs.eq_ignore_ascii_case(want) {
+            log.line(&format!(
+                "  xác minh ký tự {}: hệ file '{}' không phải {} của phân vùng {} — không dùng.",
+                letter, fs, want, part.kind.label_vi()
+            ));
+            return false;
+        }
+    }
+    // Ghi thử thật (ESP FAT32 ghi được; DVD/ISO thì không).
+    let probe = format!("{}:\\.qsu_probe_{}", letter, std::process::id());
+    match std::fs::write(&probe, b"qsu") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            log.line(&format!(
+                "  xác minh ký tự {}: đúng phân vùng boot (đĩa {}, offset {}), {} ghi được — dùng ký tự này.",
+                letter, disk_number, part.offset, fs
+            ));
+            true
+        }
+        Err(e) => {
+            log.line(&format!(
+                "  xác minh ký tự {}: đúng phân vùng nhưng ghi thử thất bại ({}) — không dùng.",
+                letter, e
+            ));
+            false
+        }
+    }
+}
+
 pub fn ensure_boot_letter(
     log: &Arc<Logger>,
     disk_number: u32,
@@ -2096,65 +2188,75 @@ pub fn ensure_boot_letter(
             .map(|c| format!("{}:", c))
             .unwrap_or_else(|| "(chưa có)".to_string())
     ));
-    // (v0.7.63) Dùng lại ký tự ĐÃ CÓ (mọi ký tự đang gắn vào
-    // volume), gỡ ký tự thừa — không gán thêm ký tự mới mỗi lượt
-    // (ca 14:08: một ESP hiện thành G:/H:/I:/... trong This PC).
+    // (v0.7.65) Chỉ dùng lại ký tự đã có khi XÁC MINH extent +
+    // hệ file + ghi thử đều đạt. Ký tự xung đột DVD/ISO/stale
+    // (F:/W: ca 14:49-14:53) bị bỏ qua, không gỡ ký tự ổ khác.
     let existing = volume_letters(disk_number, part);
     for &l in &existing {
-        if probe_drive_root(l) {
-            log.line(&format!(
-                "  đã có ký tự {}: cho phân vùng boot — dùng lại, không gán thêm.",
-                l
-            ));
+        if reserved.contains(&l) {
+            continue;
+        }
+        if verify_boot_letter(log, disk_number, part, l) {
             for &extra in existing.iter().filter(|&&x| x != l) {
-                remove_drive_letter(log, extra);
+                // Chỉ gỡ ký tự thừa thật sự thuộc phân vùng này.
+                if verify_boot_letter(log, disk_number, part, extra) {
+                    remove_drive_letter(log, extra);
+                }
             }
             return Ok(l);
         }
     }
     if !existing.is_empty() {
         log.line(&format!(
-            "  CẢNH BÁO: phân vùng boot có ký tự {} nhưng probe đều thất bại — tự gán lại ký tự.",
+            "  CẢNH BÁO: ký tự liệt kê {} đều không xác minh được là phân vùng boot — gán ký tự trống thật khác.",
             existing.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
         ));
     }
-    let letter = pick_free_letter(preferred, reserved).ok_or_else(|| {
-        "không còn ký tự ổ trống nào để gán cho phân vùng boot".to_string()
-    })?;
-    log.line(&format!(
-        "  ký tự sẽ gán cho phân vùng boot: {}: (ưu tiên '{}'; loại trừ: {})",
-        letter,
-        preferred,
-        if reserved.is_empty() {
-            "(không có)".to_string()
-        } else {
-            reserved.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(", ")
+    // Ứng viên ký tự trống thật: ưu tiên, T..Z, D..R; loại trừ
+    // reserved + mọi ký tự đang bị chiếm (DVD/ISO/ramdisk/tool/
+    // data đều hiện trong GetLogicalDrives/probe nên bị loại).
+    let mut candidates: Vec<char> = vec![preferred];
+    candidates.extend('T'..='Z');
+    candidates.extend('D'..='R');
+    candidates.dedup();
+    let mut tried: Vec<char> = Vec::new();
+    for letter in candidates {
+        if tried.len() >= 6 {
+            break;
         }
-    ));
-    for attempt in 1..=2u32 {
-        log.line(&format!("  tự gán ký tự {}: — lần thử {}/2...", letter, attempt));
+        if drive_letter_taken(letter, reserved) {
+            continue;
+        }
+        tried.push(letter);
+        log.line(&format!(
+            "  gán ký tự trống thật {}: cho phân vùng boot (ứng viên {}/6)...",
+            letter,
+            tried.len()
+        ));
         let via_diskpart = assign_letter_diskpart(log, disk_number, part_ordinal, letter);
-        let via_mountpoint = if probe_drive_root(letter) {
+        let via_mountpoint = if verify_boot_letter(log, disk_number, part, letter) {
             false
         } else {
             assign_letter_mountpoint(log, disk_number, part, letter)
         };
-        let probe = probe_drive_root(letter);
-        log.line(&format!(
-            "  lần thử {}: diskpart={}, mountpoint={}, probe {}:\\={}",
-            attempt, via_diskpart, via_mountpoint, letter, probe
-        ));
-        if probe {
+        if verify_boot_letter(log, disk_number, part, letter) {
             log.line(&format!(
-                "  ✓ tự gán ký tự thành công: phân vùng boot = {}: (lần thử {})",
-                letter, attempt
+                "  ✓ phân vùng boot = {}: (diskpart={}, mountpoint={}, đã xác minh extent+hệ file+ghi thử)",
+                letter, via_diskpart, via_mountpoint
             ));
             return Ok(letter);
         }
+        log.line(&format!(
+            "  ký tự {}: gán xong vẫn không xác minh được — gỡ ký tự vừa gán, thử ký tự khác.",
+            letter
+        ));
+        remove_drive_letter(log, letter);
     }
     Err(format!(
-        "phân vùng boot trên đĩa {} (phân vùng #{}) vẫn không có ký tự ổ dùng được sau 2 lần tự gán (ký tự đã thử: {}:)",
-        disk_number, part.number, letter
+        "phân vùng boot trên đĩa {} (phân vùng #{}) không gán được ký tự trống thật nào xác minh được (đã thử: {})",
+        disk_number,
+        part.number,
+        tried.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
     ))
 }
 
@@ -2323,8 +2425,14 @@ fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: ch
         std::fs::rename(&store, &bak).map_err(|e| format!("đổi tên BCD cũ {}: {}", store, e))?;
         log.line(&format!("[Chốt boot thủ công] BCD cũ đổi tên -> {}", bak));
     }
-    // Chọn kênh bcdedit theo kết quả createstore.
-    let mut use_system = false;
+    // (v0.7.65) Token thiếu quyền: SYSTEM ngay, không thử trực
+    // tiếp treo/fail thừa. Đủ quyền: trực tiếp, fail mới SYSTEM.
+    let mut use_system = sys::running_in_winpe() && sys::check_dism_rights(log).is_err();
+    if use_system {
+        let o = sys::run_system_logged_timeout(log, "bcdedit", &["/createstore", &store], std::time::Duration::from_secs(8))
+            .map_err(|e| format!("bcdedit /createstore SYSTEM: {}", e))?;
+        if o.code != Some(0) { return Err(format!("bcdedit /createstore trả mã {:?}", o.code)); }
+    } else {
     let create = sys::run_direct_logged_timeout(log, "bcdedit", &["/createstore", &store], std::time::Duration::from_secs(8));
     match create {
         Ok(o) if o.code == Some(0) => {}
@@ -2337,6 +2445,7 @@ fn manual_boot_fallback(log: &Arc<Logger>, windows_letter: char, boot_letter: ch
         }
         Ok(o) => return Err(format!("bcdedit /createstore trả mã {:?}", o.code)),
         Err(e) => return Err(format!("bcdedit /createstore: {}", e)),
+    }
     }
     let run = |log: &Arc<Logger>, args: &[&str]| -> Result<cmd::CmdOut, String> {
         let r = if use_system {
@@ -2389,13 +2498,25 @@ pub fn finalize_boot_files(log: &Arc<Logger>, windows_letter: char, boot_letter:
     let args: Vec<&str> = vec![&win_arg, "/s", &s_arg, "/f", fw, "/l", "en-us"];
     let mut errors: Vec<String> = Vec::new();
     let t0 = std::time::Instant::now();
-    for (idx, (name, secs)) in [("bcdboot trực tiếp", 15u64), ("bcdboot SYSTEM", 20u64)].iter().enumerate() {
-        if idx == 1 && !sys::running_in_winpe() { continue; }
-        log.line(&format!("[Chốt boot] Đường {}/3: {} (timeout {}s)…", idx + 1, name, secs));
-        let r = if idx == 0 {
-            sys::run_direct_logged_timeout(log, &bcdboot_s, &args, std::time::Duration::from_secs(*secs))
-        } else {
+    // (v0.7.65) Token thiếu quyền DISM trong WinPE: bcdboot trực
+    // tiếp treo đủ 15s (ca 14:53 PhoenixPE) — bỏ đường trực tiếp,
+    // đi SYSTEM trước rồi thủ công. Token đủ quyền: trực tiếp
+    // trước như cũ.
+    let deficient = sys::running_in_winpe() && sys::check_dism_rights(log).is_err();
+    let routes: Vec<(&str, u64, bool)> = if deficient {
+        log.line("[Chốt boot] Token thiếu quyền — bỏ bcdboot trực tiếp (treo trong PhoenixPE), đi SYSTEM trước.");
+        vec![("bcdboot SYSTEM", 20, true)]
+    } else if sys::running_in_winpe() {
+        vec![("bcdboot trực tiếp", 15, false), ("bcdboot SYSTEM", 20, true)]
+    } else {
+        vec![("bcdboot trực tiếp", 15, false)]
+    };
+    for (idx, (name, secs, system)) in routes.iter().enumerate() {
+        log.line(&format!("[Chốt boot] Đường {}/{}: {} (timeout {}s)…", idx + 1, routes.len() + 1, name, secs));
+        let r = if *system {
             sys::run_system_logged_timeout(log, &bcdboot_s, &args, std::time::Duration::from_secs(*secs))
+        } else {
+            sys::run_direct_logged_timeout(log, &bcdboot_s, &args, std::time::Duration::from_secs(*secs))
         };
         match r {
             Ok(o) => {
@@ -2415,7 +2536,7 @@ pub fn finalize_boot_files(log: &Arc<Logger>, windows_letter: char, boot_letter:
             log.line(&format!("[Chốt boot] Đường thủ công đạt sau {:.0}s.", t0.elapsed().as_secs_f32()));
             Ok("thủ công bcdedit".to_string())
         }
-        Err(e) => Err(format!("chốt boot thất bại cả 3 đường sau {:.0}s. {} | thủ công: {}",
+        Err(e) => Err(format!("chốt boot thất bại sau {:.0}s. {} | thủ công: {}",
             t0.elapsed().as_secs_f32(), errors.join(" | "), e)),
     }
 }

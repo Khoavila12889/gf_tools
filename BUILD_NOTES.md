@@ -2277,6 +2277,28 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
   thật — ca chốt Cứu boot trên C đã bung Windows + cài mới
   theo phân vùng đĩa GPT chưa ESP, D data nguyên vẹn.
 
+## v0.7.65 (2026-12-30) — GIAO DIỆN GỌN MỘT CỬA SỔ + KÝ TỰ ESP XÁC MINH THẬT
+
+- Ảnh .64 14:52: khoảng trống lớn giữa Nguồn và Ổ đĩa đích,
+  nhãn 01/02/04 biến mất, log đáy bị cắt phải cuộn. Anh chốt:
+  xoá "Bộ công cụ Windows", 01/02 chỉ nạp bộ cài thu gọn một
+  hàng. Bố cục mới 984x618 cố định vừa 1024x768 cả khi nhúng
+  launcher (header launcher 54->44, bỏ tiêu đề), 01+02 một
+  hàng h68, 03 bảng h66 + hàng nút, 04 tài khoản 1 hàng 4 ô,
+  05 log h84 cố định đáy tự cuộn dòng mới nhất, nút chính luôn
+  thấy. Nhãn nhóm đưa HWND_TOP hết bị Frame che.
+- Cứu boot .64 fail 14:53: ESP gán ký tự F: trùng DVD ISO
+  tiny191126, probe gốc đạt nên dùng lại, chép bootmgfw chết
+  "device is not ready" (21); bcdboot trực tiếp treo 15s.
+  verify_boot_letter: extent khớp (đĩa,offset) + FAT32/NTFS
+  đúng loại + ghi thử; ký tự xung đột bỏ qua không gỡ ổ khác,
+  gán ký tự trống thật thử tối đa 6 ứng viên. Token thiếu
+  quyền: bỏ bcdboot/bcdedit trực tiếp, SYSTEM trước + thủ công.
+- Kiểm chứng: cargo test --workspace --no-run đạt, build
+  release workspace sạch. Chưa test WinPE thật — ca chốt:
+  Cứu boot EFI ghi BCD/bootmgfw thật, reboot vào Windows,
+  giao diện vừa màn hình không cuộn, log thấy dòng mới nhất.
+
 ## v0.7.64 (2026-12-30) — CHỐT BOOT 3 ĐƯỜNG KHÔNG TREO + MỞ NHANH
 
 - Ca thật .63 14:34-14:37: Cứu boot kiểm layout xong,

@@ -7,7 +7,22 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại v0.7.64** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+**Phiên bản hiện tại v0.7.65** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+
+## Luồng đầy đủ v0.7.65 (2026-12-30)
+
+- Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
+  không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
+  01 Nguồn + 02 Phiên bản một hàng gọn (chỉ nạp bộ cài), 03 Ổ đĩa
+  đích, 04 Thiết lập 2 cột gọn (tài khoản 1 hàng 4 ô), 05 Tiến
+  trình + log cố định chiều cao ở đáy, log tự cuộn dòng mới nhất,
+  nút BẮT ĐẦU CÀI ĐẶT/Khởi động lại/Đóng luôn thấy. Nhãn mục
+  01-05 luôn hiện (không bị Frame che).
+- Chốt boot: ký tự ESP chỉ dùng khi xác minh extent khớp đúng
+  phân vùng + hệ file FAT32 + ghi thử được — ký tự xung đột
+  DVD/ISO/stale (F:/W: ca 14:49-14:53) bị bỏ qua, gán ký tự
+  trống thật khác. Token thiếu quyền: bỏ bcdboot trực tiếp
+  (treo 15s trong PhoenixPE), đi SYSTEM trước rồi thủ công.
 
 ## Luồng đầy đủ v0.7.64 (2026-12-30)
 

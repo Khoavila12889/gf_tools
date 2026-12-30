@@ -269,7 +269,7 @@ pub fn fit(frame: HWND, content: i32) {
         GetWindowRect(root, &mut outer);
         GetClientRect(root, &mut client);
         let chrome = outer.bottom - outer.top - client.bottom;
-        let height = (content + 54 + chrome).min(area.bottom - area.top);
+        let height = (content + 44 + chrome).min(area.bottom - area.top);
         let y = ((outer.top + outer.bottom - height) / 2).clamp(area.top, area.bottom - height);
         SetWindowPos(
             root,
@@ -284,9 +284,9 @@ pub fn fit(frame: HWND, content: i32) {
             frame,
             ptr::null_mut(),
             0,
-            54,
+            44,
             client.right,
-            height - chrome - 54,
+            height - chrome - 44,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
