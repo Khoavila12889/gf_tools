@@ -1734,6 +1734,22 @@ trước khi tải thì first logon chuyển AUOptions=2).
 Ngôn ngữ giữ mặc định tiếng Anh en-US (anh đính chính);
 chỉ đặt múi giờ SE Asia Standard Time.
 
+## Preset tối ưu sau cài v0.7.70
+
+PostInstall áp tự động ở lần đăng nhập đầu, ghi từng mục vào
+PostInstall.log, rollback bằng cách xoá policy/đặt lại dịch
+vụ Manual: telemetry AllowTelemetry=1 (mức tối thiểu), tắt
+tailored experiences, Advertising ID, activity history
+(Publish/UploadUserActivities=0); bỏ quảng cáo/gợi ý Start
+(Start_IrisRecommendations, SystemPaneSuggestions), Lock/
+Settings (SubscribedContent-*), Explorer
+(ShowSyncProviderNotifications); tắt Copilot
+(TurnOffWindowsCopilot), Widgets/News (AllowNewsAndInterests,
+TaskbarDa/Mn). Dịch vụ theo dõi/không thiết yếu vô hiệu để
+giảm RAM nền: DiagTrack, dmwappushservice, RetailDemo,
+MapsBroker. Không đụng Windows Update/Defender hay dịch vụ
+hệ thống nguy hiểm.
+
 ## Maintenance — lỗi đã gặp .53–.70 (để bảo trì sau này)
 
 | Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |

@@ -2484,3 +2484,7 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
   tiếng Anh en-US (anh đính chính, không đặt vi-VN),
   HideLocalAccountScreen, BypassNRO, ProtectYourPC=3,
   tzutil SE Asia first logon cả CORE.
+- Preset tối ưu sau cài .70: telemetry/quảng cáo/Copilot/
+  Widgets tắt bằng policy, DiagTrack/dmwappush/RetailDemo/
+  MapsBroker disabled giảm RAM, rollback ghi README,
+  không đụng Update/Defender.

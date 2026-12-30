@@ -242,7 +242,53 @@ function Install-AppBatch {
     }
     return $results
 }
+
+function Set-OptimizationPreset {
+    # v0.7.70 preset toi uu sau cai (anh dan: toi uu RAM, dich vu
+    # theo doi, quang cao bo het). An toan + rollback duoc: chi
+    # policy registry + 4 dich vu theo doi/khong thiet yeu.
+    # KHONG dung Windows Update/Defender/dich vu he thong nguy hiem.
+    $reg = @(
+        # Telemetry/diagnostics tracking
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection','AllowTelemetry',1),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy','TailoredExperiencesWithDiagnosticDataEnabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo','Enabled',0),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','PublishUserActivities',0),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','UploadUserActivities',0),
+        # Quang cao/goi y Start, Lock, Settings, Explorer
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager','SubscribedContent-338393Enabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager','SubscribedContent-353694Enabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager','SubscribedContent-353696Enabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager','SubscribedContent-338387Enabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager','SystemPaneSuggestionsEnabled',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','Start_IrisRecommendations',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','ShowSyncProviderNotifications',0),
+        # Copilot / Widgets / News
+        @('HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot','TurnOffWindowsCopilot',1),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Dsh','AllowNewsAndInterests',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','TaskbarDa',0),
+        @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','TaskbarMn',0)
+    )
+    foreach($item in $reg){
+        try {
+            if(!(Test-Path -LiteralPath $item[0])){New-Item -Path $item[0] -Force | Out-Null}
+            New-ItemProperty -LiteralPath $item[0] -Name $item[1] -Value $item[2] -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            Write-SetupLog ("Optimize: {0}\{1}={2}" -f $item[0],$item[1],$item[2])
+        } catch { Write-SetupLog ("Optimize failed: {0}\{1}" -f $item[0],$item[1]) }
+    }
+    # Dich vu theo doi/khong thiet yeu: giam RAM nen.
+    # Rollback: Set-Service <ten> -StartupType Manual
+    foreach($svc in 'DiagTrack','dmwappushservice','RetailDemo','MapsBroker'){
+        try {
+            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $svc -StartupType Disabled -ErrorAction Stop
+            Write-SetupLog "Optimize: service $svc disabled."
+        } catch { Write-SetupLog "Optimize: service $svc could not be disabled." }
+    }
+}
+
 function Invoke-DesktopOptions {
+    try {Set-OptimizationPreset}catch{Write-SetupLog 'Optimization preset could not be applied.'}
     if($NotifyUpdates){
         try {Set-UpdateNotification}catch{Write-SetupLog 'Windows Update policy could not be set.'}
     }
