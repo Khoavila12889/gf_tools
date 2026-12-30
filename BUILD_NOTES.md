@@ -2480,7 +2480,7 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
 - Kiểm chứng: cargo test --workspace --no-run + build release.
   Chưa test WinPE thật — ca chốt cài chọn C giữ D, OOBE không
   dừng Checking for updates, vào desktop, log v0.7.70.
-- Bổ sung cùng .70: OOBE tối ưu toàn diện + vi-VN mặc định
-  (HideLocalAccountScreen, BypassNRO, ProtectYourPC=3,
-  bàn phím 042a:0000042a, tzutil SE Asia first logon cả CORE;
-  Tiny11 thiếu pack vi-VN thì UI vẫn en-US, ghi rõ giới hạn).
+- Bổ sung cùng .70: OOBE tối ưu toàn diện, giữ mặc định
+  tiếng Anh en-US (anh đính chính, không đặt vi-VN),
+  HideLocalAccountScreen, BypassNRO, ProtectYourPC=3,
+  tzutil SE Asia first logon cả CORE.

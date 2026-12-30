@@ -266,12 +266,8 @@ bỏ EULA (HideEULAPage), tài khoản Microsoft/online
 privacy/diagnostics (ProtectYourPC=3), check update OOBE
 (NoAutoUpdate=1 + vô hiệu dịch vụ trước boot đầu; ô hỏi
 trước khi tải thì first logon chuyển AUOptions=2).
-Ngôn ngữ mặc định vi-VN (UILanguage/SystemLocale/UserLocale,
-bàn phím 042a:0000042a), múi giờ SE Asia Standard Time đặt
-ở specialize (standard) + first logon (cả CORE). Giới hạn:
-ISO Tiny11 thường thiếu gói ngôn ngữ vi-VN nên giao diện
-vẫn tiếng Anh; locale/format/bàn phím/múi giờ vẫn Việt Nam
-tối đa — muốn UI tiếng Việt cần ISO có language pack vi-VN.
+Ngôn ngữ giữ mặc định tiếng Anh en-US (anh đính chính);
+chỉ đặt múi giờ SE Asia Standard Time.
 
 ## Maintenance — lỗi đã gặp .53–.70 (để bảo trì sau này)
 

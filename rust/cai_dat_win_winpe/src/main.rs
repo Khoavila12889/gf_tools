@@ -1209,7 +1209,7 @@ fn swm_pattern_for(image: &Path) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // autounattend.xml — cùng bản sinh của wizard (đặc tả §7 của luồng cài
-// Win): vi-VN, bỏ qua OOBE, tạo tài khoản admin + AutoLogon 1 lần.
+// Win): en-US mặc định, bỏ qua OOBE, tạo tài khoản admin + AutoLogon 1 lần.
 // Mật khẩu là TUỲ CHỌN (v0.7.2, cùng logic wizard): để trống → tài
 // khoản KHÔNG mật khẩu và unattend BỎ HẲN phần tử <Password> ở cả
 // LocalAccount lẫn AutoLogon (cấu trúc Schneegans — AutoLogon không
@@ -1302,13 +1302,11 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
-    // v0.7.70 OOBE tối ưu: mặc định vi-VN + múi giờ SE Asia ngay
-    // first logon (CORE không có pha specialize nên TimeZone chỉ
-    // đặt được ở đây). UI tiếng Việt chỉ hiện khi ISO có gói ngôn
-    // ngữ vi-VN; Tiny11 thường thiếu pack thì UI vẫn en-US nhưng
-    // locale/format/bàn phím/múi giờ vẫn Việt Nam tối đa.
+    // v0.7.70 OOBE tối ưu: giữ mặc định tiếng Anh (anh đính
+    // chính), chỉ đặt múi giờ SE Asia ở first logon (CORE
+    // không có pha specialize nên TimeZone đặt ở đây).
     let locale_command = |order: u32| format!(
-        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'; Set-Culture vi-VN; Set-WinUserLanguageList -LanguageList vi-VN,en-US -Force; Set-WinUILanguageOverride -Language vi-VN; Set-WinHomeLocation -GeoId 251\"</CommandLine>\n          <Description>Mặc định tiếng Việt vi-VN, múi giờ SE Asia</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
+        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'\"</CommandLine>\n          <Description>Múi giờ SE Asia, giữ mặc định tiếng Anh</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
     );
     // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
     // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
@@ -4909,8 +4907,8 @@ fn both_profiles_schedule_apps_at_first_logon() {
             .split_once("</FirstLogonCommands>").unwrap().0;
         assert_eq!(commands.matches(&xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND)).count(), 1);
         assert!(xml.contains("<AutoLogon>"));
-        assert!(xml.contains("<UILanguage>vi-VN</UILanguage>"));
-        assert!(xml.contains("<InputLocale>042a:0000042a</InputLocale>"));
+        assert!(xml.contains("<UILanguage>en-US</UILanguage>"));
+        assert!(xml.contains("<InputLocale>0409:00000409</InputLocale>"));
         assert!(xml.contains("SE Asia Standard Time"));
         assert!(xml.contains("<HideLocalAccountScreen>true</HideLocalAccountScreen>"));
         assert!(xml.contains("<ProtectYourPC>3</ProtectYourPC>"));

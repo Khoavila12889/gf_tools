@@ -147,9 +147,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             catalogue_url: String::new(),
-            locale: "vi-VN".to_string(),
-            ui_language: "vi-VN".to_string(),
-            input_locale: "042a:0000042a".to_string(),
+            locale: "en-US".to_string(),
+            ui_language: "en-US".to_string(),
+            input_locale: "0409:00000409".to_string(),
             timezone: "SE Asia Standard Time".to_string(),
             download_folder: "QSU-Downloads".to_string(),
             logs_folder: "QSU-Logs".to_string(),

@@ -1816,13 +1816,11 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
-    // v0.7.70 OOBE tối ưu: mặc định vi-VN + múi giờ SE Asia ngay
-    // first logon (CORE không có pha specialize nên TimeZone chỉ
-    // đặt được ở đây). UI tiếng Việt chỉ hiện khi ISO có gói ngôn
-    // ngữ vi-VN; Tiny11 thường thiếu pack thì UI vẫn en-US nhưng
-    // locale/format/bàn phím/múi giờ vẫn Việt Nam tối đa.
+    // v0.7.70 OOBE tối ưu: giữ mặc định tiếng Anh (anh đính
+    // chính), chỉ đặt múi giờ SE Asia ở first logon (CORE
+    // không có pha specialize nên TimeZone đặt ở đây).
     let locale_command = |order: u32| format!(
-        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'; Set-Culture vi-VN; Set-WinUserLanguageList -LanguageList vi-VN,en-US -Force; Set-WinUILanguageOverride -Language vi-VN; Set-WinHomeLocation -GeoId 251\"</CommandLine>\n          <Description>Mặc định tiếng Việt vi-VN, múi giờ SE Asia</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
+        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'\"</CommandLine>\n          <Description>Múi giờ SE Asia, giữ mặc định tiếng Anh</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
     );
     // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
     // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
