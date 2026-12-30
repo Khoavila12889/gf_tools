@@ -5,19 +5,23 @@ edition = "2021"
 description = "Thư viện dùng chung cho các module QSU (log, lệnh ngoài, JSON tối giản, SHA-256, thông tin hệ thống)"
 
 [dependencies]
-native-windows-gui = "1.0"
+native-windows-gui = { version = "1.0", default-features = false, features = ["image-decoder", "file-dialog", "progress-bar", "notice", "list-view", "tabs", "listbox", "combobox", "frame", "textbox"] }
 winapi = { version = "0.3", features = [
     "errhandlingapi",
     "fileapi",
     "handleapi",
     "ioapiset",
     "minwinbase",
+    "minwindef",
     "processthreadsapi",
     "securitybaseapi",
     "shellapi",
     "sysinfoapi",
+    "tlhelp32",
     "winbase",
+    "windef",
     "winerror",
+    "wingdi",
     "winhttp",
     "winioctl",
     "winnt",

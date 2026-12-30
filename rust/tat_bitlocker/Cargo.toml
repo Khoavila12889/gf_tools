@@ -10,5 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 qsu_common = { path = "../qsu_common" }
-native-windows-gui = "1.0"
+native-windows-gui = { version = "1.0", default-features = false, features = ["image-decoder", "file-dialog", "progress-bar", "notice", "list-view", "tabs", "listbox", "combobox", "frame", "textbox"] }
 winapi = { version = "0.3", features = ["shellapi", "winuser", "winerror", "wingdi", "winnt", "commctrl"] }

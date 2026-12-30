@@ -14,3 +14,13 @@ members = [
     "cai_dat_win_winpe",
 ]
 resolver = "2"
+
+# (v0.7.55) Tối ưu dung lượng/khởi động trên WinPE + máy yếu/HDD:
+# LTO fat + 1 codegen unit + strip symbols + opt-level "s" (CPU của
+# tool không đáng kể — việc nặng do DISM/lệnh ngoài chạy; EXE nhỏ
+# nạp nhanh hơn từ USB/HDD). panic giữ unwind (catch_unwind nhả nút).
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

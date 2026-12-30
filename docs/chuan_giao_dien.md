@@ -228,3 +228,62 @@ font một lần cho cả tiến trình (rò có chủ đích như quy ước c�
   `ui`; nút Áp dụng mục đã tick là nút chính; hàng nút đồng đều 32.
 - **Engine WinPEInstall:** không đổi mã nguồn; build lại vì thư
   viện chung mở rộng — màn tiến trình và hành vi giữ nguyên.
+
+---
+
+## 7. Cập nhật v0.7.28 — cửa sổ module WinPE
+
+- **Kích thước:** module Cài Đặt Win = WinPE đổi 1060×940 →
+  **1000×760** (vị trí (10,4)) để nằm trọn trong màn hình
+  1024×768 phổ biến của WinPE (bản cũ tràn cả mép phải lẫn
+  mép dưới — ảnh thực địa 2026-11-26). Đây là ngoại lệ có
+  chủ đích so với mục 4.5: riêng module chạy trong WinPE,
+  kích thước cửa sổ phải theo màn hình PE.
+- **Khung nhóm:** năm nhóm nội dung dùng NWG `Frame` + nhãn
+  tiêu đề `font_section` đè lên cạnh trên khung (kiểu
+  groupbox): Nguồn cài đặt / Phiên bản / Ổ đĩa đích / Thông
+  tin thiết lập / Tiến trình và nhật ký. Frame của NWG tự
+  huỷ cửa sổ khi wrapper bị drop nên phải giữ sống trong
+  struct App của module (khác Label — Drop của Label chỉ
+  gỡ handler).
+- **Lưới trường nhập:** nhãn căn trái thẳng cột (cột nhãn
+  x=28, cột nhãn phụ x=510), ô nhập thẳng hàng (x=298 và
+  x=668), ô nhập cao 28, nút cao 32 — đúng token mục 2.3.
+  Hàng nút hành động nằm cuối cửa sổ, căn phải, BẮT ĐẦU
+  CÀI ĐẶT là nút chính duy nhất.
+
+---
+
+## 8. Cập nhật v0.7.50 — module WinPE: danh sách đích theo chiều cao màn hình + launcher trong WinPE
+
+- **Khung danh sách ổ đĩa đích** của module Cài Đặt Win = WinPE:
+  cao cơ sở **68px** (bản .28–.49 là 56px — chỉ thấy ~1 dòng
+  phân vùng, phản ánh thực địa 08/12/2026) nhờ nhóm 2 thu 6px
+  và nhóm 3 bắt đầu sớm 6px; cộng thêm toàn bộ phần chiều cao
+  màn hình vượt 768px, tối đa **+120px** (màn hình 864 →
+  danh sách 164px ≈ 6 dòng). Cửa sổ cao tương ứng (760 +
+  phần cộng), các nhóm 4–5 dịch xuống cùng một khoảng. Đây là
+  ngoại lệ có chủ đích tiếp nối mục 7: riêng module chạy
+  trong WinPE, hình học bám theo màn hình PE thật.
+- **Launcher:** trong WinPE mở module bằng verb "open" thay
+  "runas" — "runas" trên các bản WinPE mod sinh token bị tước
+  privilege (SeBackup/SeRestore/SeTakeOwnership), khiến DISM
+  của module cài Windows chết Error 1314 khi mở qua launcher
+  (thực địa 08/12/2026; mở trực tiếp thì token phiên đầy đủ
+  như CMD). Windows thường giữ nguyên "runas". Nhận diện
+  WinPE bằng khoá MiniNT (`qsu_common::sys::running_in_winpe`).
+
+## 9. Cập nhật v0.7.51 — font cho control danh sách/combo là bắt buộc
+
+- Mọi **ListBox/ComboBox PHẢI gắn `ui::font_normal`** (Segoe UI)
+  ngay ở builder. Để font mặc định của NWG thì trong WinPE rút
+  gọn chữ tiếng Việt vỡ dấu thành ký tự rác — thực địa
+  08/12/2026: trình chọn ổ đĩa/file của module Cài Đặt Win =
+  WinPE hiện "ổ cố định" và "[Thư mục]" không đọc được.
+- Nhãn chứa đường dẫn/tên file (có thể mang tiếng Việt) cũng
+  dùng `font_normal` — **không dùng Consolas** cho bề mặt người
+  dùng đọc và chọn; Consolas chỉ dành cho ô log kỹ thuật.
+- **ListView của NWG 1.0.13 không có API đổi font** (builder
+  không có `.font()`, control không có `set_font`) — nó dùng
+  font GUI mặc định của hệ thống, đã kiểm chứng hiển thị tiếng
+  Việt đúng ở thực địa. Giữ nguyên, không tự chế đường vòng.

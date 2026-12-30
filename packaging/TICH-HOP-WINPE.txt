@@ -1,0 +1,94 @@
+TÍCH HỢP MODULE CÀI WINDOWS VÀO ẢNH WINPE (boot.wim)
+UtilityRebuild v0.7.53 — bản portable cho WinPE
+====================================================================
+
+GÓI NÀY GỒM
+- CaiDatWinWinPE.exe chạy độc lập. Giải nén cả thư mục custom cạnh EXE
+  nếu muốn cài Tailscale. Phần mềm cần Internet, Windows x64 và PowerShell
+  trên Windows mới. Không tích hợp hồ sơ Wi-Fi cá nhân vào boot.wim.
+
+CHUẨN BỊ TRƯỚC KHI XÓA Ổ
+1. Sao lưu dữ liệu. Trên Windows cũ, mở Sao Lưu/Quản lý Wifi trong
+   Launcher, chọn từng mạng cần giữ, bấm Xuất hồ sơ. Lưu XML vào
+   WifiProfiles cạnh CaiDatWinWinPE.exe trên USB riêng, được bảo vệ.
+   XML có thể chứa mật khẩu đọc được. Không chia sẻ lại USB hoặc gói
+   có các tệp này. Bản sao trên USB do bạn quản lý.
+2. Vào WinPE, chạy EXE từ USB. Bật Tự thiết lập Windows cho Standard.
+   Tiny11 Core luôn tạo cấu hình lần đăng nhập đầu, không tích hợp
+   driver. Chuẩn bị sẵn driver mạng phù hợp hoặc dùng Ethernet.
+3. Chọn khôi phục Wi-Fi hoặc cài Tailscale nếu cần. Xác nhận đúng
+   ổ và serial. Tùy chọn Windows Update hỏi trước khi tải bật sẵn.
+
+LẦN ĐĂNG NHẬP ĐẦU
+- Windows Update yêu cầu thông báo trước khi tải (AUOptions=2) nếu
+  máy chưa có chính sách. Tùy phiên bản Windows, chính sách có thể
+  không được áp dụng. Không chặn các bản cập nhật trong OOBE.
+- Windows nhập XML cho mọi người dùng. Tệp tạm trong PeWifi được dọn
+  sau lần nhập. Nếu thiếu driver, cài driver rồi nhập lại từ USB.
+- Bộ cài Tailscale được kiểm tra mã SHA-256 và chữ ký. Sau khi cài,
+  chọn biểu tượng Tailscale ở khay hệ thống và đăng nhập. Không có
+  khóa đăng nhập trong gói. Không tự bật Remote Desktop.
+- Công cụ chạy cài UltraViewer, Chrome, 7-Zip, Notepad++, VLC,
+  SumatraPDF. UniKey dùng thủ công. Xem nhật ký trên Windows mới tại
+  %ProgramData%\QSU\PostInstall.log. Nhật ký khởi chạy bộ cài Tailscale
+  không xác nhận máy đã kết nối. Kiểm tra trạng thái trong ứng dụng.
+
+Module tự nhận diện đang chạy trong WinPE. Tích hợp vào boot.wim
+giúp module luôn có sẵn mỗi lần boot WinPE, không cần mang theo
+bộ công cụ đầy đủ trên ổ dữ liệu.
+
+CÁCH TÍCH HỢP
+Thực hiện trên một máy Windows, với file boot.wim cần sửa.
+
+1. Chuẩn bị: chép boot.wim vào một thư mục làm việc, ví dụ
+   C:\WinPE\sources\boot.wim, và tạo thư mục mount rỗng
+   C:\WinPE\mount.
+
+2. Mount ảnh bằng DISM (mở CMD bằng quyền Admin):
+
+   dism /Mount-Image /ImageFile:C:\WinPE\sources\boot.wim /Index:1 /MountDir:C:\WinPE\mount
+
+3. Chép module vào trong ảnh, để ở thư mục riêng ở gốc ổ X:
+
+   mkdir C:\WinPE\mount\QSU
+   copy CaiDatWinWinPE.exe C:\WinPE\mount\QSU\
+
+   Sau khi boot vào WinPE, module nằm ở X:\QSU\CaiDatWinWinPE.exe.
+   (Chép vào \Windows\System32 cũng chạy được, nhưng thư mục riêng
+   dễ quản lý và dễ thay bản mới hơn.)
+
+4. (TUỲ CHỌN) Cho module tự mở khi vào WinPE: thêm dòng chạy
+   X:\QSU\CaiDatWinWinPE.exe vào file
+   C:\WinPE\mount\Windows\System32\winpeshl.ini.
+   LƯU Ý: winpeshl.ini thay thế chương trình khởi động mặc định
+   của WinPE. Nếu ảnh WinPE đang dùng winpeshl.ini cho việc khác
+   (ví dụ menu của bản WinPE Anhdv) thì KHÔNG sửa file này — cứ mở
+   module bằng tay từ desktop/menu của WinPE như bình thường.
+
+5. Đóng ảnh và ghi thay đổi:
+
+   dism /Unmount-Image /MountDir:C:\WinPE\mount /Commit
+
+6. Dùng boot.wim mới thay vào bộ USB/HDD boot như bình thường.
+
+CÁCH DÙNG SAU KHI TÍCH HỢP
+Boot vào WinPE → mở CaiDatWinWinPE.exe → Chọn file ISO Windows
+(trên ổ dữ liệu) → Nạp nguồn → chọn phân vùng đích → BẮT ĐẦU
+CÀI ĐẶT. Các bước còn lại (format, bung ảnh, chốt boot, khởi động
+lại vào Windows mới) module tự làm như bản đầy đủ.
+
+LOG
+- Log cài đặt: <ổ dữ liệu>:\QSU-Logs\winpe-manual-<ngày-giờ>.log
+  — file này nằm trên ổ dữ liệu thật, còn nguyên sau khi tắt máy;
+  khi có lỗi hãy gửi file này.
+- UtilityRebuild.log (log thống nhất của cả bộ): khi chạy bản
+  tích hợp, file này nằm ở X:\QSU\ trên ramdisk và mất khi tắt
+  máy — chỉ để xem tại chỗ.
+
+LƯU Ý
+- Tích hợp vào WinPE chỉ giúp module luôn có sẵn khi boot; file
+  ISO Windows vẫn để trên ổ dữ liệu như bình thường.
+- Bản .50: trước khi bung ảnh, module tự kiểm tra/bật privilege
+  cho DISM và dùng thư mục scratch C:\QSU-Scratch trên phân vùng
+  đích; log đầu ca có dòng RAM của máy. Bung ảnh lớn (ESD ~9 GB)
+  nên dùng máy/RAM từ 8 GB trở lên.

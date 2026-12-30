@@ -7,7 +7,7 @@
 
 use native_windows_gui as nwg;
 use winapi::shared::windef::RECT;
-use winapi::um::commctrl::{ImageList_AddMasked, ImageList_Create, ImageList_Destroy, HIMAGELIST, ILC_COLOR32, ILC_MASK};
+use winapi::um::commctrl::{ImageList_Add, ImageList_Create, ImageList_Destroy, HIMAGELIST, ILC_COLOR32};
 use winapi::um::winuser::SendMessageW;
 
 pub struct ButtonIcon(HIMAGELIST);
@@ -59,15 +59,24 @@ fn glyph_bytes(file: &str) -> Option<&'static [u8]> {
 
 pub fn attach(button: &nwg::Button, file: &str) -> Option<ButtonIcon> {
     let bytes: &[u8] = glyph_bytes(file)?;
-    let bitmap = nwg::Bitmap::from_bin(bytes).expect("embedded module icon");
+    // Tô nền xanh nhạt cho glyph, kể cả trên WinPE không hỗ trợ alpha.
+    let mut bmp = bytes.to_vec();
+    for pixel in bmp.get_mut(54..54 + 32*32*4)?.chunks_exact_mut(4) {
+        if pixel[..3] == [0, 0, 0] {
+            pixel.copy_from_slice(&[255, 242, 228, 255]);
+        } else {
+            pixel[3] = 255;
+        }
+    }
+    let bitmap = nwg::Bitmap::from_bin(&bmp).ok()?;
     unsafe {
-        let images = ImageList_Create(32, 32, ILC_COLOR32 | ILC_MASK, 1, 0);
+        let images = ImageList_Create(32, 32, ILC_COLOR32, 1, 0);
         if images.is_null() { return None; }
         let icon = ButtonIcon(images);
-        if ImageList_AddMasked(images, bitmap.handle as _, 0) < 0 { return None; }
+        if ImageList_Add(images, bitmap.handle as _, std::ptr::null_mut()) < 0 { return None; }
         let config = ButtonImageList {
             images,
-            margin: RECT { left: 8, top: 0, right: 4, bottom: 0 },
+            margin: RECT { left: 18, top: 0, right: 8, bottom: 0 },
             align: 0, // BUTTON_IMAGELIST_ALIGN_LEFT
         };
         if SendMessageW(button.handle.hwnd()?, 0x1602, 0, &config as *const _ as isize) == 0 { return None; }

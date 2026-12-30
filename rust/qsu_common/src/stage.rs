@@ -10,6 +10,19 @@
 //! `adminPassword` khỏi JSON trước khi ghi (bản rebuild không có agent
 //! hậu cài). Mật khẩu admin chỉ nằm trong autounattend.xml (bắt buộc
 //! cho AutoLogon) và không bao giờ được ghi vào log.
+//!
+//! Ngoại lệ CÓ CHỦ ĐÍCH duy nhất (v0.7.27): `notify_once_token` —
+//! token DÙNG MỘT LẦN do relay Zalo cấp cho wizard lúc staging
+//! (hết hạn ≤ 12 giờ, tối đa 3 tin) để engine trong WinPE gửi tin
+//! CÀI XONG / LỖI mà không cần giữ bí mật dài hạn nào. Đây KHÔNG
+//! PHẢI secret dài hạn: secret dài hạn của relay và Bot Token
+//! Telegram chỉ nằm trong settings.json cạnh wizard, TUYỆT ĐỐI
+//! không vào stage.json.
+//!
+//! Cơ chế "Đường vào sau cài" (v0.7.30) giữ cùng kỷ luật:
+//! stage.json chỉ mang CỜ bật/tắt (`reentry_*`), auth key
+//! Tailscale đi qua file riêng `reentry.key` trong thư mục
+//! staging (engine đọc một lần rồi xoá) — xem module `reentry`.
 
 use std::path::Path;
 
@@ -100,6 +113,15 @@ pub struct StageConfig {
     /// Mật khẩu unattended UltraViewer — KHÔNG log
     pub ultraviewer_password: String,
     pub apply_tweaks: bool,
+    /// Hồ sơ ảnh cài đặt (v0.7.21; định nghĩa CORE thay đổi ở
+    /// v0.7.22 và v0.7.23): "standard" (mặc định; stage.json cũ
+    /// không có trường này vẫn hiểu là standard) hoặc "core" —
+    /// ảnh Windows rút gọn kiểu Tiny11 Core: engine cài theo
+    /// công thức WinNTSetup (không inject driver, không chép
+    /// WinRE, không agent hậu cài/SetupComplete) cộng
+    /// autounattend CHỈ chứa pha oobeSystem để ca cài vẫn tự
+    /// động (xem docs/co_che_v0.7.23.md).
+    pub image_profile: String,
     /// Danh sách ứng dụng hậu cài đầy đủ (url/hash/args) — nhúng tại đây
     /// vì trên Windows mới không còn settings.json của wizard
     pub apps: Vec<AppEntry>,
@@ -107,6 +129,30 @@ pub struct StageConfig {
     pub driver_backup_rel: String,
     pub logs_folder: String,
     pub staging_folder: String,
+    /// Thông báo trạng thái qua relay Zalo (v0.7.27): địa chỉ
+    /// relay + TOKEN DÙNG MỘT LẦN wizard xin từ relay ngay lúc
+    /// staging (xem ghi chú bảo mật đầu file). Engine dùng cặp
+    /// này để gửi đúng tin kết thúc (CÀI XONG / LỖI) qua
+    /// /notify-once. Rỗng ở một trong hai = tắt (mặc định; mọi
+    /// stage.json cũ đều rỗng hai trường này).
+    pub notify_relay_url: String,
+    pub notify_once_token: String,
+    /// Đường vào sau cài (v0.7.30): bật cơ chế Reentry.cmd
+    /// (RDP + Tailscale) mà engine sinh vào Windows mới — xem
+    /// module `reentry`. Chỉ có ý nghĩa với cài mới; stage.json
+    /// cũ không có các khoá này → false = tắt, hành vi cũ.
+    pub reentry_enabled: bool,
+    /// Engine được phép bật Remote Desktop trong Reentry.cmd.
+    /// Wizard chỉ đặt true khi bản Windows đích hỗ trợ RDP
+    /// host (không phải họ Home) VÀ tài khoản admin có mật
+    /// khẩu — mật khẩu không liên quan tới trường này (đi
+    /// đường unattend như cũ, không vào stage.json theo luật
+    /// ghi ở đầu file).
+    pub reentry_rdp: bool,
+    /// Có auth key Tailscale đi kèm: key nằm trong file riêng
+    /// `reentry.key` ở thư mục staging, engine đọc xong là
+    /// xoá — KHÔNG nằm trong stage.json này.
+    pub reentry_tailscale: bool,
 }
 
 impl StageConfig {
@@ -134,6 +180,7 @@ impl StageConfig {
             ("adminPassword", json::s(&self.admin_password)),
             ("ultraviewerPassword", json::s(&self.ultraviewer_password)),
             ("applyTweaks", json::b(self.apply_tweaks)),
+            ("imageProfile", json::s(&self.image_profile)),
             (
                 "apps",
                 Json::Arr(self.apps.iter().map(|a| a.to_json()).collect()),
@@ -141,6 +188,11 @@ impl StageConfig {
             ("driverBackupRel", json::s(&self.driver_backup_rel)),
             ("logsFolder", json::s(&self.logs_folder)),
             ("stagingFolder", json::s(&self.staging_folder)),
+            ("notifyRelayUrl", json::s(&self.notify_relay_url)),
+            ("notifyOnceToken", json::s(&self.notify_once_token)),
+            ("reentryEnabled", json::b(self.reentry_enabled)),
+            ("reentryRdp", json::b(self.reentry_rdp)),
+            ("reentryTailscale", json::b(self.reentry_tailscale)),
         ])
     }
 
@@ -179,10 +231,22 @@ impl StageConfig {
             admin_password: v.str_or("adminPassword", ""),
             ultraviewer_password: v.str_or("ultraviewerPassword", ""),
             apply_tweaks: v.bool_or("applyTweaks", false),
+            // stage.json cũ (trước v0.7.21) không có trường này →
+            // "standard", hành vi giữ nguyên.
+            image_profile: v.str_or("imageProfile", "standard"),
             apps,
             driver_backup_rel: v.str_or("driverBackupRel", "QSU-DriverBackup"),
             logs_folder: v.str_or("logsFolder", "QSU-Logs"),
             staging_folder: v.str_or("stagingFolder", "QSU-Stage"),
+            // stage.json cũ (trước v0.7.27) không có hai khoá
+            // này → rỗng = engine không gửi tin kết thúc.
+            notify_relay_url: v.str_or("notifyRelayUrl", ""),
+            notify_once_token: v.str_or("notifyOnceToken", ""),
+            // stage.json cũ (trước v0.7.30) không có ba khoá
+            // này → false = cơ chế đường vào sau cài tắt.
+            reentry_enabled: v.bool_or("reentryEnabled", false),
+            reentry_rdp: v.bool_or("reentryRdp", false),
+            reentry_tailscale: v.bool_or("reentryTailscale", false),
         }
     }
 

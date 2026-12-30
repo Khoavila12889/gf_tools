@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.13)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.70)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,65 @@
 
 ---
 
-## 1. Tổng quan
+## Luồng đầy đủ v0.7.70 (2026-12-30)
+
+- Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
+  không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
+  01 Nguồn + 02 Phiên bản một hàng gọn (chỉ nạp bộ cài), 03 Ổ đĩa
+  đích, 04 Thiết lập 2 cột gọn (tài khoản 1 hàng 4 ô), 05 Tiến
+  trình + log cố định chiều cao ở đáy, log tự cuộn dòng mới nhất,
+  nút BẮT ĐẦU CÀI ĐẶT/Khởi động lại/Đóng luôn thấy. Nhãn mục
+  01-05 luôn hiện (không bị Frame che).
+- Chốt boot: ký tự ESP chỉ dùng khi xác minh extent khớp đúng
+  phân vùng + hệ file FAT32 + ghi thử được — ký tự xung đột
+  DVD/ISO/stale (F:/W: ca 14:49-14:53) bị bỏ qua, gán ký tự
+  trống thật khác. Token thiếu quyền: bỏ bcdboot trực tiếp
+  (treo 15s trong PhoenixPE), đi SYSTEM trước rồi thủ công.
+
+## Luồng đầy đủ v0.7.64 (2026-12-30)
+
+**Launcher một cửa sổ:** mở `UtilityRebuild.exe` là hiện cửa sổ ngay,
+không tự chữa/tự thoát lúc mở. Bấm công cụ thì module nhúng trong cùng
+cửa sổ (một lần bấm là vào, có màn hình chờ + heartbeat); quay lại bằng
+nút Tất cả công cụ. Gói tối ưu từ .55: 11 EXE ~7MB, zip ~4MB
+(opt-level s + LTO + strip, NWG chỉ feature thật dùng + image-decoder).
+
+**Cài Windows trong WinPE (luồng chuẩn, một lần bấm):**
+1. Mở module: khung giao diện + danh sách ổ hiện ngay, quét đĩa vật lý
+   chạy nền có trạng thái (log `[Thời gian mở]`); không đối chiếu
+   diskpart/vol thừa lúc mở.
+2. Chọn nguồn ISO/WIM/ESD/SWM → Nạp nguồn → chọn phiên bản.
+3. Chọn đích:
+   - **Phân vùng C:** (giữ D data): format NTFS phân vùng đích; thiếu
+     EFI/MSR/Recovery thì tự cắt từ chính C tạo đủ EFI 260MB FAT32 +
+     MSR 16MB + Recovery 1024MB như Windows Setup, D không đụng.
+   - **Toàn bộ ổ đĩa:** xoá & chia lại từ đầu (GPT: EFI/MSR/Recovery/
+     Windows; MBR: System/Windows/Recovery) — mất mọi phân vùng trên
+     đĩa đó, gồm D nếu cùng đĩa.
+4. Xác nhận serial: nút **Copy serial → Dán** (hoặc Ctrl+V), không gõ
+   tay; sai serial vẫn chặn.
+5. Quyền triển khai: token đủ thì DISM/bcdboot trực tiếp; token bị
+   tước (WinPE mod 2/5) thì DISM + lệnh triển khai chạy dưới SYSTEM
+   qua service tạm tự xoá. Không chặn cứng preflight.
+6. Bung DISM → chốt boot 3 đường dưới ~60s: bcdboot trực tiếp 15s →
+   bcdboot SYSTEM 20s (kill thật) → thủ công chép bootmgfw/bootx64 +
+   `bcdedit /createstore` tạo BCD/osloader. Kiểm chứng BCD + bootmgfw
+   thật, heartbeat UI mỗi 2s kèm giây chờ, không đứng im.
+7. WinRE vào Recovery (trừ Tiny11 Core), unattend/tự thiết lập,
+   khởi động lại vào Windows mới.
+
+**Cứu boot EFI / Dọn boot trùng:** chỉ cho ca cũ/lỗi giữa chừng
+(Windows đã bung mà thiếu BCD/ESP, ký tự ổ thừa) — luồng cài mới
+không cần bấm hai nút này. Idempotent: dùng lại ESP sẵn có, không
+tạo phân vùng trùng, không đụng D data/ổ công cụ.
+
+**Ca test WinPE chốt:** VM/máy thật, chọn C giữ D, cài từ đầu →
+DISM 100% → chốt boot ghi đường đạt → reboot vào Windows, D nguyên.
+Log: `QSU-Logs\winpe-manual-*.log`, `winpe-rescue-boot-*.log`.
+
+---
+
+## 1. Tổng quan (lịch sử v0.7.13, giữ để đối chiếu)
 
 ### 1.1. Mục đích dự án
 
@@ -294,11 +352,13 @@ nền của hai chế độ wipeDisk và rebuild. Các thành phần chính:
   wipe); GUID loại phân vùng GPT: EFI `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`,
   MSR `E3C9E316-0B5C-4DB8-817D-F92DF00215AE`,
   Recovery `DE94BBA4-06D1-4D40-A16A-BFD50179D6AC`. Bố cục wipe:
-  GPT = EFI 260 MB + MSR 16 MB + Windows (phần còn lại trừ 876 MB và
-  4 MB cuối) + Recovery 600 MB, yêu cầu phân vùng Windows ≥ 20 GB;
-  MBR = System Reserved 100 MB + Windows + Recovery 600 MB. Vùng
-  rebuild tối thiểu = (876 MB với GPT | 700 MB với MBR) + Windows
-  ≥ 10 GB.
+  GPT = EFI 260 MB + MSR 500 MB + Recovery 1024 MB + Windows (phần
+  còn lại trừ 1784 MB và 4 MB cuối), yêu cầu phân vùng Windows
+  ≥ 20 GB; MBR = System Reserved 100 MB + Windows + Recovery
+  1024 MB. Vùng rebuild tối thiểu = (1784 MB với GPT | 1124 MB
+  với MBR) + Windows ≥ 10 GB. (Layout đổi ở v0.7.22 theo công
+  thức chia tay đã kiểm chứng thực địa; trước đó GPT dùng MSR
+  16 MB và Recovery 600 MB đặt sau phân vùng Windows.)
 - **Liệt kê** — `enumerate_disks() -> DiskEnumeration { disks, diag }`:
   một đĩa được coi là tồn tại khi **mở được handle** `\\.\PhysicalDriveN`
   (quét N từ 0 đến 16); kích thước lấy từ phân vùng nếu IOCTL độ dài
@@ -1199,6 +1259,31 @@ Wizard sinh `autounattend.xml` với hai pass `specialize` và
 Module `CaiDatWinWinPE` có bản sao `build_unattend()` độc lập với
 cùng các quy tắc trên (kể cả mật khẩu tuỳ chọn).
 
+**Hồ sơ CORE cho ảnh rút gọn (từ v0.7.21, định nghĩa lại ở
+v0.7.22 và v0.7.23, branch `tiny11-core-profile`)**: wizard
+(nút bật/tắt "Ảnh rút gọn (Tiny11 Core)" ở tab Tuỳ chọn) và
+module WinPE (ô tick độc lập) có tuỳ chọn hồ sơ triển khai
+cho ảnh rút gọn kiểu Tiny11 Core. Diễn tiến: v0.7.21 (unattend
+bỏ khối `FirstLogonCommands` + `SetupComplete.cmd` dọn cờ mật
+khẩu) vẫn 0xEF; v0.7.22 (bỏ hẳn unattend/driver/WinRE/agent —
+bản sao công thức WinNTSetup) boot QUA được 0xEF ở ca thực
+địa 2026-11-20 nhưng phải ngồi bấm OOBE thủ công. Từ v0.7.23
+hồ sơ CORE giữ công thức WinNTSetup đã kiểm chứng — **không
+inject driver** (cả staging lẫn `QSU-DriverBackup`), **không
+chép WinRE/reagentc**, **không agent hậu cài, không
+SetupComplete, bỏ qua cả PostInstall.exe nếu có trong
+staging** — và đưa tự động hoá quay lại bằng
+`autounattend.xml` **chỉ chứa pha `oobeSystem`** (locale, cờ
+bỏ qua màn hình thiết lập, `LocalAccount`, `AutoLogon`;
+không pha `specialize`, không `FirstLogonCommands`) do
+wizard/module sinh và engine/module chép vào Panther.
+`stage.json` vẫn ghi `imageProfile: "core"` (thiếu trường
+hiểu là `"standard"`). Đánh đổi: tên máy/múi giờ không đặt
+được (chỉ nằm ở specialize), có thể gặp màn hình đổi mật
+khẩu ở lần đăng nhập đầu như ca v0.7.18, không tự cài ứng
+dụng sau đăng nhập. Cơ chế đầy đủ:
+`docs/co_che_v0.7.23.md` mục 15.
+
 ### 4.10. Driver: sao lưu và inject — ranh giới thật
 
 Cần phân biệt rõ hai đường driver khác nhau, vì tài liệu/tab Tài
@@ -1615,8 +1700,133 @@ Mỗi phiên bản một dòng, theo `BUILD_NOTES.md` và các gói phát hành
 | v0.7.18 | 2026-11-18 | **Hiển thị tiến trình trong WinPE**: sửa ca thực địa `winpe-20261117-1852.log` — engine chạy khoẻ (ensure_boot_letter tự gán T:, DISM bung ảnh tới 82%) nhưng bị tưởng là treo và bị tắt nguồn vì không có bề mặt hiển thị nào: cửa sổ không xuất hiện trong PE của ISO mod, console launcher trống vì engine chỉ ghi file log. Nay engine có hai bề mặt: (1) console của `qsu_start.cmd` là bề mặt CHÍNH — Logger gắn sink in mọi dòng log thẳng ra console, giai đoạn in dòng riêng, % bung ảnh cập nhật tại chỗ bằng dòng `\r` nhờ `cmd::run_streaming_progress()` mới (cắt output DISM ở cả `\r`/`\n`); `qsu_start.cmd` không đổi. (2) Màn hình tiến trình toàn màn hình tông xanh tự vẽ bằng GDI (theo màn hình mẫu của tool gốc, thương hiệu bản rebuild) là bề mặt PHỤ — mở trước mọi công việc trên luồng riêng, gồm bước hiện tại + số % lớn + thanh tiến trình + đồng hồ `mm:ss` chạy từng giây + đường dẫn log; % ngoài bước bung ảnh là tiến độ tổng thể theo giai đoạn, trong bước bung ảnh là % trực tiếp của DISM. Khi lỗi engine neo lại trong WinPE giữ lỗi trên cả hai bề mặt (mã thoát chuyển thành giá trị trả về của `run()`, logic cài đặt không đổi). Wizard chỉ đổi nội dung tab Tài liệu (mục 11 mới). |
 | v0.7.19 | 2026-11-18 | **Chốt boot cùng đĩa cho đường preserve + module WinPE tự mount ISO / trình duyệt file tích hợp / chống kẹt nút + dọn cờ đổi mật khẩu**: sửa 4 lỗi từ buổi test thực địa cùng ngày trên DESKTOP-704R89L (WinPE USB BHT, cài ISO gốc theo phân vùng). (1) `disk::finalize_boot()` mới trong qsu_common, nối vào CaiDatWinWinPE (theo phân vùng) và engine preserve: tìm phân vùng boot TRÊN CÙNG ĐĨA với phân vùng Windows theo loại phân vùng (GPT: EFI System; MBR: System Reserved active), tự gán ký tự bằng `ensure_boot_letter`, bcdboot + kiểm chứng file boot thật, thử lại 1 lần, lỗi kèm output của bcdboot; xoá cả hai bản sao `find_efi_letter()` (đóng rủi ro R1 — ca thực địa: apply 100% nhưng bcdboot thất bại vì EFI của SSD không có ký tự ổ, phải chạy bcdboot tay). (2) Module WinPE mount ISO bằng VirtDisk API qua module mới `qsu_common::iso` — bỏ hẳn ngõ cụt "không có PowerShell/cmdlet Storage"; lỗi attach có hướng dẫn dự phòng mount sẵn + chọn thẳng `sources\install.*`. (3) Trình duyệt file TÍCH HỢP thay `nwg::FileDialog` (hộp thoại Windows không mở được trong WinPE BHT): liệt kê ổ đĩa, duyệt thư mục, lọc *.iso/*.wim/*.esd/*.swm, tên đầy đủ, hai chế độ file/thư mục; ô gõ đường dẫn giữ nguyên. Chống kẹt nút: luồng nền nạp nguồn/liệt kê bọc `catch_unwind` (busy luôn được nhả), hộp thoại trong `refresh()` trì hoãn sau `set_busy_ui()`. (4) `build_unattend()` ở cả wizard và module WinPE thêm hai FirstLogonCommands (`net user <Admin> /logonpasswordchg:no` + `Set-LocalUser -PasswordNeverExpires`) dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" (pwdLastSet=0) — ca thực địa AutoLogon bị chặn ở màn hình đổi mật khẩu; áp dụng cả khi mật khẩu trống, kèm dòng `[Cơ chế]` ở cả hai nơi sinh. Wizard thêm mục 12 vào tab Tài liệu. |
 | v0.7.20 | 2026-11-18 | **Chuẩn hoá giao diện toàn bộ (chỉ lớp trình bày — hành vi không đổi)**: thêm design system `qsu_common::ui` (sáu font chuẩn Segoe UI/Consolas dạng getter thay 10 bản sao chép tay, token lề 16/khe 8/header (16,8)+(16,40)/nút cao 32/ô nhập 28, `add_header`, `make_primary` cho một nút chính mỗi cửa sổ, hộp thoại chuẩn) và icon cửa sổ chung `qsu.ico` nhúng trong qsu_common cho mọi cửa sổ. Launcher: header về toạ độ chuẩn, lưới nút dùng một công thức cho cả dựng/lọc, icon đủ **32/32** nút (9 glyph gốc giữ toạ độ + 23 glyph mới cùng ngôn ngữ nét 2px mực thép xanh RGB(40,93,145), sinh bởi `packaging/draw-icons.py`). Các module gom font/header/icon; ô log kỹ thuật về Consolas; hàng nút hành động đồng đều 32; cột nội dung của Tắt BitLocker/Sao Lưu Wifi dịch lề 14→16. Ngoại lệ có ghi trong chuẩn: header wizard giữ (16,6)/(16,36) vì khung tab ở y=60; màn tiến trình WinPE toàn màn hình giữ nguyên thiết kế v0.7.18; engine WinPEInstall không sửa mã nguồn (build lại vì thư viện chung mở rộng). Chuẩn + rà soát từng cửa sổ: `docs/chuan_giao_dien.md`. |
+| v0.7.21 | 2026-11-20 | **Hồ sơ CORE cho ảnh rút gọn (Tiny11 Core)** — trên branch `tiny11-core-profile` (main giữ v0.7.20 làm đường lui): tuỳ chọn triển khai tối thiểu cho ảnh rút gọn vốn boot vòng CRITICAL_PROCESS_DIED (0xEF) khi cài bằng hồ sơ chuẩn nhưng lên ngon khi cài tay kiểu WinNTSetup. Wizard thêm nút "Ảnh rút gọn (Tiny11 Core)" ở tab Tuỳ chọn; module WinPE thêm ô tick tương ứng. `build_unattend()` (cả hai bản sao, đồng bộ) thêm tham số hồ sơ: chuẩn = khối `FirstLogonCommands` giữ nguyên từng byte; CORE = bỏ hẳn khối đó. `stage.json` thêm trường `imageProfile` (core/standard, mặc định standard, tương thích ngược). Engine WinPEInstall + module WinPE: hồ sơ CORE bỏ qua bước chuẩn bị agent hậu cài, ghi `Windows\Setup\Scripts\SetupComplete.cmd` tối thiểu (`net user <admin> /logonpasswordchg:no`; nối thêm nếu ảnh đã có sẵn file) để dọn cờ đổi mật khẩu ở cuối pha setup, trước lần đăng nhập đầu. Tài liệu: `docs/co_che_v0.7.21.md` mục 13; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.22 | 2026-11-20 | **Định nghĩa lại hồ sơ CORE + layout chia đĩa theo công thức cài tay** (branch `tiny11-core-profile`): ca thực địa v0.7.21 vẫn 0xEF, nên hồ sơ CORE thành bản sao đúng công thức WinNTSetup đã kiểm chứng — wizard không sinh `autounattend.xml`, engine/module không chép unattend (OOBE gốc của ảnh), không inject driver (staging + `QSU-DriverBackup`), không chép WinRE/reagentc, không agent/SetupComplete/PostInstall; ô tick CORE của module độc lập với ô unattend. Layout wipe/rebuild GPT đổi: EFI 260MB + MSR 500MB + **Recovery 1024MB đặt trước** + Windows (MBR: Recovery 600→1024MB) — Recovery 600MB cũ không đủ chỗ chép Winre.wim (log 2026-11-19, os error 112). Tài liệu: `docs/co_che_v0.7.22.md` mục 14; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.23 | 2026-11-20 | **Hồ sơ CORE lấy lại tự động hoá: unattend CHỈ pha oobeSystem** (branch `tiny11-core-profile`): lúc đó tưởng ca thực địa v0.7.22 đã boot qua 0xEF nhưng phải ngồi bấm OOBE + nhập tên thủ công — trái tiêu chí cài tự động (về sau log chứng minh ca đó chạy nhầm hồ sơ STANDARD, xem v0.7.24). Từ v0.7.23: wizard/module sinh `autounattend.xml` rút gọn chỉ chứa pha `oobeSystem` (bỏ hẳn `specialize` + `FirstLogonCommands`) cho hồ sơ CORE, engine/module chép vào Panther; các phần còn lại giữ nguyên công thức WinNTSetup (không inject driver, không WinRE, không agent/SetupComplete). Module: tick CORE tự sinh unattend từ các ô tài khoản, không cần tick "Tự thiết lập Windows". Đánh đổi: tên máy tự sinh, múi giờ theo ảnh, có thể gặp màn hình đổi mật khẩu lần đăng nhập đầu (ca v0.7.18). Tài liệu: `docs/co_che_v0.7.23.md` mục 15; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.24 | 2026-11-20 | **Chống chạy nhầm hồ sơ** (branch `tiny11-core-profile`): log thực địa cho thấy hai ca test v0.7.21/v0.7.22 đều chạy hồ sơ STANDARD (nút Core ở wizard chưa BẬT — mặc định TẮT, không lưu trạng thái) nên vẫn 0xEF; đường dây nút → stage.json → engine đã kiểm chứng đúng. Fix: `Settings` thêm khoá `defaultCoreProfile` — wizard khởi tạo nút Core từ settings.json và tự ghi lại mỗi lần bật/tắt (`persist_core_default`, sửa file tại vị trí khoá); wizard (đầu ca staging), engine (theo stage.json) và module WinPE đều log dòng `[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE/STANDARD` ngay đầu ca. Nội dung hồ sơ CORE và layout không đổi. Tài liệu: `docs/co_che_v0.7.24.md` mục 16; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.25 | 2026-11-20 | **Chuẩn hoá entry boot sau bcdboot — sửa lỗi 0xEF của ảnh rút gọn** (branch `tiny11-core-profile`): chẩn đoán thực địa khép lại — WinNTSetup bung cùng ảnh lên đúng layout của tool thì boot lên desktop; trên chính bản Windows đó, entry cũ do bcdboot tạo vẫn 0xEF. Diff `bcdedit /enum all`: entry bcdboot mang path `\\Windows\system32\winload.efi` + systemroot `\\Windows` (hai gạch chéo đầu, do BCD-Template trong ảnh rút gọn đã bị sửa), entry chuẩn `\Windows\...`. Thêm `disk::normalize_boot_entry()` trong `qsu_common`: sau bcdboot thành công, log nguyên trạng path/systemroot rồi đặt lại về dạng chuẩn bằng `bcdedit /store` (winload.efi cho UEFI, winload.exe cho BIOS); gắn ở engine wipe/rebuild, trong `finalize_boot` (engine preserve + module theo phân vùng) và module wipe. Hồ sơ CORE/STANDARD, unattend, layout không đổi. Tài liệu: `docs/co_che_v0.7.25.md` mục 17; tab Tài liệu của wizard đồng bộ từng chữ. **Test thực địa 2026-11-20: THÀNH CÔNG** — ca cài tự động bằng tool (Core + WIPE, ảnh Tiny11 Core) boot qua điểm chết 0xEF vào pha setup ('Starting services'); toàn bộ commit chốt được đưa lên branch `final` để maintain về sau. |
+| v0.7.26 | 2026-11-20 | **CORE vào thẳng desktop: khôi phục SetupComplete dọn cờ mật khẩu** (branch `final`): ca thực địa v0.7.25 thành công nhưng dừng ở màn hình "The user's password must be changed before signing in" ở lần đăng nhập đầu (đánh đổi đã ghi ở mục 15 của tài liệu cơ chế). Khôi phục đúng cơ chế v0.7.21 mà v0.7.22 đã bỏ: engine + module WinPE, CHỈ cho hồ sơ CORE, ghi `Windows\\Setup\\Scripts\\SetupComplete.cmd` tối thiểu — một lệnh `net user <admin> /logonpasswordchg:no` chạy bằng SYSTEM ở cuối pha setup, trước lần đăng nhập đầu (ảnh có sẵn file thì nối thêm dòng, không ghi đè). Cơ chế đã được minh oan: thủ phạm 0xEF là entry boot của bcdboot (mục 17), không phải SetupComplete. Hồ sơ STANDARD giữ nguyên (vẫn dọn cờ bằng FirstLogonCommands). Tài liệu: `docs/co_che_v0.7.26.md` mục 18; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.27 | 2026-11-21 | **Thông báo trạng thái cài đặt qua Telegram + Zalo relay** (branch `final`): wizard thêm tab "Thông báo" — ô tick bật thông báo, cấu hình bot Telegram của chính kỹ thuật viên (nút "Lấy Chat ID" qua getUpdates, nút "Gửi thử Telegram") và relay Zalo Golden Farm trên server của đơn vị (Relay URL + Secret, nút "Gửi thử Zalo"); nút "Lưu cấu hình thông báo" ghi 5 khoá mới vào settings.json. Wizard gửi tin BẮT ĐẦU khi staging xong qua cả hai kênh, và xin trước TOKEN DÙNG MỘT LẦN từ relay (hết hạn ≤12 giờ, tối đa 3 tin) ghi vào stage.json — engine trong WinPE dùng token đó gửi tin CÀI XONG (ngay trước lệnh reboot) và tin LỖI (mọi lối ra lỗi, qua `main()`) qua `/notify-once`. Nội dung tin chỉ gồm trạng thái + tên máy + thời gian — không thông tin đăng nhập; secret dài hạn và Bot Token Telegram không vào stage.json hay log; mọi lần gửi timeout 8 giây, best-effort, không chặn ca cài. Cơ chế post-install của commit 114c02e giữ nguyên. Tài liệu: `docs/co_che_v0.7.27.md` mục 19; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.28 | 2026-11-26 | **Tiền kiểm EFI cho đường preserve + làm lại bố cục cửa sổ module WinPE** (branch `final`): sửa ca thực địa 2026-11-26 — cài theo phân vùng vào đĩa GPT không có phân vùng EFI System, apply 100% mới chết ở bcdboot. Thêm `PhysicalDisk::has_efi_partition()` trong `qsu_common::disk` (cùng liệt kê PartKind::Efi mà `finalize_boot` dùng); module WinPE chặn ngay ở `build_plan` và wizard chặn ở bước kiểm tra trước staging (preserve + UEFI, bỏ qua đĩa liệt kê dự phòng) bằng hộp thoại nói rõ đĩa chưa có EFI + hai đường xử lý (chọn toàn bộ ổ đĩa để chia lại / đĩa đã có EFI; wizard: chuyển wipeDisk/rebuild). Cửa sổ module WinPE làm lại bố cục theo chuẩn giao diện: 1000×760 vừa màn hình 1024×768 của WinPE, năm khung nhóm có tiêu đề (Nguồn cài đặt / Phiên bản / Ổ đĩa đích / Thông tin thiết lập / Tiến trình và nhật ký), lưới tài khoản nhãn thẳng cột + ô nhập thẳng hàng, nút cao 32/ô nhập cao 28 theo token, BẮT ĐẦU CÀI ĐẶT là nút chính duy nhất ở hàng nút căn phải — chỉ bố cục, control/logic giữ nguyên. Engine và các module khác không đổi hành vi. Tài liệu: `docs/co_che_v0.7.28.md` mục 20; tab Tài liệu của wizard đồng bộ từng chữ. |
+| v0.7.30 | 2026-11-30 | **Đường vào sau cài: Remote Desktop + Tailscale cho ca cài mới từ xa** (branch `final`): wizard thêm mục 5 "ĐƯỜNG VÀO SAU CÀI" trên tab Tuỳ chọn (chỉ hiện khi Cài mới; ô tick mặc định BẬT, trạng thái ghi nhớ qua settings `defaultReentryEnabled`; ô auth key Tailscale che ký tự, không lưu) với cảnh báo trực tiếp cho bản Home / mật khẩu admin trống / thiếu key và dòng trạng thái trong hộp xác nhận cuối. stage.json chỉ mang ba cờ `reentryEnabled`/`reentryRdp`/`reentryTailscale`; auth key đi qua file riêng `reentry.key` trong staging (engine đọc một lần rồi ghi đè rỗng + xoá — không vào stage.json/log/báo cáo). Engine (banner v0.7.30, cả STANDARD lẫn CORE) sinh `Reentry.cmd` (module mới `qsu_common::reentry`, ACL SYSTEM + Administrators) vào `ProgramData\QSU` của Windows mới và nối dòng `call` vào `SetupComplete.cmd` qua helper dùng chung với khối Wi-Fi: cuối setup script bật RDP (giữ NLA + nhóm tường lửa Remote Desktop) khi đủ điều kiện, cài Tailscale im lặng từ thư mục `custom` và `tailscale up --authkey ... --hostname <tên máy>` (thử lại 10 lần), ghi 2 dòng trạng thái vào `ReentryReport.txt` trên ổ Data, rồi TỰ XOÁ. Không đụng cơ chế hậu cài UltraViewer/Chrome/7-Zip; không thu thập/gửi thông tin đăng nhập. Tài liệu: `docs/co_che_v0.7.30.md` mục 22; tab Tài liệu của wizard đồng bộ từng chữ. Chưa test thực địa (ma trận T1–T6 trong file kế hoạch). |
+| v0.7.29 | 2026-11-30 | **Tự động ghi nhớ mạng Wi-Fi cũ + Quét mã QR liên kết Telegram/Zalo/README + Hậu cài tự bật UltraViewer & báo tin khi lên Desktop** (branch `final`): (1) `qsu_common::wifi` mới — lúc staging tự động xuất toàn bộ hồ sơ Wi-Fi đã lưu trên máy kèm SSID đang kết nối vào `staging\WifiProfiles` (không ghi mật khẩu vào log/stage.json); trong WinPE chuyển sang `ProgramData\QSU\WifiProfiles` (khoá ACL SYSTEM/Administrators, xoá ngay bản trên ổ Data) và gắn lệnh tự nạp + kết nối lại + xoá sạch file XML vào `SetupComplete.cmd` cho cả hồ sơ CORE và STANDARD (kèm bước nạp vét và xoá sạch trong `PostInstall.ps1`). (2) `qsu_common::qr` mới — bộ mã hoá QR (ISO/IEC 18004, Version 1–10) thuần Rust 100% và cửa sổ vẽ mã QR bằng Win32 GDI ngay trên tab "Thông báo": nút "QR Đọc README", nút "Hiện QR Telegram" (`getMe` + mã phiên `/start QSU_xxxxxx` khớp ưu tiên trong `getUpdates`), nút "QR Liên kết / Nạp từ ĐT" và "Nhận cấu hình QR" nạp cấu hình từ điện thoại vào RAM cho ca cài trên máy khách từ xa. (3) `PostInstall.ps1` ưu tiên bộ cài offline đã ký số hợp lệ nếu có, tự bật cửa sổ `UltraViewer_Desktop.exe` ngay sau khi cài và gửi thêm thông báo hoàn tất hậu cài qua Zalo Relay (`RelayNotify.json` với `once_token`). Tài liệu: `docs/co_che_v0.7.29.md` mục 21; tab Tài liệu của wizard đồng bộ từng chữ. |
 
 ---
 
 *Hết tài liệu. Khi báo lỗi, luôn đính kèm: phiên bản gói, máy test
 (UEFI/Legacy, số đĩa), chế độ cài, và trọn bộ log theo mục 4.12.*
+
+
+## v0.7.66 — Sửa ESP không mount
+
+ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
+
+## Luồng OOBE đã tối ưu v0.7.70
+
+Cài xong vào thẳng desktop, không dừng màn hình thiết lập:
+bỏ EULA (HideEULAPage), tài khoản Microsoft/online
+(HideOnlineAccountScreens + BypassNRO=1 offline), wifi
+(HideWirelessSetupInOOBE), tài khoản local
+(HideLocalAccountScreen, Admin tạo sẵn + AutoLogon 1 lần),
+privacy/diagnostics (ProtectYourPC=3), check update OOBE
+(NoAutoUpdate=1 + vô hiệu dịch vụ trước boot đầu; ô hỏi
+trước khi tải thì first logon chuyển AUOptions=2).
+Ngôn ngữ giữ mặc định tiếng Anh en-US (anh đính chính);
+chỉ đặt múi giờ SE Asia Standard Time.
+
+## Preset tối ưu sau cài v0.7.70
+
+PostInstall áp tự động ở lần đăng nhập đầu, ghi từng mục vào
+PostInstall.log, rollback bằng cách xoá policy/đặt lại dịch
+vụ Manual: telemetry AllowTelemetry=1 (mức tối thiểu), tắt
+tailored experiences, Advertising ID, activity history
+(Publish/UploadUserActivities=0); bỏ quảng cáo/gợi ý Start
+(Start_IrisRecommendations, SystemPaneSuggestions), Lock/
+Settings (SubscribedContent-*), Explorer
+(ShowSyncProviderNotifications); tắt Copilot
+(TurnOffWindowsCopilot), Widgets/News (AllowNewsAndInterests,
+TaskbarDa/Mn). Dịch vụ theo dõi/không thiết yếu vô hiệu để
+giảm RAM nền: DiagTrack, dmwappushservice, RetailDemo,
+MapsBroker. Không đụng Windows Update/Defender hay dịch vụ
+hệ thống nguy hiểm.
+
+## Maintenance — lỗi đã gặp .53–.70 (để bảo trì sau này)
+
+| Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |
+|---|---|---|---|---|
+| .53 | DISM /Apply-Image chết 1314 sau format; preflight 2/5 chặn cài | Token launcher bị tước SeBackup/SeRestore/SeTakeOwnership, module nhúng kế thừa token xấu; preflight chặn cứng thêm ở f13065a là regression so bản .49/.52 chạy OK | .54 tự chữa launcher qua explorer; .59 bỏ chặn cứng, DISM chạy SYSTEM qua service tạm khi shell cũng bị tước | WinPE token 2/5: log probe SYSTEM 5/5, DISM bung 100% không chặn trước format |
+| .55/.56 | Mở launcher tự out, bấm không lên gì trong WinPE | Cắt NWG feature làm mất `image-decoder`, launcher panic load icon; bản mở lại báo sống trước UI rồi panic, bản gốc thoát theo | .57 khôi phục image-decoder cả 11 crate, báo sống sau khi dựng UI, panic hiện hộp thoại; launcher mở là hiện cửa sổ, tự chữa chuyển lúc bấm module | Bấm launcher trong WinPE hiện cửa sổ ngay; log không PANIC image-decoder |
+| .57 | Bấm module Cài Win 3 lần mới vào | Heal qua explorer xong launcher quay màn hình chính không nhận PID mới, cửa sổ module ẩn chờ timeout | .58 launcher giữ màn hình chờ, nhận nuôi PID bản mới, ghép nhúng ngay, chống bấm đúp | Một lần bấm module hiện nhúng trong launcher |
+| .59/.60 | Chọn C giữ D data thì bcdboot fail thiếu EFI; chọn nguyên ổ thì mất D | Cài theo phân vùng không tự tạo ESP/MSR/Recovery như Windows Setup | .61/.62 tự cắt từ chính C tạo EFI 260 + MSR 16 + Recovery 1024, D không đụng; Copy/Dán serial .60 | Layout MiniTool: C + Recovery + SYSTEM EFI + MSR + D; D nguyên vẹn |
+| .61 | Cứu boot tạo ESP xong bcdboot 1314, BCD template c0000061 | bcdboot cũng cần quyền triển khai như DISM, token shell bị tước | .62 bcdboot/bcdedit/reagentc/reg/DISM driver qua SYSTEM như DISM | Log `bcdboot chạy dưới SYSTEM`, BCD + bootmgfw kiểm chứng thật |
+| .62 | This PC hàng loạt SYSTEM G–U, cứu boot lâu/treo giữa chừng | Tiền kiểm không nhận ESP đã có (PowerShell Get-Disk không chạy trong PhoenixPE) nên gán thêm ký tự stale; timeout liệt kê + run_privileged 1800s không heartbeat | .63 nhận diện ESP bằng diskpart detail GUID, Dọn boot trùng, gỡ ký tự thừa, timeout cứng + heartbeat 5s, bỏ PowerShell fail-nhanh | Layout sạch dùng lại ESP sẵn có, không tạo thêm; cứu boot 10–30s có heartbeat |
+| .63/.64 | Chốt bcdboot đứng im; reboot Recovery 0xc000000f thiếu BCD | bcdboot SYSTEM chờ 120s×2, tiến trình con không kill thật, heartbeat chỉ vào log | .64 chốt boot 3 đường dưới ~60s: trực tiếp 15s / SYSTEM 20s kill thật / thủ công chép bootmgfw + bcdedit createstore; heartbeat UI 2s | Chốt boot xong ghi đường đạt, verify BCD/bootmgfw thật |
+| .64/.65 | ESP ký tự F:/J:/W:/K: device not ready os error 21 khi bcdboot/chép tay | Ký tự ESP xung đột DVD ISO/stale, volume không mount/ghi được thật dù probe gốc đạt | .65 xác minh extent+FAT32+ghi thử, bỏ bcdboot trực tiếp khi thiếu quyền; .66 online volume, xoá readonly/hidden, format lại FAT32 ESP trống trước chốt boot, fail thì sửa ESP thử lại 1 lần | Log detail partition/volume GUID/FS/mount; Cứu boot ghi BCD/bootmgfw, reboot vào Windows |
+| .63/.64 | Mở module load chậm, giao diện trắng | Đối chiếu diskpart/vol liệt kê ổ chặn UI lúc mở | .64 bỏ đối chiếu diskpart 20s + vol 5s/ổ, danh sách hiện ngay, quét nền có trạng thái, log [Thời gian mở] | Mở module hiện khung ngay, log thời gian mở đo thật |
+| .64/.65 | UI trống nhiều ở trên, log đáy phải cuộn, nhãn mục biến mất | Bố cục module WinPE không vừa 1024×768, Frame che nhãn 01/02/04 | .65 xoá tiêu đề Bộ công cụ Windows, 01+02 một hàng gọn, log cố định đáy tự cuộn dòng mới, nhãn 01–05 lên trên cùng | Mở module vừa màn hình không cuộn trang, log thấy dòng mới nhất |
+
+| .68 | Dọn boot trùng không gỡ hàng Local Disk H:–Z:; Copy serial chép serial volume C (E2F3-CCA0) nên xác nhận serial đĩa DP-... luôn sai | Kế hoạch chỉ lấy ký tự thứ 2+ của phân vùng giữ lại qua GetVolumePathNames (ESP ẩn không trả đủ); gỡ dùng DeleteVolumeMountPointA chuỗi không NUL; Copy ưu tiên pending_plan (FORMAT) hơn pending_cleanup | .69 quét mọi ký tự A–Z (GetLogicalDrives+QueryDosDevice+extent+FS+probe) phán quyết giữ C/D/E/B/X/Y gỡ hệ thống ẩn/stale; gỡ 4 đường DeleteVolumeMountPointW/mountvol/diskpart/DefineDosDevice + xác minh biến mất; ngữ cảnh Dọn trùng Copy serial ĐĨA DP-..., FORMAT giữ serial volume | Kế hoạch liệt kê H:–Z: kèm lý do; log gỡ từng ký tự OK/biến mất, This PC sạch; Copy serial đĩa → Dán → xác nhận khớp |
+
+| .69 | Máy mới lên OOBE dừng 'Checking for updates' dù ProtectYourPC=3, ô 'Windows Update hỏi trước khi tải' đã tick | OOBE Win11 tự check ZDP khi có mạng trước first logon; AUOptions=2 chỉ đặt ở FirstLogonCommands nên quá muộn; engine tự động tắt WU offline từ .42 nhưng module WinPE cài tay chưa từng gọi | .70 cơ chế dùng chung qsu_common::wu cho cả engine + module WinPE: offline NoAutoUpdate=1 (+AUOptions=2 khi tick hỏi trước) + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1 trước boot đầu; first logon PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch vụ Manual; bỏ tick = tắt hẳn | Cài chọn C giữ D: log '[Cơ chế] Windows Update (v0.7.70)', OOBE không dừng Checking for updates, vào desktop; PostInstall.log ghi AUOptions=2 |
+
+### Maintenance v0.7.70 — OOBE/update/tiếng Anh/tối ưu, rollback từng mục
+
+| Mục | Cơ chế | Rollback |
+|---|---|---|
+| Tắt check update OOBE | Offline WinPE: NoAutoUpdate=1 + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1 (`qsu_common::wu`, engine + module WinPE) | Module Quản Lý Update → Bật cập nhật tự động; hoặc xoá NoAutoUpdate + đặt 3 dịch vụ Manual |
+| Hỏi trước khi tải (mặc định tick) | Offline AUOptions=2 kèm NoAutoUpdate; first logon PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch vụ Manual | Bỏ tick trước cài = tắt hẳn; sau cài xoá AUOptions trong Policies\\Microsoft\\Windows\\WindowsUpdate\\AU |
+| OOBE tối ưu | HideEULAPage/HideOnlineAccountScreens/HideWirelessSetupInOOBE/HideLocalAccountScreen, ProtectYourPC=3, Admin + AutoLogon 1 lần | Chỉ áp lúc cài; máy đã cài không đổi |
+| Mặc định tiếng Anh | en-US UILanguage/SystemLocale/UserLocale, bàn phím 0409:00000409 (anh đính chính, không vi-VN); múi giờ SE Asia Standard Time | Settings → Time & language; tzutil /s "SE Asia Standard Time" là mặc định tool |
+| Telemetry/theo dõi | AllowTelemetry=1, tắt tailored experiences, Advertising ID, Publish/UploadUserActivities; DiagTrack + dmwappushservice Disabled | Xoá policy tương ứng; Set-Service DiagTrack,dmwappushservice -StartupType Manual |
+| Quảng cáo/gợi ý bỏ hết | SubscribedContent-*, SystemPaneSuggestions, Start_IrisRecommendations, ShowSyncProviderNotifications = 0 | Xoá các giá trị ContentDeliveryManager/Explorer\\Advanced tương ứng |
+| Copilot/Widgets/News | TurnOffWindowsCopilot=1, AllowNewsAndInterests=0, TaskbarDa/Mn=0 | Xoá policy, đặt TaskbarDa=1 |
+| Giảm RAM nền | RetailDemo + MapsBroker Disabled (cùng DiagTrack/dmwappush) | Set-Service RetailDemo,MapsBroker -StartupType Manual |
+| Không đụng | Windows Update (ngoài cơ chế trên)/Defender/dịch vụ hệ thống nguy hiểm giữ nguyên | — |
+
+Preset ghi từng mục vào PostInstall.log (dòng `Optimize:`).
+
+Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
+## v0.7.67 — Repo tham khảo GitHub + cải thiện đã lấy
+
+Khảo sát 2026-12-30 (chỉ đọc README/source công khai, không chép code,
+không chạy code ngoài):
+
+| Repo | Giấy phép | Ý tưởng lấy được | Áp vào QSU |
+|---|---|---|---|
+| ChrisTitusTech/winutil | MIT | Preset Minimal/Standard/Advanced đọc trước được, restore point trước tweak sâu, nhãn CAUTION | Đã có profile 4GB/HDD + undo; preset đọc-trước ghi đề xuất |
+| memstechtips/Winhance | PolyForm Shield 1.0.0 (dùng/servicing được, cấm fork cạnh tranh) | Optimize có giá trị khuyến nghị + rollback, WIMUtil/unattend | Đã tích hợp tải chính chủ pin SHA-256 từ trước; không chép code |
+| memstechtips/UnattendedWinstall | MIT | Answer file debloat ngay lúc Setup, mô tả từng tweak trong XML | Đề xuất: chú thích từng tweak trong unattend QSU |
+| ntdevlabs/tiny11builder | Không ghi phép rõ trong README khảo sát | DISM-only, /compact qua unattend, recovery compression, ResetBase | /compact cho ổ nhỏ ghi đề xuất chưa áp (HDD chậm hơn); không chép |
+| farag2/Sophia-Script-for-Windows | MIT | 150+ tweak qua API chính thức, mỗi tweak có hàm khôi phục mặc định | Chuẩn undo đã áp cho profile 4GB/HDD |
+| Atlas-OS/Atlas | GPL-3.0 | Playbook text minh bạch, không phát hành ISO sửa, hash binary công khai | Nguyên tắc minh bạch log/hash đã áp; tweak sâu không áp |
+| Chuyu-Team/Dism++ | Freeware, repo dịch/rule MIT, core không mở | GUI DISM/CBS: apply/mount image, boot repair theo loại bảng phân vùng, cleanup WinSxS | Ý tưởng boot-repair theo GPT/MBR đã có; .67 lấy log DISM bền |
+| wataru-c/mysysprep | MIT | DISM apply /verify, mountvol u: /s + bcdboot, capture /checkintegrity | mountvol dự phòng đã có; /verify chậm ghi đề xuất tuỳ chọn |
+| schneegans.de unattend generator | Dịch vụ web, không repo | Chọn đĩa đích theo tiêu chí khớp duy nhất, UTF-8 không BOM, cảnh báo Panther cache mật khẩu | Tiêu chí đĩa duy nhất ~ serial QSU đã chặt hơn; ghi cảnh báo Panther |
+
+**Đã áp .67 (chắc chắn, an toàn):** DISM /Apply-Image kèm
+`/LogPath:<QSU-Logs>/dism-apply.log` ở cả module WinPE lẫn engine
+(log DISM không còn mất trên ramdisk X: khi reboot), log dung lượng
+file ảnh trước bung và thời gian + MB/s sau bung để đối chiếu tốc độ
+thật từng máy/ISO. ScratchDir trên ổ đích đã có từ .49 giữ nguyên.
+
+**Đề xuất chưa áp (rủi ro, chờ anh chốt):** /Verify hoặc
+/CheckIntegrity khi apply (chậm hơn, bắt ảnh hỏng sớm); /Compact
+CompactOS cho phân vùng đích nhỏ trên SSD (tiết kiệm ~2GB, HDD chậm);
+preset tweak đọc-trước kiểu winutil; chú thích từng tweak trong
+unattend; StartComponentCleanup/ResetBase offline sau apply (chậm,
+không gỡ update được nữa).
+
+
+### .67–.68: chốt boot device not ready — script sửa ESP tự hủy
+Triệu chứng: Cứu boot/cài lại fail, bcdboot SYSTEM mã 4, chép
+bootmgfw device not ready (21) mọi ký tự, dù probe gốc ESP ghi
+được. Nguyên nhân (log winpe-rescue-boot-20261230-1512.log):
+script diskpart sửa ESP chứa `online volume`/`attributes
+volume clear` — diskpart từ chối hai lệnh trên ESP và hủy toàn
+bộ script tại đó, format FAT32 phía sau không bao giờ chạy;
+liệt kê không thấy ký tự ESP ẩn nên mỗi lượt gán ký tự mới
+(L: rồi M:). Sửa .68: script chỉ select+detail+format+assign,
+repair chỉ đạt khi successfully formatted, probe tạo thư mục
+con, quét extent dùng lại ký tự đã gán, thủ công thử lại qua
+volume GUID. Kiểm chứng: log có successfully formatted +
+BCD/bootmgfw thật, reboot vào Windows.

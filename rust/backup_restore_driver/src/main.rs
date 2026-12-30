@@ -398,6 +398,8 @@ fn lv_insert_row(lv: &nwg::ListView, row: i32, cols: &[String]) {
 // Ứng dụng
 // ---------------------------------------------------------------------------
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     cat_boxes: Vec<nwg::CheckBox>,
     chk_non_ms: nwg::CheckBox,
@@ -682,7 +684,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         .size((1000, 714))
         .position((150, 80))
         .title("Backup / Restore Driver")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -815,6 +817,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
     let app = Rc::new(App {
+        _static_labels: vec![_lf, _ls, _lfo, _t, _s],
         notice,
         cat_boxes,
         chk_non_ms,
@@ -964,6 +967,9 @@ fn refresh(app: &Rc<App>) {
 }
 
 fn main() {
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc.
+    qsu_common::log::unified_init("BackupRestoreDriver");
     if !sys::is_admin() {
         if sys::relaunch_as_admin() {
             return;
@@ -978,5 +984,10 @@ fn main() {
     let (_window, app) = build_ui(exe_dir);
     make_logger(&app).line("--- Khởi động Backup/Restore Driver ---");
     spawn_scan(&app);
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.shared.try_lock().map_or(true, |state| state.busy),
+        None,
+    );
 }

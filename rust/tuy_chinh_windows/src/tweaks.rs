@@ -73,6 +73,7 @@ pub enum Op {
 /// Cách đọc trạng thái hiện tại của một tweak.
 #[derive(Debug, Clone, Copy)]
 pub enum Probe {
+    AllDwords,
     /// Đã áp dụng khi DWORD bằng `value`. `missing_applied` = true khi
     /// giá trị không tồn tại cũng đồng nghĩa đã áp dụng (tweak mà trạng
     /// thái mặc định của Windows trùng với trạng thái áp dụng).
@@ -113,6 +114,7 @@ pub struct Tweak {
 }
 
 // Đường dẫn dùng lặp lại
+const EXPLORER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer";
 const ADV: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 const PERS: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 const CDM: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
@@ -125,8 +127,28 @@ use Root::*;
 
 pub const TWEAKS: &[Tweak] = &[
     // =====================================================================
-    // QUYỀN RIÊNG TƯ & TELEMETRY (9)
+    // QUYỀN RIÊNG TƯ & TELEMETRY (11)
     // =====================================================================
+    Tweak {
+        id: "prv_frequent",
+        name: "Ẩn thư mục thường dùng trong Explorer",
+        category: Privacy,
+        desc: "Ẩn thư mục thường dùng trong Truy cập nhanh. Thư mục ghim thủ công vẫn hiển thị. Mở lại Explorer để xem kết quả.",
+        risk: Risk::Safe,
+        apply: &[Dword { root: Hkcu, path: EXPLORER, name: "ShowFrequent", value: 0 }],
+        undo: &[DelValue { root: Hkcu, path: EXPLORER, name: "ShowFrequent" }],
+        probe: Probe::Dword { root: Hkcu, path: EXPLORER, name: "ShowFrequent", value: 0, missing_applied: false },
+    },
+    Tweak {
+        id: "prv_recent",
+        name: "Ẩn tệp gần đây trong Explorer",
+        category: Privacy,
+        desc: "Ẩn danh sách tệp vừa mở trên trang chủ Explorer. Tệp vẫn nằm ở vị trí cũ. Mở lại Explorer để xem kết quả.",
+        risk: Risk::Safe,
+        apply: &[Dword { root: Hkcu, path: EXPLORER, name: "ShowRecent", value: 0 }],
+        undo: &[DelValue { root: Hkcu, path: EXPLORER, name: "ShowRecent" }],
+        probe: Probe::Dword { root: Hkcu, path: EXPLORER, name: "ShowRecent", value: 0, missing_applied: false },
+    },
     Tweak {
         id: "prv_diagtrack",
         name: "Tắt dịch vụ theo dõi DiagTrack",
@@ -197,7 +219,7 @@ pub const TWEAKS: &[Tweak] = &[
             Dword { root: Hkcu, path: CDM, name: "PreInstalledAppsEnabled", value: 1 },
             Dword { root: Hkcu, path: CDM, name: "OemPreInstalledAppsEnabled", value: 1 },
         ],
-        probe: Probe::Dword { root: Hkcu, path: CDM, name: "ContentDeliveryAllowed", value: 0, missing_applied: false },
+        probe: Probe::AllDwords,
     },
     Tweak {
         id: "prv_trackprogs",
@@ -379,8 +401,38 @@ pub const TWEAKS: &[Tweak] = &[
         probe: Probe::Dword { root: Hkcu, path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState", name: "FullPath", value: 1, missing_applied: false },
     },
     // =====================================================================
-    // HIỆU NĂNG (9)
+    // HIỆU NĂNG (12)
     // =====================================================================
+    Tweak {
+        id: "perf_icons_only",
+        name: "Dùng biểu tượng thay cho ảnh thu nhỏ",
+        category: Perf,
+        desc: "Explorer hiển thị biểu tượng tệp, giảm việc đọc ảnh và video để tạo hình thu nhỏ trên HDD. Bỏ chọn nếu cần xem trước ảnh trong thư mục.",
+        risk: Risk::Safe,
+        apply: &[Dword { root: Hkcu, path: ADV, name: "IconsOnly", value: 1 }],
+        undo: &[Dword { root: Hkcu, path: ADV, name: "IconsOnly", value: 0 }],
+        probe: Probe::Dword { root: Hkcu, path: ADV, name: "IconsOnly", value: 1, missing_applied: false },
+    },
+    Tweak {
+        id: "perf_window_animation",
+        name: "Tắt hoạt ảnh thu nhỏ và phóng to cửa sổ",
+        category: Perf,
+        desc: "Cửa sổ đổi kích thước ngay khi thu nhỏ hoặc phóng to. Đăng xuất rồi đăng nhập lại để nhận thay đổi.",
+        risk: Risk::Safe,
+        apply: &[Sz { root: Hkcu, path: r"Control Panel\Desktop\WindowMetrics", name: "MinAnimate", value: "0" }],
+        undo: &[Sz { root: Hkcu, path: r"Control Panel\Desktop\WindowMetrics", name: "MinAnimate", value: "1" }],
+        probe: Probe::Sz { root: Hkcu, path: r"Control Panel\Desktop\WindowMetrics", name: "MinAnimate", value: "0" },
+    },
+    Tweak {
+        id: "perf_taskbar_animation",
+        name: "Tắt hoạt ảnh trên thanh tác vụ",
+        category: Perf,
+        desc: "Giảm hiệu ứng chuyển động của thanh tác vụ trên các bản Windows hỗ trợ. Đăng xuất rồi đăng nhập lại để nhận thay đổi.",
+        risk: Risk::Safe,
+        apply: &[Dword { root: Hkcu, path: ADV, name: "TaskbarAnimations", value: 0 }],
+        undo: &[Dword { root: Hkcu, path: ADV, name: "TaskbarAnimations", value: 1 }],
+        probe: Probe::Dword { root: Hkcu, path: ADV, name: "TaskbarAnimations", value: 0, missing_applied: false },
+    },
     Tweak {
         id: "perf_gamemode",
         name: "Bật Game Mode",
@@ -411,7 +463,7 @@ pub const TWEAKS: &[Tweak] = &[
             Dword { root: Hkcu, path: "System\\GameConfigStore", name: "GameDVR_Enabled", value: 1 },
             Dword { root: Hkcu, path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR", name: "AppCaptureEnabled", value: 1 },
         ],
-        probe: Probe::Dword { root: Hkcu, path: "System\\GameConfigStore", name: "GameDVR_Enabled", value: 0, missing_applied: false },
+        probe: Probe::AllDwords,
     },
     Tweak {
         id: "perf_ultimate",

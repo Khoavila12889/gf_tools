@@ -5,7 +5,6 @@ edition = "2021"
 description = "Utility Rebuild - cửa sổ chính (launcher) viết bằng Rust"
 
 [dependencies]
-native-windows-gui = "1.0"
+native-windows-gui = { version = "1.0", default-features = false, features = ["image-decoder", "file-dialog", "progress-bar", "notice", "list-view", "tabs", "listbox", "combobox", "frame", "textbox"] }
 qsu_common = { path = "../qsu_common" }
-unicode-normalization = "0.1"
-winapi = { version = "0.3", features = ["shellapi", "winuser", "winreg", "winerror", "wingdi", "winnt", "commctrl"] }
+winapi = { version = "0.3", features = ["shellapi", "winuser", "winreg", "winerror", "wingdi", "winnt", "commctrl", "processthreadsapi", "handleapi", "errhandlingapi"] }

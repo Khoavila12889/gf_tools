@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liên kết máy • Golden Farm</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f5fa;color:#162b43;font:16px/1.5 system-ui,sans-serif}
+main{margin:6vh auto;padding:24px;max-width:450px}header{font-weight:750;color:#185e9d;letter-spacing:1.5px;font-size:13px}
+h1{font-size:26px;margin:10px 0}section{background:white;border:1px solid #dae4ed;padding:20px;border-radius:16px;margin:18px 0}
+strong{display:block;font-size:21px;overflow-wrap:anywhere}p{color:#415975}label{display:block;margin:12px 0;font-weight:600}
+input[type=password],button{width:100%;padding:14px;border:1px solid #a9bbcd;border-radius:10px;font:inherit}
+button{margin-top:20px;background:#125d9e;color:white;font-weight:700;border:0}input[type=radio]{width:18px;height:18px;vertical-align:middle;accent-color:#125d9e}
+small{color:#516680}aside{color:#a72920}code{font-size:18px;font-weight:bold}
+</style>
+<main><header>GOLDEN FARM / WINDOWS</header>
+{% if message %}<section><h1>{{message}}</h1></section>{% else %}
+<h1>Liên kết thông báo</h1>
+<section><small>Máy đang cài Windows</small><strong>{{machine}}</strong>
+Mã đối chiếu <code>{{code}}</code></section>
+<p>Kiểm tra tên máy và mã trên màn hình trước khi xác nhận. QR có hiệu lực 5 phút.</p>
+<form method="post">
+<b>Nhận trạng thái qua</b>
+{% for channel in channels %}<label><input type="radio" name="channel" value="{{channel}}" required {{'checked' if loop.first}}> {{labels[channel]}}</label>{% endfor %}
+<label for="key">Mã xác nhận của kỹ thuật viên</label>
+<input id="key" name="key" type="password" required autocomplete="current-password">
+{% if warn %}<aside>{{warn}}</aside>{% endif %}
+<button>Xác nhận liên kết</button></form>
+<p>Chỉ gửi trạng thái đến nơi nhận đã cấu hình trên máy chủ. Phiên tự hết hạn sau 12 giờ.</p>
+{% endif %}</main></html>

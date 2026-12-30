@@ -221,9 +221,19 @@ pub fn run_ops(ops: &[Op], exe_dir: &Path, logger: &Logger) -> (usize, usize, Op
     (ok, bad, last_err)
 }
 
+fn all_dwords(ops: &[Op], read: impl Fn(reg::Root, &str, &str) -> Option<u32>) -> TweakState {
+    if ops.is_empty() { return TweakState::Unknown; }
+    for op in ops {
+        let Op::Dword { root, path, name, value } = *op else { return TweakState::Unknown; };
+        if read(root, path, name) != Some(value) { return TweakState::NotApplied; }
+    }
+    TweakState::Applied
+}
+
 /// Đánh giá trạng thái hiện tại của một tweak từ Probe.
 pub fn probe(tweak: &Tweak, exe_dir: &Path) -> TweakState {
     match &tweak.probe {
+        Probe::AllDwords => all_dwords(tweak.apply, reg::get_dword),
         Probe::Dword { root, path, name, value, missing_applied } => match reg::get_dword(*root, path, name) {
             Some(v) => {
                 if v == *value {
@@ -330,5 +340,16 @@ pub fn create_restore_point(logger: &Arc<Logger>) -> Result<(), String> {
             "Checkpoint-Computer trả mã {:?} — kiểm tra System Restore đã bật cho ổ hệ thống chưa",
             out.code
         ))
+    }
+}
+
+#[test]
+fn partial_game_capture_or_suggestions_are_not_complete() {
+    for id in ["prv_suggest", "perf_gamedvr_off"] {
+        let t = crate::tweaks::TWEAKS.iter().find(|t| t.id == id).unwrap();
+        assert!(matches!(t.probe, Probe::AllDwords));
+        assert_eq!(all_dwords(t.apply, |_,_,_| Some(0)), TweakState::Applied);
+        let Op::Dword { name: last, .. } = *t.apply.last().unwrap() else { panic!() };
+        assert_eq!(all_dwords(t.apply, |_,_,name| Some(u32::from(name == last))), TweakState::NotApplied);
     }
 }

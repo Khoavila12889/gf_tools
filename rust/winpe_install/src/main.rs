@@ -32,7 +32,7 @@
 mod progress;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use progress::ProgressUi;
 use qsu_common::cmd;
@@ -42,6 +42,52 @@ use qsu_common::stage::StageConfig;
 use qsu_common::sys::{self, DriveInfo};
 
 const DATA_MARKER: &str = ".qsu_data_drive";
+
+/// Ngữ cảnh thông báo kết thúc ca cài (v0.7.27): `run()` nạp
+/// vào đây ngay sau khi đọc được stage.json + tạo logger (chỉ
+/// khi stage.json mang token dùng một lần của relay). Mọi lối
+/// ra LỖI của `run()` đều dồn về `main()`, nên `main()` dùng
+/// ngữ cảnh này để gửi tin LỖI trước khi neo màn hình; tin CÀI
+/// XONG do `run()` tự gửi ngay trước lệnh reboot (sau reboot
+/// thì không gửi kịp nữa). Token không bao giờ vào log.
+#[derive(Clone)]
+struct NotifyCtx {
+    relay_url: String,
+    once_token: String,
+    machine: String,
+    log_path: PathBuf,
+}
+
+static NOTIFY_CTX: Mutex<Option<NotifyCtx>> = Mutex::new(None);
+
+/// Gửi tin kết thúc (CÀI XONG / LỖI) qua relay thông báo bằng token
+/// dùng một lần trong stage.json. Best-effort tuyệt đối: chưa
+/// cấu hình thì bỏ qua lặng lẽ; gửi lỗi chỉ ghi log, không đổi
+/// mã thoát, không chặn reboot hay màn hình giữ lỗi.
+fn notify_engine_end(
+    log: &Arc<Logger>,
+    relay_url: &str,
+    once_token: &str,
+    machine: &str,
+    ok: bool,
+    step: &str,
+) {
+    if relay_url.is_empty() || once_token.is_empty() {
+        return;
+    }
+    let text = if ok {
+        qsu_common::notify::text_done(machine)
+    } else {
+        qsu_common::notify::text_error(machine, step)
+    };
+    match qsu_common::notify::relay_send_once(relay_url, once_token, &text) {
+        Ok(()) => log.line("Đã gửi thông báo trạng thái qua relay thông báo."),
+        Err(e) => log.line(&format!(
+            "CẢNH BÁO: gửi thông báo qua relay thông báo thất bại (bỏ qua): {}",
+            e
+        )),
+    }
+}
 
 fn volume_serial(letter: char) -> Option<u32> {
     sys::list_fixed_drives()
@@ -103,24 +149,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<u64> {
 }
 
 fn format_os_partition(log: &Arc<Logger>, letter: char) -> bool {
-    // Cách 1: format.com (có sẵn trong boot.wim của bộ cài Windows)
-    let target = format!("{}:", letter);
-    match cmd::run_logged(log, "format", &[&target, "/fs:NTFS", "/q", "/y", "/v:Windows"]) {
-        Ok(out) if out.code == Some(0) => return true,
-        Ok(out) => log.line(&format!("format.com trả mã {:?} — thử diskpart", out.code)),
-        Err(e) => log.line(&format!("không chạy được format.com: {} — thử diskpart", e)),
-    }
-    // Cách 2: diskpart theo ký tự ổ đĩa
-    let script = format!("select volume {}\nformat fs=ntfs quick label=\"Windows\"\n", letter);
-    let script_path = std::env::temp_dir().join("qsu_diskpart.txt");
-    if std::fs::write(&script_path, &script).is_err() {
-        return false;
-    }
-    let sp = script_path.to_string_lossy().into_owned();
-    match cmd::run_logged(log, "diskpart", &["/s", &sp]) {
-        Ok(out) => out.code == Some(0),
-        Err(_) => false,
-    }
+    // Cơ chế CHUNG ở qsu_common::disk (v0.7.48): format.com theo
+    // đường dẫn tuyệt đối + diskpart dự phòng, cả hai có GIỚI HẠN
+    // THỜI GIAN và probe ghi sau format. Bản sao cục bộ ở đây trước
+    // kia chạy không timeout — cùng lỗi treo bước format đã gặp ở
+    // module CaiDatWinWinPE (thực địa 2026-12-08).
+    disk::format_volume_ntfs(log, letter)
 }
 
 /// (Đã gỡ ở v0.7.19) Hàm find_efi_letter() cũ — quét các ổ ĐÃ CÓ
@@ -160,6 +194,14 @@ fn parse_dism_percent(seg: &str) -> Option<u32> {
 }
 
 fn main() {
+    // (v0.7.59) Service SYSTEM tạm chạy DISM (xem qsu_common::sys).
+    if qsu_common::sys::maybe_run_system_service() {
+        return;
+    }
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc (log
+    // cài đặt riêng của engine trên ổ Data giữ nguyên).
+    qsu_common::log::unified_init("WinPEInstall");
     // CONSOLE LÀ BỀ MẶT TIẾN TRÌNH CHÍNH (v0.7.18): engine được
     // qsu_start.cmd chạy thẳng trong console của launcher — bảo
     // đảm stdout bám đúng console đó trước khi in bất cứ chữ nào.
@@ -170,10 +212,30 @@ fn main() {
     // diện, không ảnh hưởng luồng cài đặt hay dòng console.
     let ui = ProgressUi::start();
     ui.set_phase("Đang khởi động engine cài đặt", 0);
-    progress::mirror_line("=== QSU WinPEInstall v0.7.19 — engine cài đặt trong WinPE ===");
+    progress::mirror_line(&format!(
+        "=== QSU WinPEInstall v{} — engine cài đặt trong WinPE ===",
+        qsu_common::VERSION
+    ));
     let code = run(&ui);
     if code == 0 {
         std::process::exit(0);
+    }
+    // Tin LỖI qua relay thông báo (v0.7.27): mọi lối ra lỗi của run()
+    // đều dồn về đây. Nếu run() đã nạp ngữ cảnh thông báo (stage
+    // có token dùng một lần), gửi một tin LỖI — bước dừng lấy từ
+    // pha hiện tại của màn hình tiến trình — bằng một Logger phụ
+    // mở nối tiếp cùng file log. Best-effort: gửi lỗi không đổi
+    // hành vi neo màn hình ngay dưới đây.
+    if let Some(ctx) = NOTIFY_CTX.lock().ok().and_then(|g| g.clone()) {
+        let log2 = Arc::new(Logger::new(ctx.log_path, None));
+        notify_engine_end(
+            &log2,
+            &ctx.relay_url,
+            &ctx.once_token,
+            &ctx.machine,
+            false,
+            &ui.phase_text(),
+        );
     }
     // LỖI: giữ nguyên trạng thái cuối trên CẢ màn hình lẫn console
     // và KHÔNG thoát — tiến trình neo lại tại đây nên qsu_start.cmd
@@ -234,12 +296,31 @@ fn run(ui: &ProgressUi) -> i32 {
             }
         })),
     ));
-    log.line("=== WinPEInstall bắt đầu ===");
+    log.line(&format!(
+        "=== WinPEInstall bắt đầu — Utility Rebuild v{} ===",
+        qsu_common::VERSION
+    ));
     log.line(&format!("Ổ Data: {} (serial stage ghi: {})", data_letter, cfg.data_volume_serial));
     log.line(&format!(
         "Image: {} index {} ({})",
         cfg.image_file, cfg.image_index, cfg.image_name
     ));
+    // Nạp ngữ cảnh thông báo kết thúc cho main() (v0.7.27): chỉ
+    // khi stage.json mang token dùng một lần (wizard đã xin từ
+    // relay lúc staging). Từ đây, bất kỳ lối ra lỗi nào của run()
+    // cũng được main() gửi tin LỖI qua relay trước khi neo màn
+    // hình; lối ra thành công tự gửi tin CÀI XONG ở cuối run().
+    if !cfg.notify_relay_url.is_empty() && !cfg.notify_once_token.is_empty() {
+        if let Ok(mut g) = NOTIFY_CTX.lock() {
+            *g = Some(NotifyCtx {
+                relay_url: cfg.notify_relay_url.clone(),
+                once_token: cfg.notify_once_token.clone(),
+                machine: cfg.computer_name.clone(),
+                log_path: log.path().clone(),
+            });
+        }
+        log.line("Thông báo trạng thái: ĐÃ BẬT qua relay thông báo (token dùng một lần trong stage.json).");
+    }
 
     let drives = sys::list_fixed_drives();
     // Đối chiếu serial ổ Data
@@ -253,6 +334,16 @@ fn run(ui: &ProgressUi) -> i32 {
             return 3;
         }
     }
+
+    // Check before any preserve, wipeDisk or rebuild operation.
+    log.line(&format!("Trước thao tác ổ đĩa: {}", sys::audit_token_privileges()));
+    let dism_route = match sys::plan_dism_route(&log) {
+        Ok(r) => r,
+        Err(e) => {
+            log.line(&format!("LỖI: Chưa format hoặc chia lại đĩa trong lần chạy này. {}", e));
+            return 8;
+        }
+    };
 
     // --- Chế độ phân vùng: preserve (mặc định) / wipeDisk (§6b) /
     // rebuild (v0.7.13) ---
@@ -449,6 +540,9 @@ fn run(ui: &ProgressUi) -> i32 {
     }
     let os_root = format!("{}:\\", os_letter);
     log.line(&format!("Ổ OS đích: {}", os_letter));
+    // (v0.7.49) Ghi RAM ngay đầu ca — DISM chết vì thiếu bộ nhớ
+    // (Error 14) thì log phải cho thấy ngay dung lượng RAM.
+    sys::log_memory(&log);
     ui.set_detail(&format!(
         "Đích cài: ổ {}: — ảnh {} ({})",
         os_letter, cfg.image_file, cfg.image_name
@@ -461,6 +555,16 @@ fn run(ui: &ProgressUi) -> i32 {
         return 6;
     }
 
+    // (v0.7.61) Tiền kiểm layout boot TRƯỚC format/DISM cho
+    // preserve: thiếu ESP/System không tạo được thì dừng sớm.
+    if !wipe_mode && !rebuild_mode {
+        ui.set_phase("Kiểm tra layout phân vùng boot", 7);
+        if let Err(e) = disk::preflight_boot_layout(&log, os_letter, uefi, true) {
+            log.line(&format!("LỖI layout boot: Chưa format hay bung ảnh. {}", e));
+            return 14;
+        }
+    }
+
     // --- Format phân vùng OS (wipeDisk/rebuild đã format khi chia lại) ---
     if wipe_mode || rebuild_mode {
         log.line("Chế độ chia lại phân vùng: phân vùng Windows đã được format trong script diskpart — bỏ qua bước format riêng.");
@@ -470,6 +574,16 @@ fn run(ui: &ProgressUi) -> i32 {
         if !format_os_partition(&log, os_letter) {
             log.line("LỖI: format thất bại. Dừng.");
             return 7;
+        }
+    }
+
+    // (v0.7.61) Tạo phân vùng boot còn thiếu sau format,
+    // trước DISM — như Windows Setup, không đụng data.
+    if !wipe_mode && !rebuild_mode {
+        ui.set_phase("Chuẩn bị phân vùng boot (EFI/System)", 9);
+        if let Err(e) = disk::ensure_boot_partition(&log, os_letter, uefi) {
+            log.line(&format!("LỖI tạo phân vùng boot: Chưa bung ảnh. {}", e));
+            return 14;
         }
     }
 
@@ -493,6 +607,24 @@ fn run(ui: &ProgressUi) -> i32 {
         swm_arg = format!("/SWMFile:{}", swm_path.to_string_lossy());
         args.push(&swm_arg);
     }
+    // (v0.7.49) Như module WinPE: kiểm tra/bật privilege DISM cần
+    // (engine chạy SYSTEM nên thường đã đủ — vẫn ghi log để đối
+    // chiếu) và scratch DISM trên ổ OS thật thay vì ramdisk X:.
+    // Đường DISM đã chọn ở preflight trước format (v0.7.59).
+    let scratch = disk::prepare_scratch_dir(&log, os_letter);
+    let scratch_arg;
+    if let Some(d) = &scratch {
+        scratch_arg = format!("/ScratchDir:{}", d);
+        args.push(&scratch_arg);
+    }
+    // (v0.7.67) Như module WinPE: log DISM bền cạnh log QSU +
+    // đo thời gian/tốc độ bung ảnh.
+    let dism_log = log.path().with_file_name("dism-apply.log");
+    let dism_log_arg = format!("/LogPath:{}", dism_log.display());
+    args.push(&dism_log_arg);
+    let image_bytes = std::fs::metadata(&image_path).map(|m| m.len()).unwrap_or(0);
+    log.line(&format!("[DISM] Ảnh {} ({:.2} GB), log DISM: {}", image_path.display(), image_bytes as f64 / 1e9, dism_log.display()));
+    let apply_t0 = std::time::Instant::now();
     log.line(&format!("$ {} {}", dism, args.join(" ")));
     ui.set_phase(
         &format!("Đang bung ảnh: {}", cfg.image_name),
@@ -505,7 +637,7 @@ fn run(ui: &ProgressUi) -> i32 {
     // DISM vì thanh tiến độ của nó kết thúc bằng \r chứ không phải
     // \n; bộ đọc theo dòng cũ giữ mọi phần trăm trong buffer tới
     // khi DISM xong mới nhả (v0.7.18).
-    let apply_res = cmd::run_streaming_progress(&dism, &args, |seg| {
+    let apply_res = sys::run_dism(&log, dism_route, &dism, &args, |seg| {
         let t = seg.trim();
         if t.is_empty() {
             return;
@@ -535,24 +667,46 @@ fn run(ui: &ProgressUi) -> i32 {
         }
     });
     match apply_res {
-        Ok(Some(0)) => log.line("Apply-Image hoàn tất."),
+        Ok(Some(0)) => log.line(&format!("Apply-Image hoàn tất sau {:.0}s ({:.1} MB/s theo dung lượng file ảnh).", apply_t0.elapsed().as_secs_f32(), if apply_t0.elapsed().as_secs_f32() > 0.0 { image_bytes as f64 / 1e6 / apply_t0.elapsed().as_secs_f32() as f64 } else { 0.0 })),
         other => {
-            log.line(&format!("LỖI: Apply-Image thất bại ({:?}), tiến độ cuối: {}", other, last_pct));
+            log.line(&format!("LỖI: Apply-Image thất bại. {} Tiến độ cuối: {}", sys::dism_apply_error(other), last_pct));
             return 8;
         }
+    }
+    if let Some(d) = &scratch {
+        let _ = std::fs::remove_dir_all(d);
     }
 
     // --- Inject driver offline (IRST/NVMe...) nếu staging có ---
     ui.set_phase("Đang cài driver", 78);
+    // Hồ sơ CORE (v0.7.22): bỏ qua CẢ HAI đường inject driver —
+    // ảnh rút gọn giữ đúng bộ driver có sẵn trong ảnh như đường
+    // cài tay WinNTSetup. Nghi vấn thực địa 2026-11-20: nạp trọn
+    // bộ driver của bản Windows đầy đủ (bản sao lưu pnputil) vào
+    // ảnh đã cắt gọt làm một service/driver boot-start chết ở lần
+    // boot đầu → CRITICAL_PROCESS_DIED (0xEF).
+    let core_profile = cfg.image_profile.eq_ignore_ascii_case("core");
+    // [Cơ chế] (v0.7.24): ghi rõ hồ sơ engine đang thực thi theo
+    // stage.json — log phải tự chứng minh ca chạy đi hồ sơ nào
+    // (hai ca test v0.7.21/v0.7.22 chạy nhầm STANDARD vì nút
+    // Core ở wizard chưa BẬT).
+    log.line(&format!("[Cơ chế] HỒ SƠ TRIỂN KHAI: stage.json imageProfile='{}' → {}.", cfg.image_profile, if core_profile { "CORE (ảnh rút gọn)" } else { "STANDARD (đầy đủ)" }));
+    if core_profile {
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.22): BỎ QUA inject driver offline (cả driver staging lẫn driver đã sao lưu) — giữ đúng bộ driver trong ảnh như đường cài WinNTSetup.");
+    }
     let drivers_dir = stage_dir.join("Drivers");
-    if drivers_dir.exists()
+    if !core_profile
+        && drivers_dir.exists()
         && std::fs::read_dir(&drivers_dir).map(|mut d| d.next().is_some()).unwrap_or(false)
     {
         let img_arg = format!("/Image:{}", os_root);
         let drv_arg = format!("/Driver:{}", drivers_dir.to_string_lossy());
         log.line("Đang inject driver offline...");
-        let _ = cmd::run_logged(&log, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"]);
-    } else {
+        let _ = sys::run_dism(&log, dism_route, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"], |seg| {
+            let t = seg.trim();
+            if !t.is_empty() { log.line(&format!("  | {}", t)); }
+        });
+    } else if !core_profile {
         log.line("Staging không có thư mục Drivers — bỏ qua inject driver.");
     }
 
@@ -566,7 +720,8 @@ fn run(ui: &ProgressUi) -> i32 {
     // tại, khác staging\Drivers, và không rỗng — tránh DISM /Recurse
     // quét nhầm cả ổ Data.
     let backup_rel = cfg.driver_backup_rel.trim();
-    let backup_safe = !backup_rel.is_empty()
+    let backup_safe = !core_profile
+        && !backup_rel.is_empty()
         && !backup_rel.contains("..")
         && !backup_rel.contains(':')
         && !backup_rel.starts_with('\\')
@@ -583,7 +738,10 @@ fn run(ui: &ProgressUi) -> i32 {
                 "Đang inject driver đã sao lưu từ {}...",
                 backup_dir.to_string_lossy()
             ));
-            let _ = cmd::run_logged(&log, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"]);
+            let _ = sys::run_dism(&log, dism_route, &dism, &[&img_arg, "/Add-Driver", &drv_arg, "/Recurse"], |seg| {
+            let t = seg.trim();
+            if !t.is_empty() { log.line(&format!("  | {}", t)); }
+        });
         } else {
             log.line("Không có thư mục driver đã sao lưu để inject — bỏ qua.");
         }
@@ -591,30 +749,138 @@ fn run(ui: &ProgressUi) -> i32 {
 
     // --- Unattend + agent hậu cài vào bản Windows mới ---
     ui.set_phase("Đang chuẩn bị cấu hình khởi động đầu tiên", 84);
+    // (v0.7.42) Tắt hẳn Windows Update trên bản Windows mới —
+    // ghi registry offline TRƯỚC lần boot đầu, cả hai hồ sơ.
+    qsu_common::wu::apply_windows_update_policy_offline(&log, &os_root, false);
     let panther = Path::new(&os_root).join("Windows").join("Panther");
     if let Err(e) = std::fs::create_dir_all(&panther) {
         log.line(&format!("LỖI: Không tạo được thư mục Panther: {}", e));
         return 12;
     }
-    let unattend_src = stage_dir.join("autounattend.xml");
-    if unattend_src.exists() {
-        for name in ["autounattend.xml", "unattend.xml"] {
-            if let Err(e) = std::fs::copy(&unattend_src, panther.join(name)) {
-                log.line(&format!("LỖI: Không chép được cấu hình đăng nhập tự động: {}", e));
-                return 12;
+    if core_profile {
+        // Hồ sơ CORE (v0.7.23 → v0.7.26): chép autounattend
+        // CHỈ-pha-OOBE của wizard (nếu có trong staging) vào
+        // Panther để ca cài vẫn TỰ ĐỘNG qua màn hình thiết lập +
+        // tạo tài khoản + AutoLogon; ngoài ra giữ đúng công
+        // thức WinNTSetup — KHÔNG agent hậu cài, KHÔNG inject
+        // driver, KHÔNG chép WinRE. Staging của v0.7.22 (không
+        // có unattend) vẫn chạy được: khi đó cài thuần như
+        // WinNTSetup, vào OOBE gốc của ảnh.
+        let unattend_src = stage_dir.join("autounattend.xml");
+        if unattend_src.exists() {
+            for name in ["autounattend.xml", "unattend.xml"] {
+                if let Err(e) = std::fs::copy(&unattend_src, panther.join(name)) {
+                    log.line(&format!("LỖI: Không chép được autounattend.xml: {}", e));
+                    return 12;
+                }
             }
+            log.line("[Cơ chế] Hồ sơ CORE (v0.7.23): đã chép autounattend (chỉ pha oobeSystem) vào Windows\\Panther — ngoài unattend này: KHÔNG agent hậu cài, KHÔNG inject driver, KHÔNG chép WinRE (như WinNTSetup).");
+        } else {
+            log.line("[Cơ chế] Hồ sơ CORE (v0.7.23): staging không có autounattend.xml — cài thuần như WinNTSetup (OOBE gốc của ảnh).");
         }
+        // SetupComplete.cmd TỐI THIỂU (v0.7.26 — khôi phục cơ
+        // chế của v0.7.21 mà v0.7.22 đã bỏ): một lệnh net user
+        // dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" của
+        // tài khoản admin. Windows chạy file này bằng quyền
+        // SYSTEM ở cuối pha setup, TRƯỚC lần đăng nhập đầu —
+        // nên AutoLogon vào thẳng desktop. Ca thực địa
+        // v0.7.25 (2026-11-20) boot qua 0xEF nhưng dừng ở màn
+        // hình đổi mật khẩu; chẩn đoán cùng ngày đã chốt 0xEF
+        // do entry boot của bcdboot — SetupComplete vô tội.
+        // Ảnh đã có sẵn SetupComplete.cmd thì nối thêm dòng,
+        // không ghi đè.
+        let scripts = Path::new(&os_root).join("Windows").join("Setup").join("Scripts");
+        let sc_line = format!("net user {} /logonpasswordchg:no", cfg.admin_user);
+        let sc_res = std::fs::create_dir_all(&scripts).and_then(|_| {
+            let sc = scripts.join("SetupComplete.cmd");
+            if sc.exists() {
+                let mut cur = std::fs::read_to_string(&sc).unwrap_or_default();
+                if !cur.ends_with('\n') {
+                    cur.push_str("\r\n");
+                }
+                cur.push_str(&sc_line);
+                cur.push_str("\r\n");
+                std::fs::write(&sc, cur)
+            } else {
+                std::fs::write(&sc, format!("@echo off\r\n{}\r\n", sc_line))
+            }
+        });
+        if let Err(e) = sc_res {
+            log.line(&format!("LỖI: Không ghi được SetupComplete.cmd: {}", e));
+            return 12;
+        }
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu (net user <tên> /logonpasswordchg:no) vào Windows\\Setup\\Scripts để dọn cờ 'phải đổi mật khẩu ở lần đăng nhập đầu' trước khi AutoLogon chạy — khôi phục cơ chế v0.7.21 (đã minh oan: 0xEF là do entry boot của bcdboot, không phải SetupComplete).");
+        // v0.7.32: hồ sơ CORE nay cũng chuẩn bị tự cài ứng dụng cơ
+        // bản như STANDARD — trước đây CORE bỏ qua hẳn bước này nên
+        // máy cài xong không có Chrome/7-Zip/UltraViewer (thực địa
+        // 2026-12-02, ca T1 + ca bản 31). Chỉ ghi thêm file vào
+        // ProgramData\QSU + cấu hình thông báo; lệnh chạy nằm ở
+        // FirstLogonCommands của unattend CORE (wizard v0.7.32).
+        // Giữ nguyên quy tắc an toàn của CORE: không inject driver
+        // offline, không chép WinRE.
         if let Err(e) = qsu_common::post_install::write_to_windows(Path::new(&os_root)) {
             log.line(&format!("LỖI: Không chuẩn bị được tự cài ứng dụng: {}", e));
             return 12;
         }
-        log.line("Đã chuẩn bị tự cài UltraViewer, Chrome và 7-Zip sau đăng nhập.");
         let notify_dir = Path::new(&os_root).join("ProgramData").join("QSU");
         if let Err(e) = qsu_common::post_install::copy_telegram_config(&stage_dir, &notify_dir) {
             log.line(&format!("LỖI: Không chép được cấu hình Telegram: {}", e));
             return 12;
         }
-        log.line("Đã copy autounattend.xml vào Windows\\Panther.");
+        if let Err(e) = qsu_common::post_install::write_relay_notify_config(
+            &notify_dir,
+            &cfg.notify_relay_url,
+            &cfg.notify_once_token,
+        ) {
+            log.line(&format!("CẢNH BÁO: Không ghi được cấu hình Relay hậu cài: {}", e));
+        }
+        log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản sau đăng nhập (hồ sơ CORE, v0.7.32).");
+    } else {
+        let unattend_src = stage_dir.join("autounattend.xml");
+        if unattend_src.exists() {
+            for name in ["autounattend.xml", "unattend.xml"] {
+                if let Err(e) = std::fs::copy(&unattend_src, panther.join(name)) {
+                    log.line(&format!("LỖI: Không chép được cấu hình đăng nhập tự động: {}", e));
+                    return 12;
+                }
+            }
+            if let Err(e) = qsu_common::post_install::write_to_windows(Path::new(&os_root)) {
+                log.line(&format!("LỖI: Không chuẩn bị được tự cài ứng dụng: {}", e));
+                return 12;
+            }
+            log.line("Đã chuẩn bị tự cài các ứng dụng cơ bản sau đăng nhập.");
+            let notify_dir = Path::new(&os_root).join("ProgramData").join("QSU");
+            if let Err(e) = qsu_common::post_install::copy_telegram_config(&stage_dir, &notify_dir) {
+                log.line(&format!("LỖI: Không chép được cấu hình Telegram: {}", e));
+                return 12;
+            }
+            if let Err(e) = qsu_common::post_install::write_relay_notify_config(
+                &notify_dir,
+                &cfg.notify_relay_url,
+                &cfg.notify_once_token,
+            ) {
+                log.line(&format!("CẢNH BÁO: Không ghi được cấu hình Relay hậu cài: {}", e));
+            }
+            log.line("Đã copy autounattend.xml vào Windows\\Panther.");
+        } else {
+            log.line("CẢNH BÁO: staging không có autounattend.xml — bỏ qua chuẩn bị tự cài ứng dụng.");
+        }
+    }
+    // --- Khôi phục mạng Wi-Fi cũ (v0.7.29 — áp dụng cho cả CORE và STANDARD) ---
+    let staged_wifi = qsu_common::wifi::stage_to_offline_windows(&log, &stage_dir, Path::new(&os_root));
+    if staged_wifi > 0 {
+        let wifi_cmd = qsu_common::wifi::setup_complete_wifi_commands(core_profile);
+        if let Err(e) = qsu_common::wifi::append_setup_complete_lines(Path::new(&os_root), &[wifi_cmd]) {
+            log.line(&format!(
+                "CẢNH BÁO: Không gắn được lệnh khôi phục Wi-Fi vào SetupComplete.cmd: {}",
+                e
+            ));
+        } else {
+            log.line(&format!(
+                "[Cơ chế] Ghi nhớ mạng cũ (v0.7.29): đã gắn lệnh tự động nạp {} hồ sơ Wi-Fi + tự xoá file XML vào Windows\\Setup\\Scripts\\SetupComplete.cmd.",
+                staged_wifi
+            ));
+        }
     }
     let qsu_dir = Path::new(&os_root).join("ProgramData").join("QSU");
     let _ = std::fs::create_dir_all(&qsu_dir);
@@ -633,23 +899,113 @@ fn run(ui: &ProgressUi) -> i32 {
             Err(e) => log.line(&format!("CẢNH BÁO: copy thư mục custom thất bại: {}", e)),
         }
     }
+    // --- Đường vào sau cài (v0.7.30 — áp dụng cho cả CORE và STANDARD) ---
+    // Wizard bật cờ trong stage.json; auth key Tailscale (nếu có) nằm ở
+    // file riêng reentry.key trong staging — đọc TẠI ĐÂY, nhúng duy nhất
+    // vào Reentry.cmd của Windows mới rồi XOÁ file staging (ghi đè rỗng
+    // trước khi xoá). Key KHÔNG bao giờ vào log/báo cáo/stage.json; mọi
+    // lỗi ở bước này chỉ cảnh báo, không làm hỏng ca cài.
+    let reentry_key_path = stage_dir.join(qsu_common::reentry::KEY_FILE_NAME);
+    if cfg.reentry_enabled {
+        let mut ts_key: Option<String> = None;
+        if cfg.reentry_tailscale {
+            match std::fs::read_to_string(&reentry_key_path) {
+                Ok(raw) => {
+                    let k = raw.trim().to_string();
+                    if qsu_common::reentry::valid_auth_key(&k) {
+                        ts_key = Some(k);
+                    } else {
+                        log.line("[Cơ chế] CẢNH BÁO (v0.7.30): auth key Tailscale trong staging không hợp lệ (rỗng hoặc chứa ký tự lạ) — bỏ qua bước Tailscale, vẫn tiếp tục cài.");
+                    }
+                }
+                Err(_) => {
+                    log.line("[Cơ chế] CẢNH BÁO (v0.7.30): stage.json báo có auth key nhưng không đọc được file reentry.key trong staging — bỏ qua bước Tailscale, vẫn tiếp tục cài.");
+                }
+            }
+        }
+        if reentry_key_path.exists() {
+            let _ = std::fs::write(&reentry_key_path, b"");
+            let _ = std::fs::remove_file(&reentry_key_path);
+        }
+        let script = qsu_common::reentry::build_script(
+            cfg.reentry_rdp,
+            ts_key.as_deref(),
+            &cfg.computer_name,
+            &cfg.logs_folder,
+        );
+        match qsu_common::reentry::write_script_to_windows(&log, Path::new(&os_root), &script) {
+            Ok(_) => {
+                let call_line = format!(
+                    "call \"%ProgramData%\\QSU\\{}\"",
+                    qsu_common::reentry::SCRIPT_FILE_NAME
+                );
+                match qsu_common::wifi::append_setup_complete_lines(
+                    Path::new(&os_root),
+                    &[call_line],
+                ) {
+                    Ok(()) => log.line(&format!(
+                        "[Cơ chế] Đường vào sau cài (v0.7.30): Reentry.cmd sẽ chạy ở cuối setup — RDP: {}; Tailscale: {}. Script tự xoá sau khi chạy; trạng thái ghi vào {} trên ổ Data.",
+                        if cfg.reentry_rdp { "bật" } else { "bỏ qua" },
+                        if ts_key.is_some() {
+                            "join bằng auth key"
+                        } else {
+                            "bỏ qua"
+                        },
+                        qsu_common::reentry::REPORT_FILE_NAME
+                    )),
+                    Err(e) => log.line(&format!(
+                        "[Cơ chế] CẢNH BÁO (v0.7.30): nối Reentry.cmd vào SetupComplete.cmd lỗi: {} — Windows mới sẽ không tự bật RDP/Tailscale; cài đặt vẫn tiếp tục.",
+                        e
+                    )),
+                }
+                // Lính canh tự chữa (v0.7.33): chỉ khi có auth
+                // key. Lỗi ở bước này chỉ cảnh báo — ca cài
+                // không hỏng, máy vẫn join ở cuối setup.
+                if let Some(k) = ts_key.as_deref() {
+                    if let Err(e) = qsu_common::reentry::write_guard_to_windows(
+                        &log,
+                        Path::new(&os_root),
+                        k,
+                        &cfg.computer_name,
+                    ) {
+                        log.line(&format!(
+                            "[Cơ chế] CẢNH BÁO (v0.7.33): ghi lính canh Tailscale lỗi: {} — máy vẫn join tailnet ở cuối setup nhưng sẽ không tự hồi nếu Tailscale rớt; cài đặt vẫn tiếp tục.",
+                            e
+                        ));
+                    }
+                }
+            }
+            Err(e) => log.line(&format!(
+                "[Cơ chế] CẢNH BÁO (v0.7.30): ghi Reentry.cmd vào Windows mới lỗi: {} — bỏ qua đường vào sau cài; cài đặt vẫn tiếp tục.",
+                e
+            )),
+        }
+    } else if reentry_key_path.exists() {
+        // Phòng thủ: cơ chế đang tắt mà vẫn còn file key sót trong
+        // staging -> xoá ngay, không để key nằm lại trên đĩa.
+        let _ = std::fs::write(&reentry_key_path, b"");
+        let _ = std::fs::remove_file(&reentry_key_path);
+        log.line("[Cơ chế] Đường vào sau cài (v0.7.30) đang TẮT — đã xoá file auth key sót trong staging.");
+    }
     // Agent hậu cài là TUỲ CHỌN: bản rebuild không kèm agent (xem
     // rust/post_install/README.md). Chỉ khi người dùng tự đặt
     // PostInstall.exe vào staging mới copy + đăng ký RunOnce; không có
     // thì bỏ qua lặng lẽ.
     let post_src = stage_dir.join("PostInstall.exe");
     let post_dst = qsu_dir.join("PostInstall.exe");
-    if post_src.exists() {
+    if core_profile && post_src.exists() {
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.22): bỏ qua PostInstall.exe trong staging — hồ sơ CORE không đăng ký agent hậu cài.");
+    } else if post_src.exists() {
         let _ = std::fs::copy(&post_src, &post_dst);
         log.line("Đã copy PostInstall.exe vào ProgramData\\QSU.");
         // Đăng ký RunOnce trong SOFTWARE hive offline của bản Windows mới
         let hive = Path::new(&os_root).join("Windows").join("System32").join("config").join("SOFTWARE");
         let hive_s = hive.to_string_lossy().into_owned();
-        if cmd::run_logged(&log, "reg", &["load", "HKLM\\QSU_OFFLINE", &hive_s])
+        if sys::run_privileged_logged(&log, "reg", &["load", "HKLM\\QSU_OFFLINE", &hive_s])
             .map(|o| o.code == Some(0))
             .unwrap_or(false)
         {
-            let _ = cmd::run_logged(
+            let _ = sys::run_privileged_logged(
                 &log,
                 "reg",
                 &[
@@ -666,7 +1022,7 @@ fn run(ui: &ProgressUi) -> i32 {
             );
             let runonce_key =
                 "HKLM\\QSU_OFFLINE\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
-            let _ = cmd::run_logged(
+            let _ = sys::run_privileged_logged(
                 &log,
                 "reg",
                 &[
@@ -681,7 +1037,7 @@ fn run(ui: &ProgressUi) -> i32 {
                     "/f",
                 ],
             );
-            let _ = cmd::run_logged(&log, "reg", &["unload", "HKLM\\QSU_OFFLINE"]);
+            let _ = sys::run_privileged_logged(&log, "reg", &["unload", "HKLM\\QSU_OFFLINE"]);
             log.line("Đã đăng ký RunOnce cho PostInstall.");
         } else {
             log.line("CẢNH BÁO: không load được SOFTWARE hive offline — PostInstall sẽ không tự chạy ở first logon.");
@@ -692,14 +1048,20 @@ fn run(ui: &ProgressUi) -> i32 {
 
     // --- WinRE vào phân vùng Recovery mới (wipeDisk §6b / rebuild) ---
     if wipe_mode || rebuild_mode {
-        match layout_recovery_letter {
-            Some(r) => {
-                ui.set_phase("Đang chép WinRE", 88);
-                disk::copy_winre(&log, os_letter, r);
+        if core_profile {
+            // Hồ sơ CORE (v0.7.22): không chép WinRE — phân vùng
+            // Recovery để trống như layout cài tay WinNTSetup.
+            log.line("[Cơ chế] Hồ sơ CORE (v0.7.22): bỏ qua chép WinRE vào phân vùng Recovery — để trống như layout cài tay WinNTSetup.");
+        } else {
+            match layout_recovery_letter {
+                Some(r) => {
+                    ui.set_phase("Đang chép WinRE", 88);
+                    disk::copy_winre(&log, os_letter, r);
+                }
+                None => log.line(
+                    "CẢNH BÁO: chế độ chia lại phân vùng nhưng phân vùng Recovery không có ký tự ổ — bỏ qua bước WinRE.",
+                ),
             }
-            None => log.line(
-                "CẢNH BÁO: chế độ chia lại phân vùng nhưng phân vùng Recovery không có ký tự ổ — bỏ qua bước WinRE.",
-            ),
         }
     }
 
@@ -720,9 +1082,12 @@ fn run(ui: &ProgressUi) -> i32 {
         // ở thực địa v0.7.18.)
         let s_arg = format!("{}:", bl);
         let fw = if uefi { "UEFI" } else { "BIOS" };
-        cmd::run_logged(&log, &bcdboot_s, &[&win_arg, "/s", &s_arg, "/f", fw])
-            .map(|o| o.code == Some(0))
-            .unwrap_or(false)
+        let _ = (&bcdboot_s, &win_arg, &s_arg, fw);
+        // (v0.7.64) Cùng 3 đường chốt boot không treo.
+        match disk::finalize_boot_on_letter(&log, os_letter, bl, uefi) {
+            Ok(route) => { log.line(&format!("Chốt boot wipe/rebuild xong bằng đường {}.", route)); true }
+            Err(e) => { log.line(&format!("LỖI chốt boot wipe/rebuild: {}", e)); false }
+        }
     } else {
         // preserve (v0.7.19): chốt boot bằng helper DÙNG CHUNG
         // disk::finalize_boot — tìm phân vùng boot TRÊN CÙNG ĐĨA
@@ -732,7 +1097,7 @@ fn run(ui: &ProgressUi) -> i32 {
         // bcdboot + kiểm chứng file boot thật. Thay hẳn
         // find_efi_letter() cũ (quét thư mục \EFI theo ký tự ổ +
         // mountvol /s — rủi ro R1, xem chú thích ở disk.rs).
-        match disk::finalize_boot(&log, os_letter, uefi) {
+        match disk::finalize_boot_ex(&log, os_letter, uefi, !core_profile) {
             Ok(f) => {
                 log.line(&format!(
                     "Chốt boot preserve xong: phân vùng boot = {}: (đĩa {}, phân vùng #{}{}).",
@@ -756,6 +1121,17 @@ fn run(ui: &ProgressUi) -> i32 {
 
     ui.set_phase("Hoàn tất — sắp khởi động lại", 100);
     ui.mark_complete();
+    // Tin CÀI XONG (v0.7.27): gửi NGAY TRƯỚC lệnh reboot — sau
+    // khi reboot bắt đầu thì không gửi kịp nữa. Best-effort:
+    // gửi lỗi không đổi kết quả ca cài, không chặn reboot.
+    notify_engine_end(
+        &log,
+        &cfg.notify_relay_url,
+        &cfg.notify_once_token,
+        &cfg.computer_name,
+        true,
+        "",
+    );
     log.line("=== WinPEInstall hoàn tất — reboot vào Windows mới ===");
     if cmd::run_capture("wpeutil", &["reboot"]).is_err() {
         // Dự phòng chỉ khi wpeutil không chạy được

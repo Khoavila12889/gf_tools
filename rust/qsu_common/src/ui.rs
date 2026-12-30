@@ -187,3 +187,118 @@ pub fn confirm_box(title: &str, content: &str) -> bool {
     };
     nwg::message(&p) == nwg::MessageChoice::Yes
 }
+
+
+// Module khai báo cửa sổ chính sau khi dựng xong giao diện.
+// Chạy trực tiếp vẫn dùng vòng lặp NWG chuẩn.
+pub const HOSTED: &str = "QSU_HOSTED_UI";
+pub const READY: &str = "UtilityRebuild.ModuleReady.1";
+
+pub fn module_flags() -> nwg::WindowFlags {
+    let flags = nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX;
+    if std::env::var_os(HOSTED).is_some() {
+        flags
+    } else {
+        flags | nwg::WindowFlags::VISIBLE
+    }
+}
+
+pub fn dispatch_module(window: &nwg::Window, busy: impl Fn() -> bool + 'static, close: Option<&nwg::Button>) {
+    use winapi::um::winuser::*;
+    if std::env::var_os(HOSTED).is_none() {
+        return nwg::dispatch_thread_events();
+    }
+    std::env::remove_var(HOSTED);
+    let hwnd = window.handle.hwnd().unwrap();
+    let close = close.and_then(|b| b.handle.hwnd());
+    let key: Vec<u16> = READY.encode_utf16().chain(Some(0)).collect();
+    const TIMEOUT: usize = 0x75022;
+    const STATUS: usize = 0x75023;
+    let status_key = key.clone();
+    let hook = nwg::bind_raw_event_handler(&window.handle, 0x75021, move |h,msg,w,_| unsafe {
+        match msg {
+            WM_TIMER if w == STATUS => {
+                let value = if busy() { 2usize } else { 1usize };
+                if GetPropW(h, status_key.as_ptr()) as usize != value {
+                    SetPropW(h, status_key.as_ptr(), value as _);
+                }
+                Some(0)
+            }
+            WM_TIMER if w == TIMEOUT => {
+                KillTimer(h,TIMEOUT);
+                // Dự phòng khi launcher không ghép được cửa sổ.
+                if GetParent(h).is_null() { ShowWindow(h,SW_SHOW); }
+                Some(0)
+            },
+            WM_CLOSE => {
+                if IsWindowEnabled(h) != 0 {
+                    if busy() {
+                        info_box("Đang xử lý", "Hãy chờ công cụ hoàn tất trước khi quay lại.");
+                    } else if let Some(button) = close {
+                        // Dùng nút Đóng của WinPE để dọn ISO đã mount.
+                        PostMessageW(button,BM_CLICK,0,0);
+                    } else {
+                        nwg::stop_thread_dispatch();
+                    }
+                }
+                Some(0)
+            }
+            _ => None
+        }
+    }).expect("module navigation");
+    unsafe {
+        SetTimer(hwnd, STATUS, 250, None);
+        if SetPropW(hwnd,key.as_ptr(),1usize as _) == 0 || SetTimer(hwnd,TIMEOUT,5000,None)==0 {
+            ShowWindow(hwnd,SW_SHOW);
+        }
+    }
+    nwg::dispatch_thread_events();
+    unsafe { KillTimer(hwnd,STATUS); KillTimer(hwnd,TIMEOUT); RemovePropW(hwnd,key.as_ptr()); }
+    let _ = nwg::unbind_raw_event_handler(&hook);
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard văn bản (v0.7.60): Copy/Dán serial xác nhận ổ đích —
+// anh chốt không bắt gõ tay nhiều ký tự serial. CF_UNICODETEXT
+// qua Win32 thuần, không thêm dependency. Dán sai serial vẫn bị
+// chốt so khớp ở module chặn như gõ tay.
+// ---------------------------------------------------------------------------
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use winapi::um::winuser::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, CF_UNICODETEXT};
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if mem.is_null() { CloseClipboard(); return false; }
+        let dst = GlobalLock(mem) as *mut u16;
+        if dst.is_null() { CloseClipboard(); return false; }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(mem);
+        // SetClipboardData thành công thì hệ thống sở hữu khối nhớ.
+        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+pub fn paste_text_from_clipboard() -> Option<String> {
+    use winapi::um::winbase::{GlobalLock, GlobalUnlock};
+    use winapi::um::winuser::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, CF_UNICODETEXT};
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 { return None; }
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        let mem = GetClipboardData(CF_UNICODETEXT);
+        if mem.is_null() { CloseClipboard(); return None; }
+        let src = GlobalLock(mem) as *const u16;
+        if src.is_null() { CloseClipboard(); return None; }
+        let mut len = 0usize;
+        while *src.add(len) != 0 && len < 4096 { len += 1; }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(src, len));
+        GlobalUnlock(mem);
+        CloseClipboard();
+        let text = text.trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}

@@ -173,6 +173,18 @@ struct EditionInfo {
     size_bytes: u64,
 }
 
+/// Kết quả một thao tác mạng của tab "Thông báo" (v0.7.27) —
+/// luồng nền ghi vào `Shared::notify_done`, `refresh` đọc ra để
+/// nhả khoá nút và hiện kết quả. Không ghi vé phiên QR vào log.
+enum NotifyDone {
+    /// Lấy Chat ID thủ công và tên người gửi hoặc nhóm.
+    ChatId(Result<(String, String), String>),
+    /// "Gửi thử ...": kèm tên kênh để hiện đúng dòng trạng thái
+    Test(&'static str, Result<(), String>),
+    QrCreated(Result<qsu_common::notify::PairSession, String>),
+    QrApproved(Result<&'static str, String>),
+}
+
 // ---------------------------------------------------------------------------
 // Trạng thái dùng chung luồng nền -> giao diện (qua NWG Notice)
 // ---------------------------------------------------------------------------
@@ -188,6 +200,7 @@ struct Shared {
     exec_progress: Option<(u32, String)>,
     exec_msg: Option<String>,
     exec_done: Option<Result<String, String>>,
+    notify_done: Option<NotifyDone>,
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
@@ -689,6 +702,84 @@ fn spawn_catalogue_fetch(shared: SharedRef, sender: nwg::NoticeSender, url: Stri
             Ok(out)
         })();
         shared.lock().unwrap().catalogue = Some(result);
+        sender.notice();
+    });
+}
+
+/// Luồng nền "Lấy Chat ID" của tab "Thông báo" (v0.7.27): bọc
+/// `catch_unwind` và LUÔN ghi kết quả vào `Shared::notify_done`
+/// (kể cả khi panic) để `refresh` nhả khoá bốn nút của tab ở mọi
+/// lối ra — xem `NotifyDone`.
+fn spawn_notify_fetch_chat_id(
+    shared: SharedRef,
+    sender: nwg::NoticeSender,
+    token: String,
+) {
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qsu_common::notify::telegram_fetch_chat_id(&token)
+        }));
+        let result = match result {
+            Ok(r) => r,
+            Err(p) => Err(format!("lỗi nội bộ: {}", panic_payload_text(&*p))),
+        };
+        lock_shared(&shared).notify_done = Some(NotifyDone::ChatId(result));
+        sender.notice();
+    });
+}
+
+fn qr_worker(app: &Rc<App>, job: impl FnOnce() -> NotifyDone + Send + 'static) {
+    let shared = app.shared.clone();
+    let sender = app.notice.sender();
+    set_notify_busy(app, true);
+    std::thread::spawn(move || {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            .unwrap_or_else(|_| NotifyDone::QrApproved(Err("Lỗi xử lý phiên QR.".into())));
+        lock_shared(&shared).notify_done = Some(done);
+        sender.notice();
+    });
+}
+
+/// Luồng nền "Gửi thử Telegram" (v0.7.27) — cùng kỷ luật khoá
+/// nút như `spawn_notify_fetch_chat_id`.
+fn spawn_notify_test_telegram(
+    shared: SharedRef,
+    sender: nwg::NoticeSender,
+    token: String,
+    chat_id: String,
+) {
+    std::thread::spawn(move || {
+        let text = qsu_common::notify::text_test(&sys::computer_name());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qsu_common::notify::telegram_send(&token, &chat_id, &text)
+        }));
+        let result = match result {
+            Ok(r) => r,
+            Err(p) => Err(format!("lỗi nội bộ: {}", panic_payload_text(&*p))),
+        };
+        lock_shared(&shared).notify_done = Some(NotifyDone::Test("Telegram", result));
+        sender.notice();
+    });
+}
+
+/// Luồng nền "Gửi thử Zalo" qua relay (v0.7.27) — cùng kỷ luật
+/// khoá nút như `spawn_notify_fetch_chat_id`.
+fn spawn_notify_test_zalo(
+    shared: SharedRef,
+    sender: nwg::NoticeSender,
+    url: String,
+    secret: String,
+) {
+    std::thread::spawn(move || {
+        let text = qsu_common::notify::text_test(&sys::computer_name());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qsu_common::notify::relay_send(&url, &secret, &text)
+        }));
+        let result = match result {
+            Ok(r) => r,
+            Err(p) => Err(format!("lỗi nội bộ: {}", panic_payload_text(&*p))),
+        };
+        lock_shared(&shared).notify_done = Some(NotifyDone::Test("Zalo", result));
         sender.notice();
     });
 }
@@ -1607,7 +1698,81 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_password: &str) -> String {
+/// Ghi trạng thái nút hồ sơ CORE vào settings.json cạnh wizard
+/// (khoá `defaultCoreProfile`) để lần mở sau wizard nhớ lựa
+/// chọn (v0.7.24). Sửa file dạng văn bản tại đúng vị trí khoá —
+/// giữ nguyên mọi khoá và định dạng còn lại; chưa có khoá thì
+/// chèn ngay sau dấu `{` đầu tiên; chưa có file thì tạo file
+/// tối thiểu. Lỗi ghi thì bỏ qua: trạng thái vẫn áp dụng cho
+/// phiên hiện tại, chỉ không được nhớ sang lần mở sau.
+fn persist_core_default(exe_dir: &Path, on: bool) {
+    let path = exe_dir.join("settings.json");
+    let val = if on { "true" } else { "false" };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new_text = match text.find("\"defaultCoreProfile\"") {
+        Some(kp) => {
+            let after = &text[kp..];
+            let tok = match (after.find("true"), after.find("false")) {
+                (Some(t), Some(f)) => {
+                    if t < f {
+                        Some(("true", t))
+                    } else {
+                        Some(("false", f))
+                    }
+                }
+                (Some(t), None) => Some(("true", t)),
+                (None, Some(f)) => Some(("false", f)),
+                (None, None) => None,
+            };
+            match tok {
+                Some((t, off)) => {
+                    let start = kp + off;
+                    format!("{}{}{}", &text[..start], val, &text[start + t.len()..])
+                }
+                None => text.clone(),
+            }
+        }
+        None => match text.find('{') {
+            Some(bp) => format!(
+                "{}{{ \"defaultCoreProfile\": {},{}",
+                &text[..bp],
+                val,
+                &text[bp + 1..]
+            ),
+            None => format!("{{\n  \"defaultCoreProfile\": {}\n}}\n", val),
+        },
+    };
+    let _ = std::fs::write(&path, new_text);
+}
+
+// Hồ sơ CORE (tham số `core_profile`): cho ảnh Windows rút gọn
+// kiểu Tiny11 Core — các ảnh này thiếu nhiều component mà một
+// unattend đầy đủ chạm tới, và thực địa cho thấy chúng boot
+// vòng lỗi 0xEF khi cài bằng pipeline chuẩn nhưng lên ngon khi
+// cài tay tối thiểu kiểu WinNTSetup. Diễn tiến hồ sơ CORE:
+// v0.7.21 rút gọn unattend (bỏ FirstLogonCommands, dọn cờ mật
+// khẩu bằng SetupComplete.cmd) — vẫn 0xEF. v0.7.22 bỏ hẳn
+// unattend/driver/WinRE/agent — boot QUA được 0xEF (thực địa
+// 2026-11-20) nhưng phải ngồi bấm OOBE và nhập tên thủ công.
+// Từ v0.7.23, unattend của hồ sơ CORE CHỈ chứa pha oobeSystem
+// (pha specialize vắng hẳn): vẫn tự qua các màn hình thiết
+// lập, tự tạo LocalAccount và AutoLogon như hồ sơ standard —
+// tiêu chí của tool là cài TỰ ĐỘNG — trong khi mọi phần còn
+// lại giữ công thức WinNTSetup (không FirstLogonCommands,
+// không SetupComplete, không agent hậu cài; driver/WinRE do
+// engine/module bỏ qua ở tầng của chúng). Đánh đổi: không
+// đặt được tên máy và múi giờ (chỉ nằm ở pha specialize —
+// tên máy để Windows tự sinh, múi giờ theo mặc định của
+// ảnh); và không có lệnh dọn cờ "phải đổi mật khẩu ở lần
+// đăng nhập đầu" — nếu ảnh đặt cờ đó cho tài khoản tạo từ
+// unattend, lần đăng nhập đầu có thể dừng ở màn hình đổi
+// mật khẩu (để trống cả ba ô rồi Enter) như ca v0.7.18.
+// v0.7.26: engine/module khôi phục SetupComplete.cmd tối
+// thiểu của v0.7.21 để dọn cờ đó — chẩn đoán 2026-11-20 đã
+// minh oan SetupComplete (0xEF là do entry boot của bcdboot,
+// xem mục 17) — nên ca cài CORE từ v0.7.26 vào thẳng desktop,
+// không còn dừng ở màn hình đổi mật khẩu.
+fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_password: &str, core_profile: bool) -> String {
     let comp = xml_escape(computer_name);
     let user = xml_escape(admin_user);
     let pass = xml_escape(admin_password);
@@ -1651,10 +1816,39 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         </SynchronousCommand>"#,
         user = user
     );
-    format!(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<unattend xmlns="urn:schemas-microsoft-com:unattend">
-  <settings pass="specialize">
+    // v0.7.70 OOBE tối ưu: giữ mặc định tiếng Anh (anh đính
+    // chính), chỉ đặt múi giờ SE Asia ở first logon (CORE
+    // không có pha specialize nên TimeZone đặt ở đây).
+    let locale_command = |order: u32| format!(
+        "        <SynchronousCommand wcm:action=\"add\">\n          <Order>{order}</Order>\n          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"tzutil.exe /s 'SE Asia Standard Time'\"</CommandLine>\n          <Description>Múi giờ SE Asia, giữ mặc định tiếng Anh</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>"
+    );
+    // Khối <FirstLogonCommands> của hồ sơ standard: hai lệnh dọn
+    // cờ mật khẩu + lệnh hậu cài. Hồ sơ CORE: từ v0.7.32 khối này
+    // CHỈ chứa đúng lệnh hậu cài (Order 1) — hai lệnh dọn cờ mật
+    // khẩu của CORE vẫn do SetupComplete.cmd lo như v0.7.26.
+    // Trước v0.7.32 CORE không có lệnh hậu cài nên máy cài hồ sơ
+    // CORE không bao giờ tự cài ứng dụng (thực địa 2026-12-02).
+    let fl_block = if core_profile {
+        format!(
+            "      <FirstLogonCommands>\n{locale}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>2</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            locale = locale_command(1),
+        )
+    } else {
+        format!(
+            "      <FirstLogonCommands>\n{flc}\n{locale}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>4</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
+            flc = fl_commands,
+            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            locale = locale_command(3),
+        )
+    };
+    // Pha specialize của hồ sơ standard. Hồ sơ CORE: vắng hẳn —
+    // unattend CORE chỉ còn pha oobeSystem (xem ghi chú đầu hàm).
+    let spec_block = if core_profile {
+        String::new()
+    } else {
+        format!(
+            r#"  <settings pass="specialize">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
       <InputLocale>{input}</InputLocale>
       <SystemLocale>{locale}</SystemLocale>
@@ -1666,7 +1860,18 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
       <TimeZone>{tz}</TimeZone>
     </component>
   </settings>
-  <settings pass="oobeSystem">
+"#,
+            input = xml_escape(&st.input_locale),
+            locale = xml_escape(&st.locale),
+            ui = xml_escape(&st.ui_language),
+            tz = xml_escape(&st.timezone),
+            comp = comp,
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+{spec}  <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
       <InputLocale>{input}</InputLocale>
       <SystemLocale>{locale}</SystemLocale>
@@ -1679,6 +1884,7 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
@@ -1694,27 +1900,17 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
         <Username>{user}</Username>{autologon_pw}
         <LogonCount>1</LogonCount>
       </AutoLogon>
-      <FirstLogonCommands>
-{flc}
-        <SynchronousCommand wcm:action="add">
-          <Order>3</Order>
-          <CommandLine>{post_command}</CommandLine>
-          <Description>Tự cài UltraViewer, Chrome và 7-Zip sau khi vào Windows mới</Description>
-          <RequiresUserInput>false</RequiresUserInput>
-        </SynchronousCommand>
-      </FirstLogonCommands>
+{fl_block}
     </component>
   </settings>
 </unattend>
 "#,
+        spec = spec_block,
         input = xml_escape(&st.input_locale),
         locale = xml_escape(&st.locale),
         ui = xml_escape(&st.ui_language),
-        tz = xml_escape(&st.timezone),
-        comp = comp,
         user = user,
-        flc = fl_commands,
-        post_command = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+        fl_block = fl_block,
     )
 }
 
@@ -1767,6 +1963,8 @@ struct ExecPlan {
     admin_user: String,
     admin_password: String,
     apply_tweaks: bool,
+    /// Hồ sơ CORE (v0.7.21) — ghi vào stage.json `imageProfile`.
+    core_profile: bool,
     /// Chế độ phân vùng khi cài mới (chỉ có nghĩa khi mode_clean).
     part_mode: PartMode,
     /// Đĩa vật lý đích của wipeDisk/rebuild (số thứ tự + serial phần
@@ -1782,6 +1980,18 @@ struct ExecPlan {
     /// GIỮ NGUYÊN trên cùng đĩa (cho hộp xác nhận + log).
     rebuild_parts: Vec<RebuildPart>,
     rebuild_kept: String,
+    /// Token dùng một lần nhận qua quét QR Zalo Relay (nếu có, v0.7.29).
+    paired_once_token: String,
+    /// Đường vào sau cài (v0.7.30): chỉ có nghĩa khi mode_clean —
+    /// wizard đã tính sẵn RDP có được phép hay không (bản đích hỗ
+    /// trợ RDP host + tài khoản admin có mật khẩu).
+    reentry_enabled: bool,
+    reentry_rdp: bool,
+    /// Auth key Tailscale thô từ ô nhập (rỗng = bỏ qua Tailscale).
+    /// Chỉ sống trong RAM của tiến trình wizard và file staging
+    /// riêng `reentry.key` — TUYỆT ĐỐI không ghi vào stage.json,
+    /// log hay báo cáo (xem module `qsu_common::reentry`).
+    reentry_ts_key: String,
 }
 
 fn set_exec_progress(shared: &SharedRef, sender: &nwg::NoticeSender, pct: u32, label: &str) {
@@ -1915,10 +2125,20 @@ fn spawn_exec(
                 panic_payload_text(&*payload)
             );
             log.line(&format!("PANIC trong luồng cài đặt: {}", msg));
+            qr_failure(&settings, &plan, &log);
             lock_shared(&shared).exec_done = Some(Err(msg));
             sender.notice();
         }
     });
+}
+
+fn qr_failure(settings: &Settings, plan: &ExecPlan, log: &Logger) {
+    if settings.notify_enabled && !plan.paired_once_token.is_empty() {
+        let text = qsu_common::notify::text_error(&plan.computer_name, "Chuẩn bị cài đặt");
+        if qsu_common::notify::relay_send_once(&settings.zalo_relay_url, &plan.paired_once_token, &text).is_err() {
+            log.line("Không gửi được thông báo lỗi qua QR.");
+        }
+    }
 }
 
 /// Thân luồng cài đặt (chạy trên luồng nền do `spawn_exec` tạo, đã
@@ -1934,10 +2154,18 @@ fn exec_main(
     plan: &ExecPlan,
 ) {
         let fail = |msg: String| {
+            qr_failure(settings, plan, log);
             log.line(&format!("LỖI: {}", msg));
             lock_shared(shared).exec_done = Some(Err(msg));
             sender.notice();
         };
+        if settings.notify_enabled && !plan.paired_once_token.is_empty() {
+            let text = qsu_common::notify::text_start(&plan.computer_name, &plan.edition.name,
+                if plan.mode_clean { "Cài mới" } else { "Cài đè" });
+            if qsu_common::notify::relay_send_once(&settings.zalo_relay_url, &plan.paired_once_token, &text).is_err() {
+                log.line("Không gửi được thông báo bắt đầu qua QR. Kiểm tra kết nối và hạn phiên.");
+            }
+        }
         // Nhịp tim đầu tiên: báo tiến độ NGAY khi luồng bắt đầu —
         // người dùng thấy phản hồi trong vòng một nhịp notice đầu
         // tiên sau khi bấm Yes, trước mọi thao tác dài (sao lưu
@@ -2067,7 +2295,7 @@ fn exec_inplace(
     shared: &SharedRef,
     sender: &nwg::NoticeSender,
     log: &Arc<Logger>,
-    _settings: &Settings,
+    settings: &Settings,
     exe_dir: &Path,
     plan: &ExecPlan,
     _data_root: &Path,
@@ -2075,6 +2303,7 @@ fn exec_inplace(
     logs_dir: &Path,
 ) {
     let fail = |msg: String| {
+        qr_failure(settings, plan, log);
         log.line(&format!("LỖI: {}", msg));
         lock_shared(shared).exec_done = Some(Err(msg));
         sender.notice();
@@ -2151,18 +2380,208 @@ fn exec_inplace(
     tail_panther(&panther, shared, sender, log);
 }
 
+/// (v0.7.37) Xác định store BCD đích khi wizard chạy trong WinPE
+/// ngoại (boot từ USB kiểu Anhdv để cài nối tiếp / cài tại chỗ).
+/// `register_bcd` vốn chạy `bcdedit` trần — tức ghi vào store của
+/// HỆ ĐANG CHẠY; trên Windows thật của máy đích đó chính là store
+/// đúng (ESP của đĩa trong). Trong WinPE ngoại, store của hệ đang
+/// chạy thuộc chuỗi boot của USB: `bcdedit` trần thậm chí không mở
+/// được ("The system cannot find the file specified" — thực địa
+/// 2026-12-03, ca cài từ USB Anhdv), và dù mở được thì entry cũng
+/// rơi vào nhầm store, rút USB ra là mất đường vào WinPE đã stage.
+///
+/// Giá trị trả về:
+/// - Ok(None): KHÔNG ở trong WinPE → giữ nguyên hành vi cũ
+///   (bcdedit trần vào store hệ thống) — luồng cài từ xa đã kiểm
+///   chứng thực địa, không đổi một ly.
+/// - Ok(Some(path)): đường dẫn file BCD trên đĩa trong — mọi lệnh
+///   bcdedit của register_bcd phải kèm `/store <path>`.
+/// - Err(...): đang ở trong WinPE nhưng không xác định được store
+///   đích an toàn → chặn staging tại đây (register_bcd chạy ở
+///   bước 84%, trước mọi thao tác phá huỷ — engine trong WinPE
+///   mới là phía xoá đĩa).
+///
+/// Cách tìm store đích (UEFI): quét các ổ cố định (cùng đường liệt
+/// kê của tiền đề), bỏ qua ổ OS đang chạy (X: của WinPE) và ổ
+/// Data; ổ nào có `\Windows\System32\winload.efi` (hoặc
+/// winload.exe) thì coi là volume của một bản Windows thật. Lấy
+/// số đĩa vật lý chứa volume đó (IOCTL extents), tìm phân vùng
+/// EFI System trên CHÍNH đĩa đó trong liệt kê đĩa, thiếu ký tự ổ
+/// thì tự gán bằng `disk::ensure_boot_letter` (cùng cơ chế chốt
+/// boot của engine), và chỉ nhận khi file
+/// `<ESP>:\EFI\Microsoft\Boot\BCD` tồn tại thật. Đĩa đến từ đường
+/// liệt kê dự phòng (from_fallback) bị bỏ qua cho mục đích này:
+/// danh sách phân vùng của nó có thể thiếu đúng phân vùng EFI
+/// không ký tự ổ — thà chặn còn hơn ghi nhầm store.
+///
+/// Nhánh Legacy/MBR: không có ESP; store nằm ở `\Boot\BCD` trên
+/// phân vùng System (System Reserved) của cùng đĩa chứa Windows,
+/// không có thì trên chính volume Windows — cùng nguyên tắc
+/// "store của đĩa trong chứa Windows thật", chỉ khác vị trí file.
+fn winpe_bcd_store(log: &Arc<Logger>, plan: &ExecPlan) -> Result<Option<String>, String> {
+    if !sys::running_in_winpe() {
+        return Ok(None);
+    }
+    log.line("Wizard đang chạy trong WinPE (có khoá MiniNT) — đăng ký BCD phải kèm /store trỏ vào store của đĩa trong, không dùng store của hệ đang chạy (thuộc chuỗi boot USB).");
+    let disks = disk::list_physical_disks();
+    for d in sys::list_fixed_drives() {
+        let letter = d.letter;
+        if letter == plan.os_letter || letter == plan.data_letter {
+            continue;
+        }
+        let winload_efi = PathBuf::from(format!("{}:\\Windows\\System32\\winload.efi", letter));
+        let winload_exe = PathBuf::from(format!("{}:\\Windows\\System32\\winload.exe", letter));
+        if !winload_efi.is_file() && !winload_exe.is_file() {
+            continue;
+        }
+        let disk_number = match disk::volume_disk_number(letter) {
+            Some(n) => n,
+            None => {
+                log.line(&format!(
+                    "  ổ {}: có Windows nhưng không đọc được số đĩa vật lý chứa nó — bỏ qua.",
+                    letter
+                ));
+                continue;
+            }
+        };
+        let phys = match disks.iter().find(|x| x.number == disk_number) {
+            Some(x) => x,
+            None => {
+                log.line(&format!(
+                    "  ổ {}: không thấy đĩa vật lý {} trong liệt kê — bỏ qua.",
+                    letter, disk_number
+                ));
+                continue;
+            }
+        };
+        if phys.from_fallback {
+            log.line(&format!(
+                "  ổ {}: đĩa {} đến từ liệt kê dự phòng (danh sách phân vùng có thể thiếu phân vùng boot) — bỏ qua cho an toàn.",
+                letter, disk_number
+            ));
+            continue;
+        }
+        log.line(&format!(
+            "  ổ {}: là volume Windows thật trên đĩa {} ({}).",
+            letter,
+            disk_number,
+            phys.summary()
+        ));
+        if plan.uefi {
+            // --- UEFI: store trên phân vùng EFI System của chính
+            //     đĩa chứa bản Windows đó.
+            let efi_idx = match phys.partitions.iter().position(|p| p.kind == PartKind::Efi) {
+                Some(i) => i,
+                None => {
+                    log.line(&format!(
+                        "  đĩa {} không có phân vùng EFI System trong liệt kê — bỏ qua.",
+                        disk_number
+                    ));
+                    continue;
+                }
+            };
+            let efi_part = phys.partitions[efi_idx].clone();
+            let ordinal = if efi_part.number > 0 { efi_part.number } else { efi_idx as u32 + 1 };
+            let esp_letter = match disk::ensure_boot_letter(
+                log,
+                disk_number,
+                &efi_part,
+                ordinal,
+                'S',
+                &[plan.data_letter, letter],
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    log.line(&format!(
+                        "  không gán được ký tự ổ cho phân vùng EFI của đĩa {}: {} — bỏ qua.",
+                        disk_number, e
+                    ));
+                    continue;
+                }
+            };
+            let store = format!("{}:\\EFI\\Microsoft\\Boot\\BCD", esp_letter);
+            if Path::new(&store).is_file() {
+                log.line(&format!(
+                    "Store BCD đích: {} (ESP của đĩa {} chứa Windows ở ổ {}:).",
+                    store, disk_number, letter
+                ));
+                return Ok(Some(store));
+            }
+            log.line(&format!(
+                "  {}: không thấy file BCD tại {} — bỏ qua.",
+                esp_letter, store
+            ));
+        } else {
+            // --- Legacy/MBR: store ở \Boot\BCD trên phân vùng
+            //     System của cùng đĩa; không có thì trên chính
+            //     volume Windows.
+            let mut store_candidates: Vec<String> = Vec::new();
+            if let Some(sys_idx) = phys.partitions.iter().position(|p| p.kind == PartKind::System)
+            {
+                let sys_part = phys.partitions[sys_idx].clone();
+                let ordinal = if sys_part.number > 0 { sys_part.number } else { sys_idx as u32 + 1 };
+                match disk::ensure_boot_letter(
+                    log,
+                    disk_number,
+                    &sys_part,
+                    ordinal,
+                    'S',
+                    &[plan.data_letter, letter],
+                ) {
+                    Ok(l) => store_candidates.push(format!("{}:\\Boot\\BCD", l)),
+                    Err(e) => log.line(&format!(
+                        "  không gán được ký tự ổ cho phân vùng System của đĩa {}: {} — thử tiếp trên volume Windows.",
+                        disk_number, e
+                    )),
+                }
+            }
+            store_candidates.push(format!("{}:\\Boot\\BCD", letter));
+            for store in store_candidates {
+                if Path::new(&store).is_file() {
+                    log.line(&format!(
+                        "Store BCD đích: {} (đĩa {} chứa Windows ở ổ {}:, nhánh Legacy/MBR).",
+                        store, disk_number, letter
+                    ));
+                    return Ok(Some(store));
+                }
+            }
+            log.line(&format!(
+                "  đĩa {}: không thấy file \\Boot\\BCD ở phân vùng System lẫn volume Windows {}: — bỏ qua.",
+                disk_number, letter
+            ));
+        }
+    }
+    Err("Wizard đang chạy trong WinPE nhưng không tìm thấy store BCD trên đĩa trong nào chứa một bản Windows đã cài (cần file \\EFI\\Microsoft\\Boot\\BCD trên phân vùng EFI của đĩa đó với máy UEFI, hoặc \\Boot\\BCD với máy Legacy) — không thể đăng ký boot WinPE an toàn. Hãy chạy wizard từ bản Windows thật trên máy đích, hoặc bảo đảm đĩa trong đã có một bản Windows hoàn chỉnh trước khi chạy wizard từ USB.".to_string())
+}
+
 fn register_bcd(
     log: &Arc<Logger>,
     plan: &ExecPlan,
     settings: &Settings,
 ) -> Result<String, String> {
+    // (v0.7.37) Store BCD đích: trên Windows thật giữ nguyên
+    // bcdedit trần (store hệ thống = store của đĩa trong — luồng
+    // đã kiểm chứng thực địa); trong WinPE ngoại thì MỌI lệnh
+    // bcdedit bên dưới (gồm enum đối chiếu {fwbootmgr} và dump
+    // kiểm chứng của verify_bcd, vì verify_bcd chạy qua chính
+    // closure `run` này) phải kèm /store trỏ vào store của đĩa
+    // trong — xem winpe_bcd_store. Không xác định được store thì
+    // dừng tại đây, trước mọi thao tác phá huỷ.
+    let store_path = winpe_bcd_store(log, plan)?;
+    let store_prefix: Vec<String> = match &store_path {
+        Some(p) => vec!["/store".to_string(), p.clone()],
+        None => Vec::new(),
+    };
     let run = |args: &[&str]| -> Result<String, String> {
-        let out = cmd::run_logged(log, "bcdedit", args)
+        let mut full: Vec<String> = store_prefix.clone();
+        full.extend(args.iter().map(|s| s.to_string()));
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        let out = cmd::run_logged(log, "bcdedit", &refs)
             .map_err(|e| format!("không chạy được bcdedit: {}", e))?;
         if out.code != Some(0) {
             let combined = format!("{}\n{}", out.stdout, out.stderr);
             return Err(cmd_fail_msg(
-                &format!("bcdedit {}", args.join(" ")),
+                &format!("bcdedit {}", refs.join(" ")),
                 out.code,
                 &combined,
             ));
@@ -2178,7 +2597,17 @@ fn register_bcd(
     // chẩn đoán (thực địa v0.7.6: máy ảo báo UEFI nhưng đĩa mang
     // tên thiết bị kiểu Gen-1 — cần mọi tín hiệu nằm trong log).
     log.line(&format!("Firmware (tiền đề): {}", plan.firmware_detail));
-    match cmd::run_capture("bcdedit", &["/enum", "{fwbootmgr}"]) {
+    // (v0.7.37) Enum đối chiếu này cũng phải kèm /store khi đang ở
+    // trong WinPE ngoại — nếu không nó đọc store của chuỗi boot
+    // USB (hoặc lỗi hẳn) và kết quả đối chiếu vô nghĩa.
+    let fwbootmgr_out = {
+        let mut full: Vec<String> = store_prefix.clone();
+        full.push("/enum".to_string());
+        full.push("{fwbootmgr}".to_string());
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        cmd::run_capture("bcdedit", &refs)
+    };
+    match fwbootmgr_out {
         Ok(out) => {
             let fwobj = out.code == Some(0);
             if fwobj == plan.uefi {
@@ -2437,6 +2866,13 @@ fn verify_bcd(
 /// dựng ramdisk — biến thể SDI không khớp firmware là nghi phạm hàng
 /// đầu. Nay máy UEFI thử bản EFI trước, máy Legacy thử PCAT trước,
 /// và dòng log chép thành công nêu rõ biến thể đã nạp.
+/// (v0.7.36) Khi wizard chạy trong WinPE ngoại (boot USB kiểu
+/// Anhdv), chuỗi gốc đều hụt: ISO mod lược boot.sdi khỏi `sources`,
+/// còn ổ X: của WinPE không có `\Windows\Boot\DVD` (thực địa
+/// 2026-12-03, kẹt hai lần liên tiếp). Nay chèn thêm một bậc giữa
+/// chuỗi: quét mọi ổ cố định còn lại (trừ ổ OS đang chạy) tìm
+/// `\Windows\Boot\DVD` của một bản Windows đã cài trên đĩa khác —
+/// máy hai đĩa gần như luôn có sẵn một bản như vậy.
 /// Mọi vị trí đã thử đều được ghi log; chép xong phải kiểm chứng file
 /// đích tồn tại (bản cũ nuốt lỗi copy bằng `let _ =`). Không thấy ở
 /// đâu thì trả Err liệt kê toàn bộ vị trí đã thử để lần test thực địa
@@ -2466,28 +2902,58 @@ fn stage_boot_sdi(
             "bản EFI — biến thể UEFI",
         )
     };
-    let candidates: Vec<(PathBuf, &str)> = vec![
+    let mut candidates: Vec<(PathBuf, String)> = vec![
         // 1) ISO đã mount: sources\boot.sdi (đường chuẩn trước đây)
-        (src_dir.join("boot.sdi"), "ISO, thư mục sources"),
+        (src_dir.join("boot.sdi"), "ISO, thư mục sources".to_string()),
         // 2) ISO đã mount: \boot.sdi ở gốc đĩa
         (
             PathBuf::from(format!("{}:\\boot.sdi", plan.mounted_letter)),
-            "ISO, gốc đĩa",
-        ),
-        // 3+4) Windows đang chạy: Boot\DVD\<theo firmware trước>
-        //    rồi biến thể còn lại — SDI ramdisk dùng chung mà chính
-        //    bộ cài của Microsoft cũng dùng.
-        (sys_first, sys_first_label),
-        (sys_second, sys_second_label),
-        // 5) Thư mục WinRE của Windows đang chạy (nếu sẵn có boot.sdi)
-        (
-            PathBuf::from(format!(
-                "{}:\\Recovery\\WindowsRE\\boot.sdi",
-                plan.os_letter
-            )),
-            "WinRE của Windows đang chạy",
+            "ISO, gốc đĩa".to_string(),
         ),
     ];
+    // 2b) (v0.7.36) Windows trên CÁC Ổ CỐ ĐỊNH KHÁC: mọi ổ cố định
+    //     liệt kê được (cùng đường liệt kê của tiền đề) trừ ổ OS đang
+    //     chạy — ổ OS đã có các bậc 3/4/5 bên dưới lo. Một bản Windows
+    //     đã cài trên đĩa khác (ví dụ bản vừa cài xong ở đĩa thứ hai)
+    //     luôn mang \Windows\Boot\DVD\<biến thể>\boot.sdi; bậc này
+    //     cứu ca wizard chạy trong WinPE ngoại (X: không có Boot\DVD)
+    //     với ISO mod đã lược boot.sdi khỏi sources.
+    for d in sys::list_fixed_drives() {
+        if d.letter == plan.os_letter {
+            continue;
+        }
+        let dvd_other = PathBuf::from(format!("{}:\\Windows\\Boot\\DVD", d.letter));
+        let (first, first_label, second, second_label) = if plan.uefi {
+            (
+                dvd_other.join("EFI").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể UEFI", d.letter),
+                dvd_other.join("PCAT").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể BIOS", d.letter),
+            )
+        } else {
+            (
+                dvd_other.join("PCAT").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể BIOS", d.letter),
+                dvd_other.join("EFI").join("boot.sdi"),
+                format!("Windows trên ổ {}: — biến thể UEFI", d.letter),
+            )
+        };
+        candidates.push((first, first_label));
+        candidates.push((second, second_label));
+    }
+    // 3+4) Windows đang chạy: Boot\DVD\<theo firmware trước>
+    //    rồi biến thể còn lại — SDI ramdisk dùng chung mà chính
+    //    bộ cài của Microsoft cũng dùng.
+    candidates.push((sys_first, sys_first_label.to_string()));
+    candidates.push((sys_second, sys_second_label.to_string()));
+    // 5) Thư mục WinRE của Windows đang chạy (nếu sẵn có boot.sdi)
+    candidates.push((
+        PathBuf::from(format!(
+            "{}:\\Recovery\\WindowsRE\\boot.sdi",
+            plan.os_letter
+        )),
+        "WinRE của Windows đang chạy".to_string(),
+    ));
     log.line(&format!(
         "boot.sdi: firmware {} — thứ tự thử: {}",
         if plan.uefi {
@@ -2810,6 +3276,7 @@ fn exec_clean(
     data_root: &Path,
 ) {
     let fail = |msg: String| {
+        qr_failure(settings, plan, log);
         log.line(&format!("LỖI: {}", msg));
         lock_shared(shared).exec_done = Some(Err(msg));
         sender.notice();
@@ -2851,9 +3318,51 @@ fn exec_clean(
         }
     }
 
-    if let Err(e) = qsu_common::post_install::copy_host_telegram_config(&stage_dir) {
-        fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
+    // --- Cấu hình Telegram cho máy mới (v0.7.39): wizard TỰ SINH
+    // Telegram.json vào staging từ Bot Token + Chat ID trong chính
+    // cấu hình thông báo của nó. Trước đây bước này chỉ SAO CHÉP một
+    // file Telegram.json phải tồn tại sẵn (script configure-telegram.ps1
+    // tạo tay cạnh .exe hoặc trong ProgramData của máy chạy wizard) —
+    // chạy wizard từ USB thì file đó không đi kèm, sao chép lặng lẽ
+    // bỏ qua, máy mới thiếu Telegram.json và PostInstall bỏ qua luôn
+    // tin hoàn tất cài đặt (log chỉ ghi "Telegram not configured") —
+    // ca thực địa khoa-2 ngày 2026-12-04. Nay: wizard có cấu hình thì
+    // tự sinh file; không có mới rơi về sao chép file sẵn; cả hai đều
+    // không có thì CẢNH BÁO rõ trong log staging thay vì lặng lẽ.
+    if !plan.paired_once_token.is_empty() && stage_dir.join("Telegram.json").exists() {
+        fail("Staging còn Telegram.json cũ. Kiểm tra thư mục staging trước khi dùng QR.".into());
         return;
+    }
+    if settings.notify_enabled && plan.paired_once_token.is_empty() {
+        match qsu_common::post_install::write_telegram_config(
+            &stage_dir,
+            &settings.telegram_bot_token,
+            &settings.telegram_chat_id,
+        ) {
+            Ok(true) => log.line("[Cơ chế] Thông báo (v0.7.39): đã sinh Telegram.json cho máy mới từ cấu hình Telegram của wizard — cài xong, máy mới sẽ tự gửi tin hoàn tất cài đặt về Telegram."),
+            Ok(false) => match qsu_common::post_install::copy_host_telegram_config(&stage_dir) {
+                Ok(true) => log.line("[Cơ chế] Thông báo (v0.7.39): cấu hình Telegram trong wizard trống hoặc không hợp lệ — đã dùng Telegram.json có sẵn cạnh wizard hoặc trong ProgramData của máy chạy wizard."),
+                Ok(false) => log.line("CẢNH BÁO: không chuẩn bị được Telegram.json cho máy mới (wizard chưa nhập Bot Token + Chat ID, cũng không có Telegram.json có sẵn) — máy mới sẽ KHÔNG gửi tin hoàn tất cài đặt về Telegram. Ca cài vẫn tiếp tục."),
+                Err(e) => {
+                    fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
+                    return;
+                }
+            },
+            Err(e) => {
+                fail(format!("Không chuẩn bị được cấu hình thông báo Telegram: {}", e));
+                return;
+            }
+        }
+    }
+    // [Cơ chế] (v0.7.24): dòng đầu ca staging ghi rõ hồ sơ triển
+    // khai — hai ca test v0.7.21/v0.7.22 chạy nhầm hồ sơ STANDARD
+    // vì nút Core chưa BẬT (mặc định TẮT, không lưu trạng thái);
+    // từ v0.7.24 nút Core nhớ trạng thái qua settings.json và log
+    // phải cho thấy hồ sơ ngay từ đầu ca.
+    if plan.core_profile {
+        log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE — ảnh rút gọn Tiny11 Core (stage.json imageProfile=core; unattend chỉ pha OOBE, không inject driver, không chép WinRE; từ v0.7.32 có tự cài ứng dụng cơ bản).");
+    } else {
+        log.line("[Cơ chế] HỒ SƠ TRIỂN KHAI: STANDARD — hồ sơ đầy đủ (unattend đầy đủ + tự cài ứng dụng sau đăng nhập). Nếu đang cài ảnh rút gọn Tiny11 Core mà thấy dòng này là CHƯA BẬT nút 'Ảnh rút gọn (Tiny11 Core)' ở tab Tuỳ chọn cài đặt.");
     }
     // [Cơ chế] (v0.7.12 — dòng thuyết minh công nghệ trong log,
     // thuần chuỗi log, không đổi hành vi): staging trên ổ Data.
@@ -2900,7 +3409,7 @@ fn exec_clean(
     log.line("Đã copy xong sources + boot.sdi vào staging.");
     // [Cơ chế] (v0.7.12): vì sao boot.sdi phải theo chuỗi dự phòng
     // phân biệt firmware — xem stage_boot_sdi.
-    log.line("[Cơ chế] boot.sdi là file mồi để Boot Manager nạp WinPE từ ramdisk, và biến thể của nó phải khớp kiểu firmware (UEFI dùng bản EFI, Legacy/BIOS dùng bản PCAT) — nên wizard thử lần lượt: sources\\boot.sdi trong ISO, \\boot.sdi ở gốc ISO, bản Boot\\DVD của Windows đang chạy (biến thể theo firmware trước), cuối cùng là thư mục WinRE; mọi vị trí đã thử đều có trong log ở trên.");
+    log.line("[Cơ chế] boot.sdi là file mồi để Boot Manager nạp WinPE từ ramdisk, và biến thể của nó phải khớp kiểu firmware (UEFI dùng bản EFI, Legacy/BIOS dùng bản PCAT) — nên wizard thử lần lượt: sources\\boot.sdi trong ISO, \\boot.sdi ở gốc ISO, bản Boot\\DVD của Windows trên các ổ cố định khác (v0.7.36 — cứu ca chạy trong WinPE ngoại), bản Boot\\DVD của Windows đang chạy (biến thể theo firmware trước), cuối cùng là thư mục WinRE; mọi vị trí đã thử đều có trong log ở trên.");
 
     // --- Thư mục custom của người dùng -> staging\custom (winpe_install
     // sẽ chép tiếp vào ProgramData\QSU\custom của bản Windows mới)
@@ -3122,14 +3631,35 @@ fn exec_clean(
         None => log.line("Không có thư mục driver lưu trữ — bỏ qua inject driver offline."),
     }
 
+    // --- Ghi nhớ mạng Wi-Fi cũ (v0.7.29 — tự động cho cả STANDARD và CORE): 76%
+    set_exec_progress(shared, sender, 76, "Sao lưu cấu hình mạng Wi-Fi cũ...");
+    let _ = qsu_common::wifi::export_profiles_to_stage(log, &stage_dir);
+
     // --- autounattend.xml: 78%
     set_exec_progress(shared, sender, 78, "Sinh autounattend.xml...");
-    let unattend = build_unattend(settings, &plan.computer_name, &plan.admin_user, &plan.admin_password);
-    // [Cơ chế] (v0.7.19): dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" của tài khoản admin.
-    log.line("[Cơ chế] autounattend.xml mang hai lệnh FirstLogonCommands cho tài khoản admin — `net user <tên> /logonpasswordchg:no` và đặt PasswordNeverExpires: tài khoản Setup tạo từ unattend mang cờ phải đổi mật khẩu ở lần đăng nhập đầu (pwdLastSet=0), không dọn cờ thì AutoLogon bị chặn ở màn hình đổi mật khẩu thay vì vào thẳng desktop (thực địa v0.7.18). Lệnh chạy ở lần đăng nhập đầu, áp dụng cả khi mật khẩu để trống lẫn khi có đặt.");
-    if let Err(e) = std::fs::write(stage_dir.join("autounattend.xml"), unattend) {
-        fail(format!("không ghi được autounattend.xml: {}", e));
-        return;
+    if plan.core_profile {
+        // [Cơ chế] (v0.7.23 → v0.7.26): hồ sơ CORE — wizard sinh
+        // autounattend.xml CHỈ chứa pha oobeSystem (build_unattend
+        // với core_profile=true): ca cài vẫn tự động qua màn hình
+        // thiết lập + tạo tài khoản + AutoLogon như tiêu chí của
+        // tool, trong khi engine ngoài file này ra giữ đúng công
+        // thức WinNTSetup (không inject driver, không chép
+        // WinRE, không agent hậu cài) + từ v0.7.26 ghi thêm
+        // SetupComplete.cmd tối thiểu dọn cờ đổi mật khẩu.
+        let unattend = build_unattend(settings, &plan.computer_name, &plan.admin_user, &plan.admin_password, true);
+        if let Err(e) = std::fs::write(stage_dir.join("autounattend.xml"), unattend) {
+            fail(format!("không ghi được autounattend.xml: {}", e));
+            return;
+        }
+        log.line("[Cơ chế] Hồ sơ CORE (v0.7.23 → v0.7.26): wizard đã sinh autounattend.xml CHỈ chứa pha oobeSystem (tự qua màn hình thiết lập + tạo tài khoản + AutoLogon; không pha specialize; FirstLogonCommands từ v0.7.32 chỉ chứa lệnh tự cài ứng dụng cơ bản) và stage.json ghi imageProfile=core — trong WinPE, engine chép unattend này và ghi SetupComplete.cmd tối thiểu dọn cờ đổi mật khẩu (v0.7.26): không inject driver, không chép WinRE; từ v0.7.32 engine chuẩn bị sẵn PostInstall.ps1 như hồ sơ standard.");
+    } else {
+        let unattend = build_unattend(settings, &plan.computer_name, &plan.admin_user, &plan.admin_password, plan.core_profile);
+        // [Cơ chế] (v0.7.19): dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" của tài khoản admin.
+        log.line("[Cơ chế] autounattend.xml mang hai lệnh FirstLogonCommands cho tài khoản admin — `net user <tên> /logonpasswordchg:no` và đặt PasswordNeverExpires: tài khoản Setup tạo từ unattend mang cờ phải đổi mật khẩu ở lần đăng nhập đầu (pwdLastSet=0), không dọn cờ thì AutoLogon bị chặn ở màn hình đổi mật khẩu thay vì vào thẳng desktop (thực địa v0.7.18). Lệnh chạy ở lần đăng nhập đầu, áp dụng cả khi mật khẩu để trống lẫn khi có đặt.");
+        if let Err(e) = std::fs::write(stage_dir.join("autounattend.xml"), unattend) {
+            fail(format!("không ghi được autounattend.xml: {}", e));
+            return;
+        }
     }
 
     // --- BCD boot một lần: 84%
@@ -3137,6 +3667,7 @@ fn exec_clean(
     // [Cơ chế] (v0.7.12): /bootsequence là chốt an toàn chính của
     // toàn bộ luồng cài mới — xem register_bcd.
     log.line("[Cơ chế] Mục boot WinPE được đăng ký vào BCD dạng DÙNG MỘT LẦN (/bootsequence): chỉ lần khởi động kế tiếp máy mới vào WinPE, các lần sau không còn hiệu lực — nếu WinPE không lên được vì bất kỳ lý do gì, máy tự quay về Windows cũ, chưa có gì bị xoá và không bao giờ lặp boot vào WinPE.");
+    log.line("[Cơ chế] Store BCD đích (v0.7.37): wizard chạy trên Windows thật của máy thì bcdedit ghi vào store hệ thống như trước nay; wizard chạy trong WinPE ngoại (boot USB) thì store hệ thống thuộc chuỗi boot USB — không mở được và cũng không phải store cần ghi — nên mọi lệnh bcdedit kèm /store trỏ vào file BCD trên phân vùng EFI của đĩa trong chứa bản Windows đã cài (xem các dòng chọn store ngay dưới đây nếu có).");
     let bcd_guid = match register_bcd(log, plan, settings) {
         Ok(g) => g,
         Err(e) => {
@@ -3149,6 +3680,39 @@ fn exec_clean(
     // adminPassword khỏi file ghi ra (bản rebuild không có agent hậu
     // cài; mật khẩu chỉ nằm trong autounattend.xml).
     set_exec_progress(shared, sender, 92, "Ghi stage.json...");
+    // --- Thông báo trạng thái (v0.7.27): nếu bật thông báo và
+    // đã cấu hình relay Zalo, xin TOKEN DÙNG MỘT LẦN từ relay để
+    // engine trong WinPE gửi tin CÀI XONG / LỖI (stage.json chỉ
+    // mang token một lần này — secret dài hạn KHÔNG vào
+    // stage.json; xem ghi chú bảo mật trong stage.rs). Xin token
+    // lỗi thì bỏ qua thông báo, KHÔNG chặn ca cài.
+    let mut notify_relay_url = String::new();
+    let mut notify_once_token = String::new();
+    if settings.notify_enabled && !settings.zalo_relay_url.trim().is_empty() {
+        if !plan.paired_once_token.trim().is_empty() {
+            notify_relay_url = settings.zalo_relay_url.trim().to_string();
+            notify_once_token = plan.paired_once_token.trim().to_string();
+            log.line("[Cơ chế] Thông báo (v0.7.29): sử dụng vé giới hạn theo từng trạng thái qua QR — máy khách không cần lưu Relay Secret dài hạn.");
+        } else if !settings.zalo_relay_secret.trim().is_empty() {
+            match qsu_common::notify::relay_register(
+                settings.zalo_relay_url.trim(),
+                settings.zalo_relay_secret.trim(),
+                &plan.computer_name,
+            ) {
+                Ok(tok) => {
+                    notify_relay_url = settings.zalo_relay_url.trim().to_string();
+                    notify_once_token = tok;
+                    log.line("[Cơ chế] Thông báo (v0.7.27): đã xin token dùng một lần từ relay Zalo — engine trong WinPE sẽ gửi tin CÀI XONG / LỖI qua relay (best-effort, cần mạng tới server).");
+                }
+                Err(e) => {
+                    log.line(&format!(
+                        "CẢNH BÁO: không xin được token thông báo từ relay Zalo ({}). Ca cài vẫn tiếp tục; tin CÀI XONG / LỖI sẽ không được gửi.",
+                        e
+                    ));
+                }
+            }
+        }
+    }
     let cfg = StageConfig {
         version: 1,
         mode: "clean".to_string(),
@@ -3173,10 +3737,20 @@ fn exec_clean(
         admin_password: String::new(), // không ghi vào stage.json
         ultraviewer_password: String::new(),
         apply_tweaks: plan.apply_tweaks,
+        image_profile: if plan.core_profile {
+            "core".to_string()
+        } else {
+            "standard".to_string()
+        },
         apps: Vec::new(),
         driver_backup_rel: DRIVER_BACKUP_FOLDER.to_string(),
         logs_folder: settings.logs_folder.clone(),
         staging_folder: settings.staging_folder.clone(),
+        notify_relay_url,
+        notify_once_token,
+        reentry_enabled: plan.reentry_enabled,
+        reentry_rdp: plan.reentry_rdp,
+        reentry_tailscale: plan.reentry_enabled && !plan.reentry_ts_key.is_empty(),
     };
     let mut stage_json = cfg.to_json();
     if let Json::Obj(ref mut m) = stage_json {
@@ -3189,7 +3763,7 @@ fn exec_clean(
     log.line("[Cơ chế] Nhận diện ổ đích bằng SERIAL: stage.json ghi serial của phân vùng OS (và serial đĩa vật lý nếu xoá/chia lại phân vùng theo đĩa); trong WinPE, ngay trước khi format/xoá, engine đối chiếu lại serial thật — không khớp là dừng hẳn, không đoán theo ký tự ổ hay nhãn ổ. Riêng chế độ WIPE DISK, đĩa chứa ổ Data/staging bị cấm tuyệt đối làm đĩa đích; chế độ REBUILD cho phép trùng đĩa nhưng bảo vệ tuyệt đối phân vùng chứa staging.");
     match plan.part_mode {
         PartMode::WipeDisk => {
-            log.line("[Cơ chế] Chế độ phân vùng WIPE DISK: xoá toàn bộ đĩa đích, chia lại theo chuẩn Microsoft — UEFI/GPT: EFI 260MB FAT32 + MSR 16MB + Windows (phần còn lại) + Recovery 600MB chứa WinRE; Legacy/MBR: System Reserved 100MB (active) + Windows + Recovery 600MB (id 27).");
+            log.line("[Cơ chế] Chế độ phân vùng WIPE DISK: xoá toàn bộ đĩa đích, chia lại theo công thức đã kiểm chứng thực địa (v0.7.22) — UEFI/GPT: EFI 260MB FAT32 + MSR 500MB + Recovery 1024MB (đặt đúng GUID và thuộc tính phân vùng WinRE; hồ sơ chuẩn chép Winre.wim vào và đăng ký bằng reagentc, hồ sơ CORE để trống như cài tay) + Windows (phần còn lại); Legacy/MBR: System Reserved 100MB (active) + Windows + Recovery 1024MB (id 27).");
         }
         PartMode::Rebuild => {
             log.line("[Cơ chế] Chế độ phân vùng REBUILD: chỉ các phân vùng hệ thống đã liệt kê trong stage.json (rebuildPartitions — EFI, MSR, Windows cũ, Recovery cũ) mới bị xoá và chia lại thành layout mới trong đúng vùng trống của chúng; mọi phân vùng data trên cùng đĩa được giữ nguyên — chúng không bao giờ được phép chọn để xoá, và phân vùng chứa bộ cài/staging được bảo vệ tuyệt đối. Trong WinPE, engine đối chiếu lại từng phân vùng bằng GUID (GPT) hoặc offset+kích thước (MBR), kiểm tra chúng tạo thành một vùng liên tục và đủ lớn trước khi xoá — lệch bất kỳ điểm nào là dừng hẳn (exit 13), không đụng vào đĩa.");
@@ -3203,11 +3777,97 @@ fn exec_clean(
         return;
     }
 
+    // --- Đường vào sau cài (v0.7.30): auth key Tailscale (nếu
+    // có) ghi vào FILE RIÊNG reentry.key trong staging — tuyệt
+    // đối không vào stage.json/log/báo cáo. Engine đọc file
+    // này khi áp image, nhúng key vào Reentry.cmd của Windows
+    // mới rồi xoá file (ghi đè rỗng trước khi xoá).
+    if plan.reentry_enabled {
+        log.line(&format!(
+            "[Cơ chế] Đường vào sau cài (v0.7.30): RDP {}; Tailscale {}. Reentry.cmd chứa key (nếu có) sẽ tự xoá sau khi chạy trên Windows mới; trạng thái ghi vào {} trên ổ Data.",
+            if plan.reentry_rdp {
+                "sẽ bật ở cuối setup (giữ NLA)"
+            } else {
+                "bỏ qua (bản Home hoặc mật khẩu admin trống)"
+            },
+            if plan.reentry_ts_key.is_empty() {
+                "bỏ qua (không có auth key)"
+            } else {
+                "join bằng auth key (key đi qua file riêng reentry.key, không vào stage.json/log)"
+            },
+            qsu_common::reentry::REPORT_FILE_NAME
+        ));
+        if !plan.reentry_ts_key.is_empty() {
+            if let Err(e) = std::fs::write(
+                stage_dir.join(qsu_common::reentry::KEY_FILE_NAME),
+                plan.reentry_ts_key.as_bytes(),
+            ) {
+                fail(format!("không ghi được file auth key Tailscale vào staging: {}", e));
+                return;
+            }
+        }
+    }
+
     // Nguồn đã copy xong — gỡ mount ISO cho sạch
     dismount_iso(&plan.iso);
 
     set_exec_progress(shared, sender, 100, "Staging hoàn tất.");
     log.line("=== Staging cài mới hoàn tất — sẵn sàng reboot vào WinPE ===");
+    // --- Gửi tin BẮT ĐẦU (v0.7.27): wizard còn ở Windows (mạng
+    // đầy đủ) nên gửi qua CẢ HAI kênh đã cấu hình ngay tại đây;
+    // tin CÀI XONG / LỖI do engine gửi qua relay bằng token dùng
+    // một lần trong stage.json. Gửi lỗi chỉ ghi cảnh báo — không
+    // đổi kết quả staging, không chặn reboot.
+    if settings.notify_enabled && plan.paired_once_token.is_empty() {
+        let mode_desc = format!(
+            "{}{}",
+            match plan.part_mode {
+                PartMode::Preserve => "Cài mới — giữ nguyên phân vùng",
+                PartMode::WipeDisk => "Cài mới — xoá toàn bộ đĩa đích, chia lại",
+                PartMode::Rebuild => "Cài mới — chia lại các phân vùng hệ thống đã chọn",
+            },
+            if plan.core_profile {
+                " — hồ sơ CORE (ảnh rút gọn)"
+            } else {
+                ""
+            }
+        );
+        let start_text = qsu_common::notify::text_start(
+            &plan.computer_name,
+            &plan.edition.name,
+            &mode_desc,
+        );
+        if !settings.telegram_bot_token.trim().is_empty()
+            && !settings.telegram_chat_id.trim().is_empty()
+        {
+            match qsu_common::notify::telegram_send(
+                settings.telegram_bot_token.trim(),
+                settings.telegram_chat_id.trim(),
+                &start_text,
+            ) {
+                Ok(()) => log.line("Đã gửi thông báo BẮT ĐẦU qua Telegram."),
+                Err(e) => log.line(&format!(
+                    "CẢNH BÁO: gửi thông báo BẮT ĐẦU qua Telegram thất bại: {}",
+                    e
+                )),
+            }
+        }
+        if !settings.zalo_relay_url.trim().is_empty()
+            && !settings.zalo_relay_secret.trim().is_empty()
+        {
+            match qsu_common::notify::relay_send(
+                settings.zalo_relay_url.trim(),
+                settings.zalo_relay_secret.trim(),
+                &start_text,
+            ) {
+                Ok(()) => log.line("Đã gửi thông báo BẮT ĐẦU qua Zalo (relay)."),
+                Err(e) => log.line(&format!(
+                    "CẢNH BÁO: gửi thông báo BẮT ĐẦU qua Zalo (relay) thất bại: {}",
+                    e
+                )),
+            }
+        }
+    }
     lock_shared(shared).exec_done = Some(Ok(
         "Đã staging xong. Khởi động lại máy để boot vào WinPE và tự động cài Windows mới (không cần thao tác thêm).".to_string(),
     ));
@@ -3283,8 +3943,12 @@ NẾU WINPE KHÔNG LÊN ĐƯỢC
 /// tiến trình hai bề mặt trong WinPE của v0.7.18 + chốt boot
 /// cùng đĩa cho đường preserve, module WinPE tự mount ISO /
 /// trình duyệt file tích hợp / chống kẹt nút, và dọn cờ đổi
-/// mật khẩu trong autounattend của v0.7.19). Bản sao dạng
-/// markdown: docs/co_che_v0.7.19.md.
+/// mật khẩu trong autounattend của v0.7.19; các mục sau v0.7.19
+/// xem file markdown — mới nhất là đường vào sau cài
+/// (Remote Desktop + Tailscale) của v0.7.30, mục 22; đóng dấu
+/// phiên bản của v0.7.43, mục 23; nhật ký chẩn đoán của module
+/// WinPE của v0.7.44, mục 24). Bản sao dạng markdown:
+/// docs/co_che_v0.7.44.md.
 const TAI_LIEU_TEXT: &str = r#"TÀI LIỆU CƠ CHẾ — CÀI MỚI QUA WINPE (cơ chế của bản build hiện tại)
 
 Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài mới từ xa (qua WinPE)". Quá trình gồm hai giai đoạn: chuẩn bị (staging) chạy trong Windows hiện tại bằng wizard này, và cài thật chạy trong WinPE bằng engine WinPEInstall.exe.
@@ -3318,7 +3982,7 @@ Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài 
 
 7. BA CHẾ ĐỘ PHÂN VÙNG
 - PRESERVE (mặc định): chỉ format phân vùng Windows cũ rồi bung ảnh lên đó; mọi phân vùng khác (dữ liệu, EFI, Recovery hiện có) được giữ nguyên và tái sử dụng.
-- WIPE DISK: xoá toàn bộ đĩa đích và chia lại theo chuẩn Microsoft. UEFI/GPT: EFI 260 MB FAT32 -> MSR 16 MB -> Windows NTFS (phần còn lại) -> Recovery 600 MB NTFS (đặt đúng GUID và thuộc tính phân vùng WinRE, chép Winre.wim vào và đăng ký bằng reagentc). Legacy/MBR: System Reserved 100 MB (đặt active) -> Windows -> Recovery 600 MB (id 27). Chế độ này chỉ chạy khi kỹ thuật viên đã gõ đúng serial của đĩa ở wizard để xác nhận xoá.
+- WIPE DISK: xoá toàn bộ đĩa đích và chia lại theo công thức đã kiểm chứng thực địa (từ v0.7.22). UEFI/GPT: EFI 260 MB FAT32 -> MSR 500 MB -> Recovery 1024 MB NTFS (đặt đúng GUID và thuộc tính phân vùng WinRE; hồ sơ chuẩn chép Winre.wim vào và đăng ký bằng reagentc, hồ sơ CORE để trống như cài tay) -> Windows NTFS (phần còn lại). Legacy/MBR: System Reserved 100 MB (đặt active) -> Windows -> Recovery 1024 MB (id 27). Chế độ này chỉ chạy khi kỹ thuật viên đã gõ đúng serial của đĩa ở wizard để xác nhận xoá.
 - REBUILD (mới ở v0.7.13): chỉ xoá CÁC PHÂN VÙNG HỆ THỐNG ĐÃ CHỌN trên đĩa đích — EFI, MSR, Windows cũ, Recovery cũ — rồi chia lại layout mới (cùng layout như WIPE DISK) trong đúng VÙNG TRỐNG của chúng; mọi phân vùng data trên cùng đĩa được giữ nguyên tuyệt đối. Sinh ra cho máy chỉ có 1 ổ đĩa (Windows cũ và data chung đĩa, đĩa chứa staging cũng chính là đĩa đích). Ở wizard, danh sách phân vùng của đĩa đích hiện dạng ô tick: phân vùng hệ thống tick sẵn (bỏ tick được, trừ phân vùng Windows cũ là bắt buộc), phân vùng data và phân vùng chứa bộ cài không tick được; xác nhận cũng phải gõ đúng serial đĩa như WIPE DISK. stage.json ghi thêm mảng rebuildPartitions: từng phân vùng sẽ xoá kèm loại, kích thước, offset và GUID duy nhất của phân vùng (đĩa GPT). Trong WinPE, engine đối chiếu lại TỪNG phân vùng bằng GUID (GPT) hoặc offset + kích thước (MBR, dung sai 1 MB), kiểm tra phân vùng chứa staging không nằm trong danh sách xoá, kiểm tra các phân vùng cần xoá tạo thành MỘT vùng liên tục và vùng đó đủ lớn cho layout mới (tối thiểu: boot + Recovery + Windows 10 GB) — TẤT CẢ trước khi xoá bất cứ thứ gì; lệch bất kỳ điểm nào là dừng cứng với exit code 13, không đụng vào đĩa. Khi chia lại, các phân vùng mới được ghim đúng offset vào vùng vừa trống nên không bao giờ lấn sang phân vùng data kề bên; sau khi chia, engine xác minh lại cả phân vùng mới lẫn các phân vùng được giữ (còn nguyên vị trí và kích thước).
 - TỰ GÁN KÝ TỰ Ổ CHO PHÂN VÙNG BOOT SAU KHI CHIA (từ v0.7.16 — áp dụng cho cả WIPE DISK và REBUILD): sau khi diskpart chia xong, engine đối chiếu lại layout thật trên đĩa đích. Phân vùng boot (EFI/System Reserved) có thể có mặt nhưng KHÔNG có ký tự ổ dùng được — thực địa đã gặp: diskpart báo "đã gán ký tự thành công" mà phân vùng EFI vẫn không có ký tự, và các bản trước dừng cứng ngay tại đó dù đĩa đã bị xoá trắng (máy mất cả Windows cũ lẫn đường vào Windows mới). Từ v0.7.16 engine TỰ CHỮA: tự gán ký tự cho phân vùng boot (ưu tiên S như script chia đĩa đã định; gán bằng script diskpart phụ, dự phòng bằng gán điểm mount trực tiếp lên volume), rồi kiểm chứng bằng cách TRUY CẬP THẬT đường dẫn gốc của ký tự đó — truy cập được mới tính là có ký tự, không tin riêng phần liệt kê. Chỉ khi phân vùng boot vắng mặt hẳn trong layout mới, hoặc tự gán + truy cập thử đều thất bại sau khi thử lại, engine mới dừng. Ký tự đã chốt được các bước sau (bung ảnh, bcdboot, chép WinRE) dùng tiếp như bình thường.
 
@@ -3343,7 +4007,145 @@ Tài liệu này mô tả đúng những gì wizard thực thi khi chọn "Cài 
 - Từ v0.7.19 bước chốt boot của cả hai đường preserve dùng chung một hàm trong thư viện dùng chung (disk::finalize_boot): xác định đĩa vật lý chứa phân vùng Windows đích, tìm phân vùng boot TRÊN CHÍNH ĐĨA ĐÓ theo loại phân vùng — GPT là phân vùng EFI System theo GUID loại, MBR là phân vùng System Reserved đang active (không có thì dùng chính phân vùng Windows) — thiếu ký tự ổ thì tự gán bằng cùng cơ chế tự chữa của mục 7 (script diskpart phụ / SetVolumeMountPointW, chốt bằng truy cập thử đường dẫn thật), rồi mới chạy bcdboot (/f UEFI cho GPT, /f BIOS cho MBR) với output được thu trọn vào log. Thành công chỉ được tính khi KIỂM CHỨNG ĐƯỢC file boot thật trên phân vùng boot (EFI\Microsoft\Boot\bootmgfw.efi + BCD với UEFI; bootmgr + Boot\BCD với BIOS) — mã thoát 0 của bcdboot chưa đủ; lần chạy đầu chưa đạt thì tự chạy lại một lần. Thất bại hẳn thì thông báo lỗi mang theo nguyên văn output của bcdboot. Không tồn tại đường nào bỏ qua bước boot lặng lẽ. Hai chế độ WIPE DISK / REBUILD giữ nguyên đường chốt boot riêng như trước.
 - Module Cài Đặt Win = WinPE bỏ phụ thuộc PowerShell khi chọn nguồn: file ISO được mount bằng VirtDisk API gốc (cùng cơ chế lớp 3 của mục 1, nay đặt trong thư viện dùng chung) rồi đọc thẳng sources\install.* — các WinPE phổ biến không có cmdlet Storage vẫn mount được ISO; gỡ mount đối xứng bằng DetachVirtualDisk khi đổi nguồn hoặc đóng module. Nếu chính VirtDisk cũng không attach được, thông báo hướng dẫn mount sẵn ISO bằng công cụ của WinPE rồi chọn/gõ thẳng file sources\install.wim (hoặc .esd/.swm) — đúng đường đã cứu ca thực địa. Nút "Chọn file..." nay mở TRÌNH DUYỆT FILE TÍCH HỢP của module (liệt kê mọi ổ đĩa, duyệt thư mục, lọc *.iso/*.wim/*.esd/*.swm, hiện tên file đầy đủ, nhấp đúp để chọn) thay cho hộp thoại file của Windows — hộp thoại đó không mở được trong các WinPE này; ô gõ đường dẫn trực tiếp vẫn dùng được như trước. Và sau bất kỳ lần nạp nguồn nào — thành công hay lỗi — các nút bấm đều được mở khoá lại: luồng nền được bọc bắt lỗi toàn diện và hộp thoại chỉ hiện sau khi trạng thái nút đã cập nhật, nút chỉ khoá trong lúc thao tác thật sự đang chạy (bản cũ từng kẹt nút "Nạp nguồn" sau một lần nạp lỗi, phải mở lại module).
 - autounattend.xml (cả wizard lẫn module WinPE sinh) nay mang hai lệnh chạy ở lần đăng nhập đầu cho tài khoản admin: net user <tên> /logonpasswordchg:no và đặt mật khẩu không hết hạn (PasswordNeverExpires qua PowerShell Set-LocalUser). Tài khoản Setup tạo từ unattend mang cờ "phải đổi mật khẩu ở lần đăng nhập đầu tiên" (pwdLastSet = 0) — thực địa bản v0.7.18 cho thấy AutoLogon bị chặn ở màn hình đổi mật khẩu (User name / Old password / New password) thay vì vào thẳng desktop. Hai lệnh này dọn cờ đó ngay ở lần đăng nhập đầu, áp dụng cả khi mật khẩu để trống lẫn khi có đặt, để ca cài hoàn toàn không cần người trông vẫn về được desktop.
-"#;
+
+15. HỒ SƠ CORE CHO ẢNH RÚT GỌN — TINY11 CORE (v0.7.21 → v0.7.22 → v0.7.23)
+
+Ảnh Windows rút gọn kiểu Tiny11 Core (chế từ ISO gốc Microsoft rồi cắt giảm component) boot vòng lỗi CRITICAL_PROCESS_DIED (0xEF) ở lần khởi động đầu khi cài bằng hồ sơ chuẩn. Diễn tiến xử lý qua thực địa 2026-11-20: hồ sơ CORE của v0.7.21 (unattend rút gọn + SetupComplete.cmd) vẫn 0xEF; hồ sơ CORE của v0.7.22 (bỏ hẳn unattend, driver, WinRE, agent — bản sao đúng công thức cài tay WinNTSetup) boot QUA được 0xEF nhưng bản Windows mới vào OOBE gốc của ảnh, kỹ thuật viên phải ngồi bấm qua các màn hình thiết lập và nhập tên thủ công — trái tiêu chí cài TỰ ĐỘNG của bộ công cụ. Từ v0.7.23, hồ sơ CORE giữ phần công thức WinNTSetup đã kiểm chứng (không inject driver, không chép WinRE, không agent/SetupComplete) và đưa tự động hoá quay lại bằng một autounattend.xml CHỈ chứa pha oobeSystem:
+- Wizard sinh autounattend.xml rút gọn cho hồ sơ CORE và ghi vào staging; engine chép vào Windows\Panther như hồ sơ chuẩn. Module Cài Đặt Win=WinPE sinh cùng một nội dung (ô tick CORE độc lập — tick CORE là tự sinh unattend này từ các ô tài khoản, không cần tick thêm "Tự thiết lập Windows").
+- Nội dung unattend CORE: CHỈ pha oobeSystem — locale, các cờ bỏ qua màn hình thiết lập (EULA, tài khoản online, wifi), LocalAccount thuộc nhóm Administrators (mật khẩu tuỳ chọn như hồ sơ chuẩn) và AutoLogon 1 lần. KHÔNG có pha specialize; FirstLogonCommands chỉ chứa lệnh tự cài ứng dụng cơ bản (từ v0.7.32).
+- Đánh đổi: tên máy và múi giờ không đặt được (hai thiết lập này chỉ nằm ở pha specialize — tên máy để Windows tự sinh dạng DESKTOP-xxxxxxx, múi giờ theo mặc định của ảnh; đổi sau trong Windows nếu cần); không có lệnh dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" — nếu ảnh đặt cờ đó cho tài khoản tạo từ unattend, lần đăng nhập đầu có thể dừng ở màn hình đổi mật khẩu (để trống cả ba ô rồi Enter) như ca thực địa v0.7.18; không tự cài ứng dụng sau đăng nhập.
+- stage.json ghi "imageProfile": "core" (hồ sơ chuẩn ghi "standard"; stage.json cũ không có trường này được hiểu là standard). Staging sinh bởi v0.7.22 (không có autounattend.xml) vẫn tương thích: engine khi đó cài thuần như WinNTSetup và vào OOBE gốc của ảnh.
+
+16. HỒ SƠ TRIỂN KHAI ĐƯỢC LƯU TRẠNG THÁI VÀ GHI RÕ TRONG LOG (v0.7.24)
+
+Hai ca test thực địa v0.7.21 và v0.7.22 chạy nhầm hồ sơ STANDARD trong khi tưởng đang test hồ sơ CORE: nút "Ảnh rút gọn (Tiny11 Core)" ở wizard mặc định TẮT, nằm ở tab Tuỳ chọn và không lưu trạng thái — ca chạy vì thế nhận đủ unattend đầy đủ, agent hậu cài và bước inject driver sao lưu, rồi vẫn lỗi 0xEF như hồ sơ chuẩn (đọc rõ trong log engine của ca: có chép autounattend, có chuẩn bị tự cài ứng dụng, có thử inject driver từ bản sao lưu). Từ v0.7.24:
+- Nút Core ở wizard khởi tạo từ khoá defaultCoreProfile trong settings.json cạnh wizard, và TỰ GHI LẠI vào settings.json mỗi lần bật/tắt — bật một lần là các lần mở wizard sau vẫn hiện BẬT.
+- Log của wizard (ngay đầu ca staging), của engine (theo stage.json) và của module WinPE đều có dòng "[Cơ chế] HỒ SƠ TRIỂN KHAI: CORE ..." hoặc "STANDARD ..." — ca chạy thuộc hồ sơ nào, mở log là biết ngay, không phải suy đoán từ ảnh chụp màn hình.
+- Khi cài ảnh rút gọn, luôn kiểm tra nút Core đang BẬT (hoặc dòng HỒ SƠ TRIỂN KHAI: CORE trong log staging) trước khi để máy reboot vào WinPE; thấy STANDARD nghĩa là ca chạy chưa bật Core.
+
+17. CHUẨN HOÁ ENTRY BOOT SAU BCDBOOT — SỬA LỖI 0xEF (v0.7.25)
+
+Chẩn đoán thực địa ngày 2026-11-20 trên DESKTOP-704R89L với ảnh Tiny11 Core (build 26300.9457) đã khép lại: hồ sơ CORE chạy thật (log engine ghi imageProfile=core, không inject driver, không chép WinRE, unattend chỉ pha OOBE) vẫn lỗi 0xEF; xoá hẳn unattend khỏi Windows\Panther vẫn 0xEF; đổi phân vùng Recovery từ kiểu WinRE sang kiểu dữ liệu thường vẫn 0xEF; thư mục Panther của bản lỗi chỉ có setup.etl — setupact.log và setuperr.log chưa từng được tạo, máy chết trước khi Windows Setup bắt đầu ghi log. Phép thử quyết định: WinNTSetup bung đúng ảnh đó lên đúng layout phân vùng tool vừa tạo thì boot qua "Getting ready", vào OOBE và lên desktop bình thường. Trên chính bản Windows đang chạy tốt đó, chọn lại entry boot cũ "Windows 11" do bcdboot của engine tạo thì lại CRITICAL_PROCESS_DIED (0xEF). Cùng đĩa, cùng phân vùng, cùng một bản Windows: entry của WinNTSetup boot được, entry của bcdboot thì không — thủ phạm là entry boot do bcdboot tạo ra từ ảnh rút gọn.
+
+Đối chiếu bcdedit /enum all của cả hai entry: các phần tử còn lại đều giống nhau (device và osdevice đều trỏ đúng phân vùng C:), chỉ khác ở path và systemroot — entry của bcdboot mang path "\\Windows\system32\winload.efi" và systemroot "\\Windows" (hai dấu gạch chéo ở đầu), entry chuẩn mang "\Windows\system32\winload.efi" và "\Windows". Nguyên nhân: bcdboot dựng entry theo BCD-Template lưu trong chính ảnh (Windows\System32\config\BCD-Template); template của ảnh rút gọn này đã bị phía build ảnh sửa thành dạng hai gạch chéo, nên mọi ca cài dùng bcdboot với ảnh này đều nhận entry lỗi, bất kể hồ sơ CORE hay STANDARD — đó cũng là lý do ảnh gốc Microsoft (template lành) cài bằng tool vẫn boot bình thường. WinNTSetup tự dựng entry nên không dính lỗi này.
+
+Từ v0.7.25, ngay sau khi bcdboot thành công, mọi đường cài đều chạy thêm bước chuẩn hoá entry boot (hàm dùng chung disk::normalize_boot_entry trong qsu_common):
+- Đọc entry {default} trong BCD store trên phân vùng boot và ghi log nguyên trạng hai dòng path/systemroot TRƯỚC khi sửa — log thực địa của ca cài sẽ cho thấy tận mắt giá trị bcdboot vừa tạo.
+- Đặt lại path = "\Windows\system32\winload.efi" (UEFI) hoặc "\Windows\system32\winload.exe" (BIOS) và systemroot = "\Windows" bằng bcdedit /store.
+- Áp dụng ở cả ba điểm gọi bcdboot: engine chế độ wipeDisk/rebuild; finalize_boot dùng chung (engine cài theo phân vùng + module cài theo phân vùng); module chế độ wipeDisk.
+- Bước chuẩn hoá chỉ sửa hai phần tử trên; nếu bcdedit lỗi, log ghi CẢNH BÁO và ca cài vẫn tiếp tục — kết quả thành bại của bcdboot không đổi.
+- Hồ sơ CORE/STANDARD, unattend và layout phân vùng giữ nguyên như v0.7.24.
+
+18. CORE VÀO THẲNG DESKTOP: KHÔI PHỤC SETUPCOMPLETE DỌN CỜ MẬT KHẨU (v0.7.26)
+
+Ca thực địa thành công của v0.7.25 (2026-11-20) vẫn còn một điểm dừng thủ công cuối cùng: bản Windows mới boot qua 0xEF, chạy hết pha setup, nhưng ở lần đăng nhập đầu AutoLogon bị chặn ở màn hình "The user's password must be changed before signing in" — đúng đánh đổi đã ghi ở mục 15 (unattend chỉ chứa pha oobeSystem nên không có lệnh nào dọn cờ "phải đổi mật khẩu ở lần đăng nhập đầu" cho tài khoản tạo từ unattend). Kỹ thuật viên phải bấm OK rồi để trống cả ba ô mật khẩu mới vào được desktop — chưa đạt trọn vẹn tiêu chí cài TỰ ĐỘNG.
+
+Từ v0.7.26, hồ sơ CORE khôi phục đúng cơ chế của v0.7.21 mà v0.7.22 đã bỏ: sau khi bung ảnh, engine WinPEInstall (và module Cài Đặt Win=WinPE ở bước ghi unattend) ghi thêm một file Windows\Setup\Scripts\SetupComplete.cmd TỐI THIỂU — chỉ một dòng lệnh "net user <tên tài khoản admin> /logonpasswordchg:no". Windows chạy SetupComplete.cmd bằng quyền SYSTEM ở cuối pha setup, TRƯỚC lần đăng nhập đầu tiên, nên cờ được dọn kịp và AutoLogon vào thẳng desktop. Nếu ảnh đã có sẵn SetupComplete.cmd (từ bộ tuỳ biến của ảnh), tool NỐI thêm dòng lệnh vào cuối file chứ không ghi đè nội dung sẵn có.
+
+Vì sao cơ chế này an toàn để đưa lại: nó từng bị loại ở v0.7.22 trong quá trình loại trừ lỗi 0xEF theo hướng "giữ đúng công thức WinNTSetup tối thiểu". Chẩn đoán ngày 2026-11-20 (mục 17) đã chốt thủ phạm 0xEF là entry boot do bcdboot dựng theo BCD-Template đã bị sửa trong ảnh — KHÔNG phải SetupComplete, không phải unattend, không phải agent hậu cài. Cơ chế SetupComplete vì thế được minh oan hoàn toàn và được khôi phục nguyên trạng cho hồ sơ CORE.
+
+Phạm vi thay đổi của v0.7.26 chỉ nằm ở hồ sơ CORE:
+- Hồ sơ STANDARD không đổi: cờ mật khẩu vẫn được dọn bằng hai lệnh FirstLogonCommands trong unattend đầy đủ như trước.
+- Hồ sơ CORE vẫn giữ: unattend chỉ pha oobeSystem, không inject driver, không chép WinRE — chỉ thêm file SetupComplete.cmd tối thiểu nói trên; từ v0.7.32 có thêm bước tự cài ứng dụng cơ bản như hồ sơ standard (PostInstall.ps1 + lệnh FirstLogonCommands). Log của engine/module có dòng "[Cơ chế] Hồ sơ CORE (v0.7.26): đã ghi SetupComplete.cmd tối thiểu ..." để đối chiếu khi nghiệm thu.
+- Đánh đổi "có thể gặp màn hình đổi mật khẩu ở lần đăng nhập đầu" ở mục 15 nay ĐÃ HẾT: ca cài CORE từ v0.7.26 vào thẳng desktop bằng AutoLogon. Các đánh đổi còn lại của mục 15 (không đặt trước tên máy và múi giờ) giữ nguyên.
+
+19. THÔNG BÁO TRẠNG THÁI CÀI ĐẶT QUA TELEGRAM / ZALO RELAY (v0.7.27)
+
+Từ v0.7.27 wizard có thêm tab "Thông báo": kỹ thuật viên bật thông báo và cấu hình một hoặc cả hai kênh để nhận trạng thái ca cài trên điện thoại, không phải ngồi canh máy:
+- Kênh Telegram: bot Telegram của CHÍNH kỹ thuật viên (tạo qua @BotFather trên Telegram). Tab có nút "Lấy Chat ID" — kỹ thuật viên nhắn trước một tin bất kỳ cho bot của mình, wizard đọc getUpdates của Bot API và tự điền Chat ID kèm tên người gửi — và nút "Gửi thử Telegram". Bot Token và Chat ID chỉ lưu trong settings.json cạnh wizard.
+- Kênh Zalo qua relay Golden Farm: một relay nhỏ chạy trên chính server của đơn vị (cạnh bot Zalo Golden Farm) nhận trạng thái rồi chuyển tiếp vào Zalo của kỹ thuật viên. Wizard và engine chỉ POST về địa chỉ relay kèm khoá bí mật (Relay URL + Relay Secret khai trong tab); bộ công cụ không đăng nhập Zalo và không giữ phiên Zalo nào.
+- Tin BẮT ĐẦU do wizard gửi ngay khi staging hoàn tất — máy còn ở Windows hiện tại, mạng đầy đủ — qua cả hai kênh đã cấu hình. Tin CÀI XONG / LỖI do engine trong WinPE gửi và CHỈ đi qua kênh Zalo relay: ngay lúc staging, wizard dùng Relay Secret xin trước một TOKEN DÙNG MỘT LẦN từ relay (hết hạn tối đa 12 giờ, tối đa 3 tin) và ghi token đó vào stage.json; engine dùng token để gửi đúng tin kết thúc của ca. Relay Secret dài hạn và Bot Token Telegram KHÔNG BAO GIỜ vào stage.json hay file log.
+- Nội dung mọi tin chỉ gồm: loại trạng thái (bắt đầu / cài xong / lỗi kèm bước dừng), tên máy và thời gian. Không gửi bất kỳ thông tin đăng nhập nào — không mật khẩu, không ID/mật khẩu công cụ điều khiển từ xa.
+- Mọi lần gửi đều là best-effort với timeout ngắn (8 giây): gửi lỗi chỉ ghi CẢNH BÁO vào log, không chặn ca cài, không đổi mã thoát của engine, không chặn reboot hay màn hình giữ lỗi. Trong WinPE tin chỉ đi được khi WinPE có driver mạng và với tới được địa chỉ relay (cùng LAN / Tailscale); không có mạng thì ca cài vẫn chạy bình thường, chỉ thiếu tin kết thúc.
+- Nút "Lưu cấu hình thông báo" ghi 5 khoá (notifyEnabled, telegramBotToken, telegramChatId, zaloRelayUrl, zaloRelaySecret) vào settings.json tại đúng vị trí khoá, giữ nguyên các khoá khác, đồng thời cập nhật bản cấu hình trong bộ nhớ để ca staging bắt đầu ngay sau đó dùng đúng giá trị vừa lưu.
+
+20. TIỀN KIỂM EFI TRƯỚC KHI CÀI THEO PHÂN VÙNG + BỐ CỤC CỬA SỔ MODULE WINPE (v0.7.28)
+
+- Bối cảnh: ca thực địa 2026-11-26, cài bằng module Cài Đặt Win = WinPE trên WinPE USB vào phân vùng C: có sẵn của một đĩa GPT (Toshiba 465.8 GB) chỉ có đúng một phân vùng thường — đĩa KHÔNG có phân vùng EFI System. DISM bung ảnh xong 100% mới thất bại ở bước chốt boot: "không tìm thấy phân vùng EFI System (GUID loại C12A7328-F81F-11D2-BA4B-00A0C93EC93B) trên đĩa 0". Lỗi này thấy trước được hoàn toàn ngay từ lúc chọn đích.
+- Từ v0.7.28, TRƯỚC khi format/bung ảnh, cả module WinPE (ở bước dựng kế hoạch cài) lẫn wizard (ở bước kiểm tra trước staging — chỉ với chế độ preserve và firmware UEFI) đều chạy cùng một tiền kiểm: tìm đĩa vật lý chứa phân vùng đích/OS trong liệt kê của thư viện dùng chung; nếu đĩa là GPT và không có phân vùng EFI System (phán quyết theo loại phân vùng EFI trong liệt kê — cùng nguồn dữ liệu mà bước chốt boot dùng) thì DỪNG NGAY bằng hộp thoại nói rõ đĩa đích chưa có phân vùng EFI nên không tạo được boot UEFI, kèm đường xử lý: chọn dòng TOÀN BỘ Ổ ĐĨA để xoá & chia lại từ đầu (tool tự tạo EFI/MSR/Recovery/Windows), hoặc chọn đích trên đĩa đã có sẵn phân vùng EFI System (ở wizard: chuyển chế độ xoá toàn bộ đĩa hoặc chỉ xoá phân vùng hệ thống).
+- Đĩa liệt kê bằng đường dự phòng (danh sách phân vùng có thể thiếu phân vùng EFI không có ký tự ổ) được BỎ QUA tiền kiểm để tránh chặn nhầm; ca như vậy vẫn còn chốt chặn cuối là bước chốt boot sau khi bung ảnh như trước. Ba chế độ phân vùng, định danh đĩa bằng serial, xác nhận phá huỷ bằng gõ serial và mọi hành vi khác của engine giữ nguyên.
+- Cùng bản: cửa sổ module Cài Đặt Win = WinPE được làm lại bố cục theo chuẩn giao diện chung: thu về 1000×760 cho vừa màn hình 1024×768 của WinPE (bản cũ 1060×940 tràn cả mép phải lẫn mép dưới), năm khung nhóm có tiêu đề — Nguồn cài đặt / Phiên bản / Ổ đĩa đích / Thông tin thiết lập / Tiến trình và nhật ký — lưới thông tin tài khoản với nhãn căn trái thẳng cột và ô nhập thẳng hàng (Tên máy, Tài khoản quản trị, Mật khẩu, Nhập lại mật khẩu), hàng nút dưới cùng căn phải với BẮT ĐẦU CÀI ĐẶT là nút chính duy nhất. Chỉ vị trí/kích thước/nhóm thay đổi; control, logic sự kiện và luồng cài đặt giữ nguyên.
+
+21. TỰ ĐỘNG GHI NHỚ MẠNG WI-FI CŨ + QUÉT MÃ QR LIÊN KẾT TELEGRAM/ZALO/README + HẬU CÀI TỰ BẬT ULTRAVIEWER (v0.7.29)
+
+- Tự động ghi nhớ và khôi phục mạng Wi-Fi cũ (áp dụng cho cả hồ sơ STANDARD và CORE):
+  + Lúc staging trên Windows cũ: wizard dùng thư viện chung qsu_common::wifi đọc toàn bộ hồ sơ Wi-Fi đã lưu từ C:\ProgramData\Microsoft\Wlansvc\Profiles\Interfaces (dự phòng netsh wlan show profiles), tự xuất ra staging\WifiProfiles\*.xml và ghi tên mạng Wi-Fi đang kết nối (active SSID) vào active_ssid.txt. Mật khẩu Wi-Fi không bao giờ ghi vào log hay stage.json; máy bàn không có Wi-Fi thì tự bỏ qua.
+  + Trong WinPE (WinPEInstall.exe): engine chuyển WifiProfiles vào ProgramData\QSU\WifiProfiles của bản Windows mới, khoá ACL chỉ cho SYSTEM và Administrators, đồng thời xoá sạch ngay bản tạm trong staging trên ổ Data.
+  + Khôi phục và tự xoá file XML: engine gắn khối lệnh khôi phục Wi-Fi vào Windows\Setup\Scripts\SetupComplete.cmd cho cả hồ sơ CORE lẫn STANDARD — khởi động wlansvc, nạp từng file *.xml bằng netsh wlan add profile user=all, kết nối lại mạng active_ssid.txt và xoá ngay các file XML chứa key=clear. Với hồ sơ STANDARD, nếu card Wi-Fi nhận driver muộn ở lần đăng nhập đầu, PostInstall.ps1 chạy lượt nạp vét cuối rồi xoá sạch 100% thư mục WifiProfiles trước khi tải ứng dụng.
+- Bộ tạo và hiển thị mã QR thuần Rust + Win32 GDI (qsu_common::qr) ngay trên tab "Thông báo":
+  + Nút "QR Đọc README": mở cửa sổ mã QR dẫn tới tài liệu README & hướng dẫn cấu hình đầy đủ của dự án trên GitHub để kỹ thuật viên quét bằng Zalo/Camera điện thoại đọc song song khi thao tác.
+  + Nút "Hiện QR Telegram": tự gọi getMe lấy @username của bot (hoặc bot mặc định), sinh mã phiên ngắn (dạng QSU_xxxxxx) và vẽ mã QR https://t.me/<bot>?start=<mã_phiên>. Kỹ thuật viên quét QR trên điện thoại và bấm Start trong Telegram, sau đó bấm "Lấy Chat ID" — wizard ưu tiên khớp đúng tin nhắn mang mã phiên vừa quét.
+  + Nút "QR Liên kết / Nạp từ ĐT" và "Nhận cấu hình QR": hỗ trợ cài trên PC khách từ xa mà không cần gõ tay hay lưu Token/Secret dài hạn xuống đĩa máy khách — quét QR liên kết phiên với Relay từ điện thoại rồi bấm "Nhận cấu hình QR" để nạp cấu hình (hoặc once_token dùng một lần) vào RAM cho riêng ca cài hiện tại.
+- Hậu cài tự động mở sẵn cửa sổ UltraViewer & báo tin khi lên Desktop (hồ sơ STANDARD):
+  + PostInstall.ps1 ưu tiên dùng bộ cài offline hợp lệ (nếu đã có sẵn trong ProgramData\QSU\Installers hoặc ProgramData\QSU\custom) trước khi tải từ Internet.
+  + Ngay sau khi cài xong UltraViewer, script tự khởi động dịch vụ UltraViewService và bật cửa sổ UltraViewer_Desktop.exe lên màn hình Desktop để sẵn sàng nhận kết nối từ xa, sau đó gửi thông báo hoàn tất hậu cài qua cả Telegram lẫn Zalo Relay (bằng once_token trong RelayNotify.json; hoàn toàn không gửi mật khẩu hay thông tin nhạy cảm).
+
+22. ĐƯỜNG VÀO SAU CÀI: REMOTE DESKTOP + TAILSCALE (v0.7.30)
+
+- Bối cảnh: ca cài từ xa mà kỹ thuật viên không có mặt cạnh máy — Windows mới cài xong mà không có sẵn đường vào thì phải chờ người tại chỗ đăng nhập lần đầu. Từ v0.7.30, tab "Tuỳ chọn cài đặt" có mục 5 "ĐƯỜNG VÀO SAU CÀI (CHỈ KHI CÀI MỚI)" với ô tick bật cơ chế (mặc định BẬT; trạng thái bật/tắt được ghi nhớ trong settings.json qua khoá defaultReentryEnabled — auth key KHÔNG bao giờ được lưu) và ô nhập auth key Tailscale (che ký tự). Mục này chỉ hiện khi chọn Cài mới; cài đè giữ nguyên Windows đang chạy nên không áp dụng.
+- Điều kiện RDP được tính ngay ở wizard và nói rõ trước khi bắt đầu: bản Windows đích thuộc họ Home (Edition "Core*" hoặc tên chứa "Home") không làm RDP host được nên bỏ qua RDP; tài khoản admin để trống mật khẩu thì RDP không đăng nhập qua mạng được nên cũng bỏ qua RDP — cả hai trường hợp đều cảnh báo ngay trên giao diện và nhắc lại trong hộp xác nhận cuối (Tailscale vẫn áp dụng nếu có auth key). Auth key chứa ký tự ngoài chữ/số và các dấu - _ . : bị chặn ngay ở wizard.
+- Luồng dữ liệu và kỷ luật bí mật: stage.json chỉ mang ba cờ reentryEnabled / reentryRdp / reentryTailscale. Auth key KHÔNG vào stage.json, KHÔNG vào log, KHÔNG vào báo cáo — wizard ghi key vào file riêng reentry.key trong thư mục staging; engine trong WinPE đọc file đó, nhúng key duy nhất vào script Reentry.cmd rồi xoá file staging (ghi đè rỗng trước khi xoá, cùng cách xử lý file Wi-Fi XML chứa mật khẩu).
+- Engine (áp dụng cho cả hồ sơ STANDARD lẫn CORE): sinh Reentry.cmd vào ProgramData\QSU của Windows mới (ACL chỉ SYSTEM + Administrators) và nối một dòng call vào Windows\Setup\Scripts\SetupComplete.cmd — cùng bề mặt hợp nhất với khối khôi phục Wi-Fi và SetupComplete tối thiểu của hồ sơ CORE, không thay thế chúng. Lỗi ở bước này chỉ ghi cảnh báo vào log, không làm hỏng ca cài.
+- Reentry.cmd chạy một lần ở cuối giai đoạn setup (tài khoản SYSTEM): bật Remote Desktop (fDenyTSConnections = 0, GIỮ NGUYÊN NLA UserAuthentication = 1, dịch vụ TermService đặt tự khởi động, mở nhóm tường lửa Remote Desktop bằng tên rule chuẩn RemoteDesktop*) khi cờ RDP bật; cài Tailscale im lặng từ bộ cài *tailscale*.msi/.exe trong ProgramData\QSU\custom (nếu có); cài thêm sremote từ bộ cài *sremote*.msi/.exe trong custom (nếu có — đường remote dự phòng khi máy đích không có RDP host, v0.7.43; chỉ có file .zip thì ghi vào báo cáo chứ không tự cài) rồi chạy tailscale up --authkey <key> --hostname <tên máy wizard đặt> --unattended, thử lại tối đa 10 lần chờ mạng; ghi các dòng trạng thái "RDP: ...", "Tailscale: ..." và "SRemote: ..." vào ReentryReport.txt trong thư mục log trên ổ Data (tìm ổ bằng marker .qsu_data_drive) và một bản trong ProgramData\QSU; cuối cùng TỰ XOÁ chính nó (script chứa auth key) dù các bước thành công hay thất bại. Mọi lệnh trong script đều nuốt output — auth key không xuất hiện trong bất kỳ log hay báo cáo nào.
+- Giới hạn: không có bộ cài Tailscale trong thư mục custom thì bước Tailscale bỏ qua (báo cáo ghi rõ); auth key hết hạn hoặc máy chưa có mạng thì join tailnet thất bại, báo cáo ghi rõ, quá trình cài vẫn hoàn tất bình thường. Cơ chế này không đụng vào cơ chế hậu cài UltraViewer/Chrome/7-Zip hiện có và không thu thập hay gửi bất kỳ thông tin đăng nhập nào của người dùng cuối.
+
+23. ĐÓNG DẤU PHIÊN BẢN (v0.7.43)
+
+- Từ v0.7.43, mọi bề mặt của bộ công cụ đều đóng dấu phiên bản lấy từ MỘT hằng số chung trong thư viện dùng chung qsu_common: tiêu đề cửa sổ và dòng log đầu tiên của wizard này, chân màn hình tiến trình và dòng log đầu tiên của engine WinPE, tiêu đề launcher, và dòng đầu của log hậu cài (PostInstall.log). Mọi ảnh chụp màn hình hay đoạn log gửi về đều đọc ra ngay bản build đang chạy, không phải suy luận gián tiếp như trước.
+- Cùng bản: tên file của bộ cài VLC trong thư mục đệm của hậu cài đổi từ VLC.exe thành VLCSetup.exe. Bộ cài VLC tự nhận diện tiến trình đang chạy theo tên file: file đệm trùng tên khiến nó tưởng VLC đang mở và tự kết thúc ở chế độ im lặng dù chưa cài gì (ca thực địa máy "vila" 04/12/2026). Đổi tên file đệm — nội dung bộ cài và mã băm kiểm chứng không đổi.
+
+24. NHẬT KÝ CHẨN ĐOÁN CỦA MODULE WINPE (v0.7.44)
+
+- Từ v0.7.44, module Cài Windows trong WinPE (CaiDatWinWinPE.exe) tự ghi nhật ký chẩn đoán ra file CaiDatWinWinPE.log nằm ngay cạnh file exe của module. Mỗi lần mở module là một phiên ghi nối tiếp vào cuối file, mở đầu bằng dòng tiêu đề mang số phiên bản; mỗi dòng nhật ký có giờ hệ thống kèm số mili-giây đã trôi qua từ lúc tiến trình bắt đầu, và được đẩy xuống đĩa ngay sau từng dòng — tiến trình có treo cứng thì các dòng đã ghi vẫn còn nguyên để đọc lại.
+- Các mốc được ghi: khởi động và nhận diện môi trường WinPE; dựng giao diện; từng pha của luồng liệt kê ổ đĩa (gồm từng lần gọi diskpart/vol kèm thời lượng và pha liệt kê đĩa vật lý); trạng thái khoá/mở khoá nút bấm; MỌI lần bấm nút — ghi TRƯỚC khi xử lý; các bước mở trình duyệt file tích hợp, gồm thời lượng đọc thông tin của từng ổ đĩa; mọi hộp thoại sắp hiện kèm nội dung rút gọn; lệnh đóng cửa sổ; và một dòng nhịp tim mỗi 2 giây ghi trạng thái bận/đang cài cùng số sự kiện giao diện đã xử lý.
+- Cách đọc khi module đứng hình: dòng mốc cuối cùng trong log chỉ đúng lời gọi đang kẹt. Nhịp tim vẫn chạy tiếp mà dòng mốc đứng yên thì luồng giao diện đang kẹt trong lời gọi đó; nhịp tim cũng dừng thì cả tiến trình đã kẹt. Gửi file CaiDatWinWinPE.log về kèm mô tả hiện tượng — chẩn đoán đi từ log, không đoán qua ảnh chụp màn hình.
+- Bản v0.7.44 là bản CHẨN ĐOÁN THUẦN: chỉ thêm nhật ký, không thay đổi hành vi liệt kê ổ đĩa, trình duyệt file hay logic cài đặt so với v0.7.43. Bối cảnh: ca thực địa 2026-12-05 trong WinPE Anhdv — module hiện đủ giao diện và dòng trạng thái liệt kê xong nhưng không thao tác nào có tác dụng, kể cả nút Đóng; nguyên nhân chính thức chờ file log của lần chạy thực địa tiếp theo.
+
+25. NHẬT KÝ CHẨN ĐOÁN BỔ SUNG: GHI LOẠI SỰ KIỆN (v0.7.45)
+
+- Bản v0.7.45 là bản CHẨN ĐOÁN THỨ HAI, vẫn chỉ thêm nhật ký, không đổi hành vi. Nhật ký thực địa của v0.7.44 (WinPE Anhdv, 05/12/2026) cho thấy module khởi động hoàn toàn bình thường: dựng giao diện xong trong 183 ms, liệt kê ổ đĩa xong trong khoảng 1 giây, refresh chạy trọn, các nút được mở khoá, nhịp tim chạy đều với trạng thái không bận — nhưng bộ đếm sự kiện tăng tới 734 trong khoảng 85 giây mà không một lần bấm nút nào tới được handler xử lý, kể cả nút Đóng. Bản v0.7.44 mới đếm số sự kiện chứ chưa ghi loại sự kiện, nên chưa phân định được cú bấm vật lý có tới cửa sổ hay không, hay tới mà không trở thành sự kiện bấm nút.
+- Từ v0.7.45, cùng file CaiDatWinWinPE.log ghi thêm từng sự kiện kèm LOẠI và control đích danh (khớp thì ghi tên control, không khớp ghi "unmatched"): nhấn/thả chuột trái và phải, bấm nút, bấm đúp, chọn trong danh sách, đóng cửa sổ, focus của danh sách đích và sự kiện phím. Sự kiện di chuột và vẽ lại vẫn chỉ được đếm vào bộ đếm của nhịp tim, không ghi từng dòng. Vì kỷ luật bí mật, log KHÔNG ghi ký tự đã gõ và KHÔNG ghi mã phím khi control đích là ô mật khẩu.
+- Ngay sau khi dựng giao diện, log còn ghi trạng thái hiển thị ban đầu của cửa sổ trình duyệt file tích hợp và của cửa sổ chính (IsWindowVisible) để loại trừ khả năng cửa sổ phụ hiện sẵn từ đầu che khuất cửa sổ chính.
+- Cách chạy ca chẩn đoán: mở module, bấm MỖI nút một lần thật chậm (Chọn file..., Nạp nguồn, Quét lại ổ đĩa, Đóng), chờ khoảng 10 giây rồi gửi file CaiDatWinWinPE.log về. Cách đối chiếu: có dòng nhấn/thả chuột trên một nút mà không có dòng bấm nút ngay sau thì sự kiện chuột đã tới cửa sổ nhưng không thành lệnh bấm; không có cả dòng nhấn chuột thì sự kiện không tới được cửa sổ module.
+
+26. NHẬT KÝ CHẨN ĐOÁN HÌNH HỌC: TOẠ ĐỘ CÚ NHẤN VÀ BẢNG RECT (v0.7.46)
+
+- Bản v0.7.46 là bản CHẨN ĐOÁN THỨ BA, vẫn chỉ thêm nhật ký, không đổi hành vi. Nhật ký thực địa của v0.7.45 (WinPE Anhdv, 05/12/2026) cho thấy: dòng kiểm tra ngay sau khi dựng giao diện ghi cửa sổ chính và mọi nút chính đều hiện và được mở khoá (nút Khởi động lại khoá là đúng thiết kế), cửa sổ trình duyệt file ẩn đúng thiết kế, khởi động và liệt kê ổ đĩa xong trong khoảng 760 mili-giây. Trong phiên có 52 sự kiện nhấn/thả chuột tới cửa sổ nhưng số lần bấm nút bằng 0 ở mọi nhịp tim, và không cú nhấn nào khớp một nút bấm — các cú nhấn khớp được chỉ rơi vào ô nhập đường dẫn driver và một nhãn thông tin, còn lại rơi vào nền cửa sổ. Tức cú bấm không rơi vào vùng trúng của nút nào dù nút hiện và mở; bản v0.7.45 chưa ghi toạ độ cú nhấn lẫn hình chữ nhật của các control nên chưa phân định được nguyên nhân: lệch toạ độ giữa vị trí vẽ và vị trí trúng, một control khác chồng lên nút, hay hình chữ nhật thật của nút bị dời đi.
+- Từ v0.7.46, mọi dòng nhấn/thả chuột trong CaiDatWinWinPE.log kèm toạ độ at=(x,y) tính tại thời điểm sự kiện: vị trí con trỏ được đổi về hệ toạ độ client của cửa sổ gốc chứa control đích (thư viện giao diện không đính toạ độ vào sự kiện nhấn chuột nên module tự tính bằng Win32 ngay khi xử lý sự kiện). Sau khi dựng giao diện và ở cuối mỗi lần làm mới giao diện, log ghi thêm bảng hình chữ nhật của các control chính — mỗi control một dòng "rect: <tên> x=.. y=.. w=.. h=.." trong cùng hệ toạ độ client của cửa sổ chính — gồm 8 nút chính, hai nút của cụm chuẩn bị/xác nhận, ô nhập nguồn, ô nhập driver, danh sách đích và nhãn thông tin nguồn, kèm kích thước vùng client của cửa sổ chính và một dòng DPI của cửa sổ chính lúc khởi động.
+- Cách đối chiếu: lấy toạ độ at= của cú bấm nhắm vào một nút, so với dòng rect của chính nút đó trong bảng gần nhất trước cú bấm. Toạ độ nằm ngoài rect của nút nhưng đúng chỗ nút hiện trên màn hình: lệch toạ độ vẽ/trúng. Toạ độ nằm trong rect của một control khác: control đó chồng lên nút. Rect của nút tự nó nằm lệch khỏi vị trí thiết kế: hình học của nút đã bị dời. Cách chạy ca chẩn đoán giữ nguyên như mục 25: mở module, bấm mỗi nút một lần thật chậm, chờ khoảng 10 giây, gửi file CaiDatWinWinPE.log về.
+
+27. SỬA LỖI BẤM NÚT TRONG WINPE VÀ NHẬT KÝ THỐNG NHẤT (v0.7.47)
+
+- Bản v0.7.47 là bản SỬA LỖI cho module Cài Đặt Win = WinPE, kèm quy định nhật ký mới cho cả bộ công cụ. Bối cảnh: ba log thực địa của các bản chẩn đoán v0.7.44–v0.7.46 (WinPE Anhdv, 05/12/2026) cho thấy module khởi động và liệt kê ổ đĩa bình thường, các nút hiện và mở khoá, DPI 96 (100%), hình chữ nhật của các nút ổn định đúng thiết kế, và toạ độ các cú nhấn chuột rơi đúng vào trong hình chữ nhật của nút đích — kể cả nút Đóng — nhưng sự kiện vẫn tới handler xử lý với handle không khớp một control nào và sự kiện bấm nút không bao giờ phát sinh: tầng hit-testing của Windows giao cú bấm cho một cửa sổ không phải nút bấm. Trong cùng phiên WinPE đó, wizard này (cùng thư viện giao diện) thao tác bình thường.
+- Đối chiếu code hai module: wizard có MỘT cửa sổ top-level, MỘT handler sự kiện duy nhất (closure bọc bắt panic) và không dùng Frame; module WinPE khác ở ba điểm cấu trúc: hai cửa sổ top-level với hai handler riêng (cửa sổ chính + cửa sổ trình duyệt file), năm Frame của thư viện giao diện phủ kín mọi cụm control (mỗi Frame là một cửa sổ con thật phủ đúng vùng chứa các nút; nhật ký các bản trước không phân biệt được cú bấm rơi vào Frame hay vào nền cửa sổ vì bảng tra tên không chứa chúng), và closure handler không bọc bắt panic.
+- Cách sửa — dựng lại module WinPE đúng mẫu wizard: trình duyệt file tích hợp thôi là cửa sổ riêng, chuyển thành panel gồm bảy control con của chính cửa sổ chính (mở panel thì ẩn các cụm chính, đóng thì khôi phục hiển thị theo chế độ); toàn module còn một cửa sổ và một handler duy nhất, closure bọc bắt panic như wizard; năm Frame chỉ còn vai trò trang trí và bị đẩy xuống đáy thứ tự z-order ngay sau khi dựng giao diện. Bảng tra tên trong nhật ký từ bản này gọi được tên cửa sổ chính và cả năm Frame, nên nếu còn cú bấm nào bị một cửa sổ phủ nuốt, log ghi đúng tên của nó. Mọi điểm ghi chẩn đoán của các bản v0.7.44–v0.7.46 giữ nguyên.
+- Nhật ký THỐNG NHẤT (quy định mới): từ bản này MỌI module trong bộ công cụ ghi vào MỘT file duy nhất "UtilityRebuild.log" ở thư mục gốc của bộ công cụ — module nào mở cũng ghi dòng tiêu đề phiên mang tên module và phiên bản, mỗi dòng gắn thẻ tên module. Module WinPE thôi ghi file riêng CaiDatWinWinPE.log: toàn bộ nhật ký chẩn đoán của nó nay nằm trong file thống nhất với thẻ [CaiDatWinWinPE]. Kỹ thuật viên chỉ cần gửi đúng một file UtilityRebuild.log cho mọi sự cố, của bất kỳ module nào.
+
+28. BƯỚC FORMAT CÓ GIỚI HẠN THỜI GIAN VÀ PROBE SAU FORMAT (v0.7.48)
+
+- Khi bước cài đặt cần format phân vùng Windows đích, engine (đường preserve) và module Cài Đặt Win = WinPE dùng CHUNG một cơ chế format trong thư viện chung — không còn hai bản sao như trước. Cơ chế thử format.com trước, gọi theo đường dẫn tuyệt đối trong thư mục hệ thống của WinPE thay vì trông vào PATH; không được mới chuyển sang diskpart dự phòng theo ký tự ổ, script có thêm dòng exit chốt cuối.
+- Cả hai đường đều có GIỚI HẠN 120 giây: quá hạn, tiến trình con bị huỷ và bước format dừng với dòng log ghi rõ, thay vì chờ vô hạn. Bối cảnh: thực địa 08/12/2026 trên máy ảo kiểm chứng chạy WinPE Anhdv — ảnh PE rút gọn không có format.com, đường diskpart chờ dịch vụ Virtual Disk vô hạn khiến bước format đứng im hơn 8 phút mà log không thêm dòng nào. Đây là cùng họ lỗi đã xử lý cho các lệnh diskpart đối chiếu ở v0.7.38 (một lệnh phụ trợ không bao giờ được treo bước chính), nay áp cho chính bước format.
+- Đường nào báo thành công cũng phải qua một probe: ghi rồi xoá một file tạm ở gốc phân vùng đích. Công cụ format thoát mã 0 nhưng phân vùng chưa ghi được (còn RAW, chưa sẵn sàng) vẫn tính là thất bại, và bước cài dừng tại bước format kèm đường dẫn log, không đi tiếp sang bung ảnh.
+
+29. QUYỀN CHO DISM VÀ SCRATCH TRÊN Ổ CỨNG (v0.7.49)
+
+- Trước khi gọi DISM bung ảnh, cả engine lẫn module Cài Đặt Win = WinPE đều chạy một bước chuẩn bị chung trong thư viện chung: kiểm tra năm privilege DISM cần (SeBackupPrivilege, SeRestorePrivilege, SeSecurityPrivilege, SeTakeOwnershipPrivilege, SeManageVolumePrivilege) trên token của chính tiến trình, BẬT những privilege đã có nhưng đang tắt, và ghi rõ từng privilege vào log thuộc nhóm nào — đã bật sẵn, vừa bật, hay không có trong token. Tiến trình DISM con thừa hưởng token này. Đầu ca cài, log cũng ghi dung lượng RAM của máy.
+- DISM được gọi kèm /ScratchDir trỏ vào thư mục QSU-Scratch trên chính phân vùng đích (tạo trước khi bung, xoá sau khi bung xong) thay vì vùng scratch mặc định trên ramdisk X: của WinPE.
+- Bối cảnh: thực địa 08/12/2026 trên máy ảo kiểm chứng chạy WinPE Anhdv — module mở từ phiên desktop của bản WinPE mod (không phải tài khoản SYSTEM như WinPE gốc) bị DISM báo Error 1314 "A required privilege is not held by the client" ngay ở khởi động; cùng lệnh DISM chạy từ CMD cùng phiên qua được bước quyền nhưng chết giữa chừng với Error 14 "Not enough memory resources are available" vì RAM máy ảo ít và scratch trên ramdisk quá nhỏ. Engine chạy dưới SYSTEM khi boot thẳng nên không lộ hai lỗi này; từ bản này cả hai đường đều có bước chuẩn bị như nhau và log tự ghi bằng chứng (dòng privilege + dòng RAM) cho mọi ca sau.
+
+30. LAUNCHER MỞ MODULE TRONG WINPE VÀ KHUNG DANH SÁCH ĐÍCH (v0.7.50)
+
+- Launcher UtilityRebuild từ bản này mở module theo môi trường: trong WinPE dùng verb "open" của ShellExecute thay cho "runas". Lý do: trên Windows thật "runas" cho token Administrator đầy đủ, nhưng trên các bản WinPE mod (điển hình Anhdv) đường "runas" sinh token bị tước ba privilege SeBackupPrivilege, SeRestorePrivilege, SeTakeOwnershipPrivilege — hệ quả là module Cài Đặt Win = WinPE mở qua launcher bị DISM báo Error 1314 ngay khi khởi động, dù bản .49 đã tự bật privilege (các privilege đó không còn bật được, AdjustTokenPrivileges trả lỗi 1300). Thực địa 08/12/2026 đối chứng dứt khoát: cùng module, mở qua launcher thì DISM chết 1314; mở trực tiếp trong thư mục modules thì cài trọn ca (format, bung ảnh 100%, chốt boot, sẵn sàng khởi động lại). Mở bằng "open" giữ nguyên token của phiên — cùng loại token mà CMD trong WinPE có. Trên Windows thường launcher vẫn dùng "runas" như trước. Việc phân biệt môi trường dùng đúng dấu hiệu khoá MiniNT trong registry như mọi nơi khác trong bộ công cụ.
+- Giao diện module Cài Đặt Win = WinPE: khung danh sách ổ đĩa đích được nới cao. Bố cục gốc cho màn hình 1024×768 giữ nguyên ở nhóm 1; nhóm 2 thu 6px và nhóm 3 bắt đầu sớm 6px nên ngay ở màn hình 768 danh sách cũng cao 68px thay vì 56px. Trên màn hình cao hơn 768, phần chiều cao dư (tối đa 120px) cộng hết vào danh sách đích và cửa sổ cao tương ứng, mọi nhóm phía dưới dịch xuống cùng một khoảng — ví dụ màn hình 864: danh sách cao 164px, thấy khoảng 6 dòng phân vùng thay vì ~1 dòng. Token giao diện (font, lề 16, lưới 8px, một nút chính) và mọi logic giữ nguyên.
+31. FONT CHỮ TRONG TRÌNH CHỌN Ổ ĐĨA/FILE VÀ ĐƯỜNG MỞ MODULE QUA LAUNCHER (v0.7.51)
+
+- Trình duyệt chọn ổ đĩa/file của module Cài Đặt Win = WinPE: hai danh sách (ổ đĩa, mục trong thư mục) trước đây không được gắn font nên dùng font mặc định của NWG — trong các bản WinPE rút gọn font đó bị thay thế bừa, chữ tiếng Việt vỡ dấu thành ký tự rác (thực địa 08/12/2026: "ổ cố định" hiện thành ký tự không đọc được, "[Thư mục]" cũng vỡ). Từ bản này mọi danh sách và combo của module (danh sách phiên bản, hai danh sách của trình duyệt file, combo ổ đĩa ở chế độ chuẩn bị) đều gắn font chuẩn Segoe UI của bộ công cụ (ui::font_normal); nhãn đường dẫn đang ở cũng chuyển từ Consolas sang Segoe UI vì tên thư mục tiếng Việt trên ổ dữ liệu cũng vỡ dấu dưới Consolas. Danh sách ổ đĩa trong panel cao thêm 12px (68px, thấy 3 dòng) và các control phía dưới dịch tương ứng. Riêng bảng danh sách ổ đĩa đích (ListView) giữ nguyên: NWG 1.0.13 không có API đổi font cho ListView và nó dùng font GUI mặc định của hệ thống — vốn hiển thị tiếng Việt đúng ở thực địa.
+- Đường mở module qua launcher trong WinPE: bản .50 đổi verb ShellExecute sang "open" nhưng thực địa 08/12/2026 10:18 cho thấy vẫn Error 1314 với đúng mẫu 2/5 privilege như "runas" — tức token bị tước ở khâu khác, chưa xác định được bằng suy luận. Từ bản này, trong WinPE launcher chạy module bằng CreateProcessW: tiến trình con kế thừa token của launcher nguyên vẹn, bỏ hẳn trung gian ShellExecute (CreateProcess lỗi mới lùi về "open"). Đồng thời cả launcher lẫn module đều ghi vào log thống nhất một dòng kiểm toán token lúc khởi động (hàm audit_token_privileges của qsu_common: từng privilege trong 5 privilege DISM cần là có-đang bật / có-đang tắt / vắng mặt) — đối chiếu hai dòng trong UtilityRebuild.log sẽ cho thấy token bị tước ở khâu nào nếu lỗi còn tái diễn. Trên Windows thường launcher vẫn dùng "runas" như trước.
+32. TOKEN BỊ TƯỚC QUYỀN TRONG WINPE VÀ CƠ CHẾ TỰ MỞ LẠI QUA SHELL (v0.7.52)
+
+- Kết quả đo của bản .51 (log thống nhất, ca 10:42 ngày 08/12/2026): launcher nhận diện đúng WinPE, chạy module bằng CreateProcess, token của launcher và của module giống hệt nhau — cả 5 privilege DISM cần đều có tên trong token ở trạng thái đang tắt. Nhưng khi module bật quyền, ba quyền cốt lõi SeBackupPrivilege, SeRestorePrivilege, SeTakeOwnershipPrivilege trả lỗi 1300 (ERROR_NOT_ALL_ASSIGNED) còn hai quyền kia bật bình thường, và DISM chết Error 1314. Cách giải thích khớp mọi dữ kiện: ba quyền đó mang dấu đã-tước (SE_PRIVILEGE_REMOVED) trong token — còn tên trong danh sách nhưng không bao giờ bật lại được bằng AdjustTokenPrivileges. Chuỗi khởi động qua launcher thừa hưởng token đã tước này; tiến trình do Explorer của WinPE mở trực tiếp (và CMD) mang token sạch nên cài được.
+- Từ bản này, dòng kiểm toán token ghi thêm attrs thô của từng privilege kèm dấu [ĐÃ TƯỚC] khi có, cộng một dòng danh tính token (user/SID, loại elevation, mức integrity) và một dòng tiến trình cha — ở cả launcher lẫn module — để đối chiếu các đường khởi động trong cùng một file log.
+- Cơ chế tự chữa của module Cài Đặt Win = WinPE: lúc khởi động trong WinPE, nếu phát hiện token có privilege DISM bị tước, module tự mở lại chính nó qua explorer.exe (tiến trình mới do shell tạo, nhận token của shell) rồi thoát; bản mở lại có token sạch thì cài bình thường. Tem chống lặp nằm ở thư mục tạm (120 giây; ramdisk tự sạch mỗi lần khởi động lại máy): nếu bản mở lại vẫn bị tước, module chạy tiếp bằng token hiện tại và để lỗi hiện rõ trong log thay vì lặp vô hạn. Mở trực tiếp trong thư mục modules không đổi hành vi (token đã sạch, không kích hoạt cơ chế này)."#;
 
 // ---------------------------------------------------------------------------
 // Trạng thái giao diện (luồng UI) + dựng cửa sổ
@@ -3408,6 +4210,10 @@ const GROUP_TAB2: u8 = 2;
 /// số co giãn dùng chung không cần thêm chỉ số mới.
 const GROUP_TAB3: u8 = 3;
 const GROUP_TAB4: u8 = 4;
+/// Sân tab 5 "Thông báo" (v0.7.27): trang cấu hình thông báo
+/// trạng thái — mọi control đều chiều cao cố định (không phần
+/// tử co giãn), `apply_layout` chỉ dịch/nở theo bề ngang.
+const GROUP_TAB5: u8 = 5;
 /// Kích thước ngoài tối thiểu của cửa sổ (áp qua WM_GETMINMAXINFO):
 /// dưới mức này các control bắt đầu thiếu chỗ thực sự.
 const MIN_WINDOW_W: i32 = 900;
@@ -3484,7 +4290,21 @@ struct Model {
     /// chụp lại trạng thái tick trước khi vẽ lại danh sách).
     parts_disk: Option<u32>,
     apply_tweaks: bool,
+    /// Hồ sơ CORE cho ảnh Windows rút gọn (Tiny11 Core) — v0.7.21:
+    /// unattend tối thiểu, xem `build_unattend`.
+    core_profile: bool,
+    /// Tab "Thông báo" (v0.7.27): đang có thao tác mạng chạy nền
+    /// (lấy Chat ID / gửi thử) — các nút của tab bị khoá cho tới
+    /// khi `refresh` nhận kết quả qua `Shared::notify_done`.
+    notify_busy: bool,
+    /// Vé riêng cho một ca cài đặt, không lưu trong settings.json.
+    qr_pending: Option<(qsu_common::notify::PairSession, Arc<std::sync::atomic::AtomicBool>)>,
+    qr_channel: Option<&'static str>,
+    paired_once_token: String,
     busy_ed: bool,
+    /// Một lượt quét tiền đề đang chạy (v0.7.41) — chống kích hoạt
+    /// trùng khi quét nay chạy theo nhu cầu thay vì lúc khởi động.
+    scan_running: bool,
     running: bool,
     last_clean: bool,
     log_rendered: usize,
@@ -3509,9 +4329,12 @@ struct Model {
 }
 
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     /// Khung tab + các trang (2 trang biểu mẫu ở v0.7.10, cộng 2
-    /// trang tài liệu ở v0.7.12). Giữ trong App để handle sống
+    /// trang tài liệu ở v0.7.12, cộng trang "Thông báo" ở
+    /// v0.7.27). Giữ trong App để handle sống
     /// cùng tiến trình như mọi control khác; NWG tự hiện/ẩn trang
     /// theo lựa chọn của người dùng và tự khớp kích thước trang khi
     /// khung đổi kích thước. `tabs`/`tab_opt` chỉ giữ quyền sở hữu
@@ -3526,6 +4349,9 @@ struct App {
     /// `layout_window` để đo kích thước trang như `tab_src`.
     tab_guide: nwg::Tab,
     tab_docs: nwg::Tab,
+    /// Trang "Thông báo" (v0.7.27) — được đọc trong
+    /// `layout_window` như hai trang tài liệu.
+    tab_notify: nwg::Tab,
     l_os: nwg::Label,
     l_boot: nwg::Label,
     l_data_info: nwg::Label,
@@ -3572,7 +4398,9 @@ struct App {
     lst_disk_parts: nwg::ListView,
     lbl_disk_warn: nwg::Label,
     lbl_serial_cap: nwg::Label,
+    btn_copy_serial: nwg::Button,
     inp_disk_serial: nwg::TextInput,
+    btn_paste_serial: nwg::Button,
     /// Dòng định danh đĩa đích đầy đủ (số đĩa — model — dung lượng
     /// — serial, KHÔNG cắt) ngay trên ô nhập serial (v0.7.17).
     lbl_disk_id: nwg::Label,
@@ -3580,8 +4408,33 @@ struct App {
     /// serial đĩa đích theo từng ký tự gõ (v0.7.17).
     lbl_serial_fb: nwg::Label,
     btn_tweaks: nwg::Button,
+    btn_core: nwg::Button,
+    /// Mục "Đường vào sau cài" (v0.7.30) trên tab Tuỳ chọn: nhãn
+    /// mục, ô tick bật cơ chế, nhãn + ô auth key Tailscale (che
+    /// ký tự) và nhãn cảnh báo theo ngữ cảnh.
+    lbl_reentry_sec: nwg::Label,
+    chk_reentry: nwg::CheckBox,
+    lbl_reentry_key: nwg::Label,
+    inp_ts_key: nwg::TextInput,
+    lbl_reentry_warn: nwg::Label,
     btn_start: nwg::Button,
     btn_close: nwg::Button,
+    /// Tab "Thông báo" (v0.7.27): ô bật thông báo, hai nhóm cấu
+    /// hình kênh (Telegram trực tiếp / Zalo qua relay), các nút
+    /// thao tác mạng và dòng trạng thái của tab.
+    chk_notify: nwg::CheckBox,
+    inp_tg_token: nwg::TextInput,
+    inp_tg_chat: nwg::TextInput,
+    inp_zalo_url: nwg::TextInput,
+    inp_zalo_secret: nwg::TextInput,
+    btn_tg_fetch: nwg::Button,
+    btn_tg_test: nwg::Button,
+    btn_zalo_test: nwg::Button,
+    btn_zalo_qr: nwg::Button,
+    btn_zalo_poll: nwg::Button,
+    btn_qr_readme: nwg::Button,
+    btn_notify_save: nwg::Button,
+    lbl_notify_status: nwg::Label,
     model: RefCell<Model>,
     shared: SharedRef,
 }
@@ -3596,11 +4449,15 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
 
     // --- Cửa sổ ---
     let mut window = Default::default();
+    let window_title = format!(
+        "Cài Đặt Windows Tự Động — Utility Rebuild v{}",
+        qsu_common::VERSION
+    );
     nwg::Window::builder()
-        .size((1036, 748))
+        .size((1036, 812))
         .position((120, 30))
-        .title("Cài Đặt Windows Tự Động — Utility Rebuild")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .title(&window_title)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -3654,6 +4511,8 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // cho mọi trang như nhau (EnumChildWindows trên WM_SIZE của
     // khung), nên hai trang mới không cần xử lý riêng nào khác
     // ngoài đăng ký vào bảng bố cục (sân GROUP_TAB3 / GROUP_TAB4).
+    // v0.7.27: thêm trang THỨ NĂM "Thông báo" (sân GROUP_TAB5) —
+    // cùng cơ chế, không xử lý riêng nào khác.
     let mut tabs = Default::default();
     nwg::TabsContainer::builder()
         .font(Some(font_normal))
@@ -3661,7 +4520,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut tabs)
         .expect("tabs");
     tabs.set_position(16, 60);
-    tabs.set_size(988, 523);
+    tabs.set_size(988, 587);
     let mut tab_src = Default::default();
     nwg::Tab::builder().text("Nguồn cài đặt").parent(&tabs).build(&mut tab_src).expect("tab");
     let mut tab_opt = Default::default();
@@ -3673,12 +4532,16 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     nwg::Tab::builder().text("Hướng dẫn").parent(&tabs).build(&mut tab_guide).expect("tab");
     let mut tab_docs = Default::default();
     nwg::Tab::builder().text("Tài liệu").parent(&tabs).build(&mut tab_docs).expect("tab");
+    // v0.7.27: trang "Thông báo" — trang biểu mẫu thứ ba, nối sau
+    // "Tài liệu" đúng thứ tự tạo.
+    let mut tab_notify = Default::default();
+    nwg::Tab::builder().text("Thông báo").parent(&tabs).build(&mut tab_notify).expect("tab");
     // Ép NWG khớp lại hai trang theo đúng kích thước khung thiết kế
     // (qua hàm xử lý WM_SIZE nội bộ của TabsContainer — SetWindowPos
     // gửi WM_SIZE đồng bộ) rồi đo client của trang: đó là mốc thiết
     // kế cho hai sân tab trong bảng bố cục.
-    tabs.set_size(989, 523);
-    tabs.set_size(988, 523);
+    tabs.set_size(989, 587);
+    tabs.set_size(988, 587);
     let (page_w, page_h) = {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
@@ -3707,7 +4570,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut txt_guide)
         .expect("textbox");
     txt_guide.set_position(8, 6);
-    txt_guide.set_size(961, 466);
+    txt_guide.set_size(961, 530);
     set_edit_style(txt_guide.handle.hwnd(), ES_READONLY);
 
     let docs_text = TAI_LIEU_TEXT.replace('\n', "\r\n");
@@ -3720,17 +4583,108 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .build(&mut txt_docs)
         .expect("textbox");
     txt_docs.set_position(8, 6);
-    txt_docs.set_size(961, 466);
+    txt_docs.set_size(961, 530);
     set_edit_style(txt_docs.handle.hwnd(), ES_READONLY);
+
+    // --- Tab 5 "Thông báo" (v0.7.27): cấu hình thông báo trạng
+    // thái cài đặt qua hai kênh của chính kỹ thuật viên — bot
+    // Telegram của họ và relay Zalo Golden Farm trên server của
+    // đơn vị. Giá trị khởi tạo từ settings được điền SAU khi App
+    // dựng xong (settings nạp ở cuối build_ui, như nút Core).
+    // Token/secret dùng ô nhập che ký tự (ES_PASSWORD) như ô mật
+    // khẩu ở tab 2; chúng chỉ lưu trong settings.json cạnh
+    // wizard, không vào log, không vào stage.json.
+    let _s5 = add_label!(&tab_notify, "5 — THÔNG BÁO TRẠNG THÁI CÀI ĐẶT", font_section, (8, 6), (560, 24));
+    let mut btn_qr_readme = Default::default();
+    nwg::Button::builder().text("QR Đọc README").font(Some(font_button)).parent(&tab_notify).build(&mut btn_qr_readme).expect("btn");
+    btn_qr_readme.set_position(799, 2);
+    btn_qr_readme.set_size(170, 32);
+    let mut chk_notify = Default::default();
+    nwg::CheckBox::builder()
+        .text("Bật thông báo trạng thái cài đặt (bắt đầu / cài xong / lỗi, kèm tên máy)")
+        .font(Some(font_normal))
+        .parent(&tab_notify)
+        .build(&mut chk_notify)
+        .expect("checkbox");
+    chk_notify.set_position(8, 34);
+    chk_notify.set_size(700, 24);
+
+    let _z_sec = add_label!(&tab_notify, "Liên kết bằng QR  •  Telegram và Zalo", font_section, (8, 68), (760, 24));
+    let _l_z_url = add_label!(&tab_notify, "Relay URL:", font_normal, (8, 100), (110, 22));
+    let mut inp_zalo_url = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_zalo_url).expect("input");
+    inp_zalo_url.set_position(124, 98);
+    inp_zalo_url.set_size(560, 24);
+    let mut btn_zalo_qr = Default::default();
+    nwg::Button::builder().text("Tạo QR liên kết").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_qr).expect("btn");
+    btn_zalo_qr.set_position(124, 134);
+    btn_zalo_qr.set_size(214, 32);
+    let mut btn_zalo_poll = Default::default();
+    nwg::Button::builder().text("Hủy liên kết").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_poll).expect("btn");
+    btn_zalo_poll.set_position(350, 134);
+    btn_zalo_poll.set_size(170, 32);
+    qsu_common::ui::make_primary(&btn_zalo_qr);
+    let _z_hint = add_label!(
+        &tab_notify,
+        "Quét QR bằng Zalo hoặc camera, kiểm tra mã và chọn kênh trên điện thoại. Máy tự nhận liên kết. Không cần nhập bot token hoặc Relay Secret.",
+        font_small, (8, 168), (961, 26)
+    );
+
+    let lbl_notify_status = add_label!(&tab_notify, "", font_normal, (8, 202), (961, 28));
+    let _tg_sec = add_label!(&tab_notify, "Cấu hình thủ công  •  Bỏ qua khi dùng QR", font_section, (8, 246), (760, 24));
+    let _l_tg_token = add_label!(&tab_notify, "Bot Token:", font_normal, (8, 278), (110, 22));
+    let mut inp_tg_token = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_tg_token).expect("input");
+    inp_tg_token.set_position(124, 276);
+    inp_tg_token.set_size(560, 24);
+    set_edit_style(inp_tg_token.handle.hwnd(), ES_PASSWORD);
+    let _l_tg_chat = add_label!(&tab_notify, "Chat ID:", font_normal, (8, 308), (110, 22));
+    let mut inp_tg_chat = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_tg_chat).expect("input");
+    inp_tg_chat.set_position(124, 306);
+    inp_tg_chat.set_size(200, 24);
+    let mut btn_tg_fetch = Default::default();
+    nwg::Button::builder().text("Lấy Chat ID").font(Some(font_button)).parent(&tab_notify).build(&mut btn_tg_fetch).expect("btn");
+    btn_tg_fetch.set_position(336, 302);
+    btn_tg_fetch.set_size(130, 32);
+    let mut btn_tg_test = Default::default();
+    nwg::Button::builder().text("Gửi thử Telegram").font(Some(font_button)).parent(&tab_notify).build(&mut btn_tg_test).expect("btn");
+    btn_tg_test.set_position(478, 302);
+    btn_tg_test.set_size(170, 32);
+    let _tg_hint = add_label!(
+        &tab_notify,
+        "Telegram trực tiếp cần Bot Token và Chat ID. Relay Secret chỉ dùng cho máy chủ Zalo cũ.",
+        font_small, (8, 376), (961, 24)
+    );
+
+    let _l_z_secret = add_label!(&tab_notify, "Relay Secret:", font_normal, (8, 346), (110, 22));
+    let mut inp_zalo_secret = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_zalo_secret).expect("input");
+    inp_zalo_secret.set_position(124, 344);
+    inp_zalo_secret.set_size(560, 24);
+    set_edit_style(inp_zalo_secret.handle.hwnd(), ES_PASSWORD);
+    let mut btn_zalo_test = Default::default();
+    nwg::Button::builder().text("Gửi thử Zalo").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_test).expect("btn");
+    btn_zalo_test.set_position(698, 340);
+    btn_zalo_test.set_size(170, 32);
+    let mut btn_notify_save = Default::default();
+    nwg::Button::builder().text("Lưu cấu hình thông báo").font(Some(font_button)).parent(&tab_notify).build(&mut btn_notify_save).expect("btn");
+    btn_notify_save.set_position(8, 408);
+    btn_notify_save.set_size(230, 36);
+    let _sec_note = add_label!(
+        &tab_notify,
+        "QR có hiệu lực 5 phút. Phiên nhận trạng thái kéo dài 12 giờ. Chỉ dùng Lưu cấu hình nếu muốn lưu thông tin nhập thủ công trên máy này.",
+        font_small, (8, 450), (961, 30)
+    );
 
     // --- Tab 1, mục 1: tiền đề ---
     let _s1 = add_label!(&tab_src, "1 — KIỂM TRA HỆ THỐNG", font_section, (8, 6), (420, 24));
-    let l_os = add_label!(&tab_src, "Ổ Cài Windows (OS): đang quét...", font_normal, (8, 34), (961, 20));
+    let l_os = add_label!(&tab_src, "Ổ cài Windows (OS): chưa quét", font_normal, (8, 34), (961, 20));
     let l_boot = add_label!(&tab_src, "Boot Mode: ...", font_normal, (8, 56), (961, 20));
     let _l_data = add_label!(&tab_src, "Ổ Chứa Dữ Liệu (Data):", font_normal, (8, 80), (262, 20));
     let l_data_info = add_label!(&tab_src, "", font_normal, (652, 80), (317, 20));
     let l_power = add_label!(&tab_src, "Nguồn điện: ...", font_normal, (8, 102), (961, 20));
-    let l_verdict = add_label!(&tab_src, "Kết luận: đang quét hệ thống...", font_normal, (8, 124), (961, 20));
+    let l_verdict = add_label!(&tab_src, "Chọn ISO hoặc bấm Quét lại để kiểm tra hệ thống.", font_normal, (8, 124), (961, 20));
 
     let mut cmb_data = Default::default();
     nwg::ComboBox::builder().parent(&tab_src).build(&mut cmb_data).expect("combo");
@@ -3755,7 +4709,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     btn_browse.set_size(150, 32);
     let _iso_hint = add_label!(
         &tab_src,
-        "Chọn một ISO trong danh sách (hoặc bấm Chọn ISO...) — wizard sẽ mount và đọc danh sách phiên bản.",
+        "Chọn ISO để xem các phiên bản Windows.",
         font_small, (652, 210), (317, 50)
     );
 
@@ -3871,12 +4825,22 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     // (v0.7.17): số đĩa — model — dung lượng — serial trọn vẹn
     // trên một dòng rộng hết trang, không bị cắt như trong ô chọn
     // đĩa; nội dung do `update_serial_ui` đổ theo đĩa đang chọn.
-    let lbl_disk_id = add_label!(&tab_opt, "", font_normal, (8, 300), (961, 22));
+    let lbl_disk_id = add_label!(&tab_opt, "", font_normal, (8, 300), (845, 22));
+    // (v0.7.60) Copy serial đầy đủ của đĩa đích + Dán vào ô xác
+    // nhận — không bắt gõ tay nhiều ký tự (anh chốt 30/12).
+    let mut btn_copy_serial = Default::default();
+    nwg::Button::builder().text("Copy serial").font(Some(font_button)).parent(&tab_opt).build(&mut btn_copy_serial).expect("btn");
+    btn_copy_serial.set_position(861, 298);
+    btn_copy_serial.set_size(108, 26);
     let lbl_serial_cap = add_label!(&tab_opt, "Nhập serial của ổ đĩa đích để xác nhận XOÁ TOÀN BỘ:", font_normal, (8, 328), (434, 22));
     let mut inp_disk_serial = Default::default();
     nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_opt).build(&mut inp_disk_serial).expect("input");
     inp_disk_serial.set_position(446, 326);
-    inp_disk_serial.set_size(214, 26);
+    inp_disk_serial.set_size(150, 26);
+    let mut btn_paste_serial = Default::default();
+    nwg::Button::builder().text("Dán").font(Some(font_button)).parent(&tab_opt).build(&mut btn_paste_serial).expect("btn");
+    btn_paste_serial.set_position(604, 326);
+    btn_paste_serial.set_size(60, 26);
     // LƯU Ý: ô nhập serial KHÔNG đặt ES_PASSWORD — serial phải
     // hiện rõ từng ký tự đang gõ để đối chiếu với dòng định danh
     // bên trên (khác hẳn hai ô mật khẩu ở dưới, có che).
@@ -3917,33 +4881,65 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     nwg::Button::builder().text("Tuỳ chỉnh Windows sau cài: TẮT").font(Some(font_button)).parent(&tab_opt).build(&mut btn_tweaks).expect("btn");
     btn_tweaks.set_position(8, 414);
     btn_tweaks.set_size(320, 32);
-    let lbl_stage_info = add_label!(&tab_opt, "", font_small, (340, 418), (629, 22));
+    // Nút bật/tắt hồ sơ CORE cho ảnh rút gọn (v0.7.21) — cùng mẫu
+    // nút tweaks: trạng thái nằm ở Model, nhãn nút phản ánh BẬT/TẮT.
+    let mut btn_core = Default::default();
+    nwg::Button::builder().text("Ảnh rút gọn (Tiny11 Core): TẮT").font(Some(font_button)).parent(&tab_opt).build(&mut btn_core).expect("btn");
+    btn_core.set_position(340, 414);
+    btn_core.set_size(320, 32);
+    let lbl_stage_info = add_label!(&tab_opt, "", font_small, (672, 418), (297, 22));
+
+    // Mục 5 — Đường vào sau cài (v0.7.30), chỉ hiện khi Cài mới:
+    // ô tick bật cơ chế + ô auth key Tailscale (che ký tự, KHÔNG
+    // lưu settings, KHÔNG vào stage.json/log) + nhãn cảnh báo
+    // theo ngữ cảnh (bản Home / mật khẩu trống / thiếu key).
+    let lbl_reentry_sec = add_label!(
+        &tab_opt,
+        "5 — ĐƯỜNG VÀO SAU CÀI (CHỈ KHI CÀI MỚI)",
+        font_section, (8, 452), (560, 24)
+    );
+    let mut chk_reentry = Default::default();
+    nwg::CheckBox::builder()
+        .text("Bật đường vào sau cài (RDP + Tailscale)")
+        .font(Some(font_normal))
+        .parent(&tab_opt)
+        .build(&mut chk_reentry)
+        .expect("chk");
+    chk_reentry.set_position(8, 480);
+    chk_reentry.set_size(330, 24);
+    let lbl_reentry_key = add_label!(&tab_opt, "Auth key Tailscale:", font_normal, (346, 482), (150, 22));
+    let mut inp_ts_key = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_opt).build(&mut inp_ts_key).expect("input");
+    inp_ts_key.set_position(500, 480);
+    inp_ts_key.set_size(469, 24);
+    set_edit_style(inp_ts_key.handle.hwnd(), ES_PASSWORD);
+    let lbl_reentry_warn = add_label!(&tab_opt, "", font_small, (8, 508), (961, 32));
 
     // --- Tiến trình + log + nút hành động (sân chính, GHIM dưới
     // khung tab — luôn nhìn thấy và bấm được ở cả hai tab) ---
     let mut bar_exec = Default::default();
     nwg::ProgressBar::builder().parent(&window).build(&mut bar_exec).expect("bar");
-    bar_exec.set_position(16, 593);
+    bar_exec.set_position(16, 657);
     bar_exec.set_size(640, 16);
     bar_exec.set_range(0..101);
     bar_exec.set_pos(0);
-    let lbl_exec = add_label!(&window, "", font_small, (668, 591), (336, 22));
+    let lbl_exec = add_label!(&window, "", font_small, (668, 655), (336, 22));
 
     let mut txt_log = Default::default();
     nwg::TextBox::builder().font(Some(font_small)).parent(&window).build(&mut txt_log).expect("log");
-    txt_log.set_position(16, 617);
+    txt_log.set_position(16, 681);
     txt_log.set_size(640, 80);
     set_edit_style(txt_log.handle.hwnd(), ES_READONLY);
 
     let mut btn_start = Default::default();
     nwg::Button::builder().text("TIẾN HÀNH CÀI ĐẶT").font(Some(font_button)).parent(&window).build(&mut btn_start).expect("btn");
-    btn_start.set_position(668, 617);
+    btn_start.set_position(668, 681);
     btn_start.set_size(336, 44);
     btn_start.set_enabled(false);
 
     let mut btn_close = Default::default();
     nwg::Button::builder().text("Đóng").font(Some(font_button)).parent(&window).build(&mut btn_close).expect("btn");
-    btn_close.set_position(668, 667);
+    btn_close.set_position(668, 731);
     btn_close.set_size(336, 32);
 
     let mut notice = Default::default();
@@ -4020,8 +5016,10 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     lay!(lst_disk_parts, GROUP_TAB2, XMode::Fixed, WMode::Grow, Some(FLEX_PARTS));
     lay!(lbl_disk_warn, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_disk_id, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_copy_serial, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_serial_cap, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(inp_disk_serial, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_paste_serial, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(lbl_serial_fb, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(_lc, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(inp_computer, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
@@ -4033,13 +5031,45 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     lay!(inp_pw2, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(_pw_note, GROUP_TAB2, XMode::ShiftRight, WMode::Fixed, None);
     lay!(btn_tweaks, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_core, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
     lay!(lbl_stage_info, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(lbl_reentry_sec, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(chk_reentry, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(lbl_reentry_key, GROUP_TAB2, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_ts_key, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
+    lay!(lbl_reentry_warn, GROUP_TAB2, XMode::Fixed, WMode::Grow, None);
     // Sân tab 3 — "Hướng dẫn" (v0.7.12): ô text duy nhất của trang,
     // nở theo cả hai chiều; chỉ số flex FLEX_TABS ở đây nghĩa là
     // "phần tử co giãn duy nhất của sân này" (xem hằng GROUP_TAB3).
     lay!(txt_guide, GROUP_TAB3, XMode::Fixed, WMode::Grow, Some(FLEX_TABS));
     // Sân tab 4 — "Tài liệu" (v0.7.12): cùng cấu trúc với tab 3.
     lay!(txt_docs, GROUP_TAB4, XMode::Fixed, WMode::Grow, Some(FLEX_TABS));
+    // Sân tab 5 — "Thông báo" (v0.7.27): biểu mẫu cấu hình — ô
+    // nhập nở theo bề ngang, nhãn/nút giữ nguyên; không phần tử
+    // co giãn theo chiều cao.
+    lay!(_s5, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_qr_readme, GROUP_TAB5, XMode::ShiftRight, WMode::Fixed, None);
+    lay!(chk_notify, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(_tg_sec, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(_l_tg_token, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_tg_token, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(_l_tg_chat, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_tg_chat, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_tg_fetch, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_tg_test, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(_tg_hint, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(_z_sec, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(_l_z_url, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_zalo_url, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(_l_z_secret, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(inp_zalo_secret, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_zalo_test, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_zalo_qr, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(btn_zalo_poll, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(_z_hint, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(btn_notify_save, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
+    lay!(lbl_notify_status, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
+    lay!(_sec_note, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
 
     // Căn cửa sổ vào vùng làm việc + thêm khung kéo giãn được. Khi
     // màn hình đủ lớn, kích thước client giữ NGUYÊN mốc thiết kế ở
@@ -4054,6 +5084,22 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let (settings, settings_err) = Settings::load(&exe_dir);
+    // v0.7.24: nút Core khởi tạo từ settings (defaultCoreProfile)
+    // và tự lưu lại mỗi lần bật/tắt — xem persist_core_default.
+    let core_default = settings.default_core_profile;
+    // v0.7.30: ô tick "Đường vào sau cài" khởi tạo từ settings
+    // (defaultReentryEnabled, mặc định BẬT) và tự lưu lại mỗi
+    // lần bật/tắt — auth key KHÔNG được lưu (nhập lại mỗi ca).
+    let reentry_default = settings.default_reentry_enabled;
+    // v0.7.27: giá trị tab "Thông báo" khởi tạo từ settings —
+    // điền vào các ô sau khi App dựng xong (như nhãn nút Core).
+    let notify_init = (
+        settings.notify_enabled,
+        settings.telegram_bot_token.clone(),
+        settings.telegram_chat_id.clone(),
+        settings.zalo_relay_url.clone(),
+        settings.zalo_relay_secret.clone(),
+    );
     let shared: SharedRef = Arc::new(Mutex::new(Shared::default()));
     if let Some(e) = &settings_err {
         shared
@@ -4063,8 +5109,9 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             .push_back(format!("CẢNH BÁO: {}", e));
     }
     let app = Rc::new(App {
+        _static_labels: vec![_t1, _t2, _s5, _tg_sec, _l_tg_token, _l_tg_chat, _tg_hint, _z_sec, _l_z_url, _l_z_secret, _z_hint, _sec_note, _s1, _l_data, _s2, _iso_hint, _l_cat, _s3, _s4, _lc, _lu, _lp, _lp2, _pw_note],
         notice,
-        tabs, tab_src, tab_opt, tab_guide, tab_docs,
+        tabs, tab_src, tab_opt, tab_guide, tab_docs, tab_notify,
         txt_guide, txt_docs,
         l_os, l_boot, l_data_info, l_power, l_verdict,
         cmb_data, lst_iso, lst_cat, lst_ed,
@@ -4073,10 +5120,13 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         inp_computer, inp_user, inp_pw1, inp_pw2,
         txt_log,
         btn_rescan, btn_browse, btn_fetch, btn_download,
-        btn_mode_inplace, btn_mode_clean, btn_tweaks, btn_start, btn_close,
+        btn_mode_inplace, btn_mode_clean, btn_tweaks, btn_core, btn_start, btn_close,
+        lbl_reentry_sec, chk_reentry, lbl_reentry_key, inp_ts_key, lbl_reentry_warn,
         btn_part_preserve, btn_part_wipe, btn_part_rebuild,
-        lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, inp_disk_serial,
+        lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, btn_copy_serial, inp_disk_serial, btn_paste_serial,
         lbl_disk_id, lbl_serial_fb,
+        chk_notify, inp_tg_token, inp_tg_chat, inp_zalo_url, inp_zalo_secret,
+        btn_tg_fetch, btn_tg_test, btn_zalo_test, btn_zalo_qr, btn_zalo_poll, btn_qr_readme, btn_notify_save, lbl_notify_status,
         model: RefCell::new(Model {
             settings,
             exe_dir,
@@ -4097,7 +5147,13 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             rebuild_checks_disk: None,
             parts_disk: None,
             apply_tweaks: false,
+            core_profile: core_default,
+            notify_busy: false,
+            qr_pending: None,
+            qr_channel: None,
+            paired_once_token: String::new(),
             busy_ed: false,
+            scan_running: false,
             running: false,
             last_clean: false,
             log_rendered: 0,
@@ -4107,6 +5163,27 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             design_page: (page_w, page_h),
         }),
         shared,
+    });
+    if core_default {
+        app.btn_core.set_text("Ảnh rút gọn (Tiny11 Core): BẬT");
+    }
+    // v0.7.27: điền cấu hình thông báo đã nạp vào các ô của tab 5.
+    app.chk_notify.set_check_state(if notify_init.0 {
+        nwg::CheckBoxState::Checked
+    } else {
+        nwg::CheckBoxState::Unchecked
+    });
+    app.inp_tg_token.set_text(&notify_init.1);
+    app.inp_tg_chat.set_text(&notify_init.2);
+    app.inp_zalo_url.set_text(&notify_init.3);
+    app.inp_zalo_secret.set_text(&notify_init.4);
+    app.btn_zalo_poll.set_enabled(false);
+    app.lbl_notify_status.set_text("Để dùng QR chung, nhập Relay URL rồi bấm Tạo QR liên kết.");
+    // v0.7.30: trạng thái ban đầu của ô tick đường vào sau cài.
+    app.chk_reentry.set_check_state(if reentry_default {
+        nwg::CheckBoxState::Checked
+    } else {
+        nwg::CheckBoxState::Unchecked
     });
     finish_build(window, app)
 }
@@ -4132,6 +5209,7 @@ fn finish_build(window: nwg::Window, app: Rc<App>) -> (nwg::Window, Rc<App>) {
     }
     // Khối chọn chế độ phân vùng + đĩa đích chỉ hiện ở chế độ Cài mới
     update_part_ui(&app);
+    update_reentry_warn(&app);
     // v0.7.9: chặn kích thước tối thiểu khi người dùng kéo giãn cửa
     // sổ, và chạy bố cục thích ứng lần đầu (cửa sổ đã được
     // `adapt_window_frame` đặt kích thước/vị trí trong build_ui;
@@ -4169,6 +5247,15 @@ fn shift_window_for_exec(app: &Rc<App>) {
         Some(h) => h,
         None => return,
     };
+    // Trong launcher, toạ độ con tính theo khung, không theo màn hình.
+    unsafe {
+        let frame = GetParent(hwnd);
+        if !frame.is_null() {
+            use winapi::um::winuser::{PostMessageW, WM_VSCROLL, SB_BOTTOM};
+            PostMessageW(frame, WM_VSCROLL, SB_BOTTOM as usize, 0);
+            return;
+        }
+    }
     unsafe {
         let mut work: RECT = std::mem::zeroed();
         if SystemParametersInfoW(
@@ -4515,9 +5602,11 @@ fn layout_window(app: &Rc<App>) {
         // (cả bốn trang luôn bằng nhau vì NWG khớp mọi trang con
         // theo cùng một vùng hiển thị của khung, nhưng đo riêng
         // từng trang thì đúng ngay cả khi một trang đang ẩn).
+        // v0.7.27: đo thêm trang "Thông báo" cùng cách.
         for (tab, group) in [
             (&app.tab_guide, GROUP_TAB3),
             (&app.tab_docs, GROUP_TAB4),
+            (&app.tab_notify, GROUP_TAB5),
         ] {
             if let Some(th) = tab.handle.hwnd() {
                 let (tw, thg) = unsafe {
@@ -4554,6 +5643,14 @@ fn update_part_ui(app: &Rc<App>) {
     set_ctrl_visible(&app.btn_part_preserve.handle, clean);
     set_ctrl_visible(&app.btn_part_wipe.handle, clean);
     set_ctrl_visible(&app.btn_part_rebuild.handle, clean);
+    // Mục "Đường vào sau cài" (v0.7.30) chỉ dành cho Cài mới:
+    // cài đè giữ nguyên Windows đang chạy nên không có giai
+    // đoạn setup để gắn Reentry.cmd.
+    set_ctrl_visible(&app.lbl_reentry_sec.handle, clean);
+    set_ctrl_visible(&app.chk_reentry.handle, clean);
+    set_ctrl_visible(&app.lbl_reentry_key.handle, clean);
+    set_ctrl_visible(&app.inp_ts_key.handle, clean);
+    set_ctrl_visible(&app.lbl_reentry_warn.handle, clean);
     let show_disk = clean && mode != PartMode::Preserve;
     set_ctrl_visible(&app.lbl_disk_cap.handle, show_disk);
     set_ctrl_visible(&app.cmb_disk.handle, show_disk);
@@ -4561,7 +5658,9 @@ fn update_part_ui(app: &Rc<App>) {
     set_ctrl_visible(&app.lst_disk_parts.handle, show_disk);
     set_ctrl_visible(&app.lbl_disk_warn.handle, show_disk);
     set_ctrl_visible(&app.lbl_serial_cap.handle, show_disk);
+    set_ctrl_visible(&app.btn_copy_serial.handle, show_disk);
     set_ctrl_visible(&app.inp_disk_serial.handle, show_disk);
+    set_ctrl_visible(&app.btn_paste_serial.handle, show_disk);
     set_ctrl_visible(&app.lbl_disk_id.handle, show_disk);
     set_ctrl_visible(&app.lbl_serial_fb.handle, show_disk);
     if show_disk {
@@ -4579,6 +5678,55 @@ fn update_part_ui(app: &Rc<App>) {
             PartMode::Preserve => {}
         }
     }
+}
+
+/// Bản Windows đích có làm RDP host được không (v0.7.30):
+/// họ Home (Edition của DISM là "Core*", tên hiển thị chứa
+/// "Home") không có Remote Desktop host; Pro / Enterprise /
+/// Education thì có. Dùng cho mục "Đường vào sau cài".
+fn edition_supports_rdp(e: &EditionInfo) -> bool {
+    let hay = format!("{} {}", e.name, e.edition).to_lowercase();
+    !hay.contains("home") && !hay.contains("core")
+}
+
+/// Cảnh báo trực tiếp của mục "Đường vào sau cài" (v0.7.30)
+/// trên tab Tuỳ chọn: tính lại từ trạng thái hiện tại của ô
+/// tick, bản Windows đang chọn và hai ô mật khẩu/key. Đây chỉ
+/// là cảnh báo hiển thị — quyết định cuối (cờ trong
+/// stage.json) được tính lại trong `on_start_inner` từ cùng
+/// các dữ kiện này.
+fn update_reentry_warn(app: &Rc<App>) {
+    let (clean, ed_home) = {
+        let m = app.model.borrow();
+        let ed = app
+            .lst_ed
+            .selection()
+            .and_then(|i| m.editions.get(i))
+            .map(|e| !edition_supports_rdp(e));
+        (m.mode_clean, ed)
+    };
+    if !clean {
+        app.lbl_reentry_warn.set_text("");
+        return;
+    }
+    if app.chk_reentry.check_state() != nwg::CheckBoxState::Checked {
+        app.lbl_reentry_warn.set_text("Đang TẮT: Windows mới cài xong sẽ không tự mở đường vào — ca cài từ xa phải có người cạnh máy để đăng nhập lần đầu.");
+        return;
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if ed_home == Some(true) {
+        notes.push("Bản Windows đang chọn thuộc họ Home — không làm RDP host được, sẽ BỎ QUA RDP (Tailscale vẫn áp dụng nếu có auth key).".to_string());
+    }
+    if app.inp_pw1.text().is_empty() {
+        notes.push("Tài khoản admin đang TRỐNG mật khẩu — RDP sẽ không đăng nhập qua mạng được. Hãy đặt mật khẩu ở mục tài khoản phía trên, hoặc dựa vào Tailscale.".to_string());
+    }
+    if app.inp_ts_key.text().trim().is_empty() {
+        notes.push("Chưa nhập auth key Tailscale — chỉ bật RDP, máy sẽ không tự vào tailnet.".to_string());
+    }
+    if notes.is_empty() {
+        notes.push("Sẵn sàng: cài xong vào lại máy bằng Remote Desktop (tài khoản admin ở trên) hoặc qua Tailscale theo tên máy đã đặt.".to_string());
+    }
+    app.lbl_reentry_warn.set_text(&notes.join(" "));
 }
 
 /// Đĩa vật lý đang chọn trong cmb_disk (theo thứ tự preflight.disks).
@@ -5290,6 +6438,28 @@ fn persist_scan_log(app: &Rc<App>, pf: &Preflight) {
     });
 }
 
+/// Kích hoạt lượt quét tiền đề THEO NHU CẦU (v0.7.41): wizard không
+/// còn quét lúc khởi động nữa. `force = true` (nút "Quét lại") luôn
+/// quét lại kể cả đã có kết quả; `force = false` (đường chọn ISO)
+/// chỉ quét khi chưa có kết quả. Cờ `scan_running` chống kích hoạt
+/// trùng trong lúc một lượt quét đang chạy; `on_preflight` hạ cờ
+/// khi kết quả về.
+fn ensure_preflight(app: &Rc<App>, force: bool) {
+    {
+        let mut m = app.model.borrow_mut();
+        if m.scan_running || (!force && m.preflight.is_some()) {
+            return;
+        }
+        m.scan_running = true;
+    }
+    push_log(
+        &app.shared,
+        &app.notice.sender(),
+        "Đang quét hệ thống (giai đoạn 0 — kiểm tra tiền đề)...",
+    );
+    spawn_preflight(app.shared.clone(), app.notice.sender());
+}
+
 fn on_preflight(app: &Rc<App>, pf: Preflight) {
     app.l_os.set_text(&format!(
         "Ổ Cài Windows (OS): {}: — {} {} (build {}) — trống {}",
@@ -5352,6 +6522,7 @@ fn on_preflight(app: &Rc<App>, pf: Preflight) {
         let mut m = app.model.borrow_mut();
         m.data_letter = default_data;
         m.disk_diag = pf.disk_diag.clone();
+        m.scan_running = false;
         m.preflight = Some(pf);
     }
     // Ổ Data đã biết ngay từ lúc quét xong: hộp đen panic ghi thêm
@@ -5378,8 +6549,20 @@ fn on_preflight(app: &Rc<App>, pf: Preflight) {
         app.inp_computer.set_text(&sys::computer_name());
     }
     if app.inp_user.text().is_empty() {
-        app.inp_user
-            .set_text(&std::env::var("USERNAME").unwrap_or_else(|_| "Admin".to_string()));
+        // (v0.7.40) BỎ nguồn tự điền %USERNAME% của máy chạy wizard
+        // (cơ chế thêm ở v0.7.36). Thực địa 2026-12-04, HAI ca liên
+        // tiếp cùng vấp: máy "khoa-2" (buổi sáng) và máy "demo"
+        // (buổi trưa) — wizard chạy trên máy có user hiện tại là
+        // "licen" nên ô tài khoản lặng lẽ thành "licen", trong khi
+        // người cài chỉ đặt TÊN MÁY ("khoa"/"demo"); máy mới tạo
+        // tài khoản "licen", người cài remote bằng tên mình đặt
+        // thì trượt cả hai ca. Tên user của MÁY CHẠY WIZARD không
+        // có ý nghĩa gì với tài khoản của MÁY ĐÍCH. Nay ô tài
+        // khoản luôn khởi đầu "Admin" — cố định, giống nhau trên
+        // mọi máy chạy wizard; muốn tên khác thì gõ thẳng vào ô.
+        // Chặn cứng tên không hợp lệ vẫn giữ ở bước staging
+        // (valid_admin_user).
+        app.inp_user.set_text("Admin");
     }
     {
         let m = app.model.borrow();
@@ -5459,6 +6642,11 @@ fn start_edition_load(app: &Rc<App>, iso: PathBuf) {
             _ => None,
         }
     };
+    // (v0.7.41) Chọn ISO để cài là điểm đầu tiên THẬT SỰ cần dữ
+    // liệu quét tiền đề — kích hoạt quét theo nhu cầu tại đây (chạy
+    // song song với đọc phiên bản; nút TIẾN HÀNH chỉ bật khi cả
+    // hai đã xong như cũ).
+    ensure_preflight(app, false);
     spawn_load_editions(app.shared.clone(), app.notice.sender(), iso, prev);
 }
 
@@ -5580,7 +6768,7 @@ fn refresh(app: &Rc<App>) {
 
 fn refresh_inner(app: &Rc<App>) {
     render_log(app);
-    let (pf, iso_list, catalogue, dl_prog, dl_done, editions, exec_prog, exec_msg, exec_done) = {
+    let (pf, iso_list, catalogue, dl_prog, dl_done, editions, exec_prog, exec_msg, exec_done, notify_done) = {
         let mut s = lock_shared(&app.shared);
         (
             s.preflight.take(),
@@ -5592,6 +6780,7 @@ fn refresh_inner(app: &Rc<App>) {
             s.exec_progress.take(),
             s.exec_msg.take(),
             s.exec_done.take(),
+            s.notify_done.take(),
         )
     };
     if let Some(pf) = pf {
@@ -5706,6 +6895,260 @@ fn refresh_inner(app: &Rc<App>) {
         }
         update_start_enabled(app);
     }
+    if let Some(nd) = notify_done {
+        // Tab "Thông báo" (v0.7.27): thao tác mạng đã kết thúc —
+        // nhả khoá bốn nút TRƯỚC khi hiện kết quả, ở mọi nhánh.
+        set_notify_busy(app, false);
+        match nd {
+            NotifyDone::ChatId(Ok((id, name))) => {
+                app.inp_tg_chat.set_text(&id);
+                let note = format!("Chat gần nhất: {} ({}). Kiểm tra đúng người nhận trước khi gửi.", id, name);
+                app.lbl_notify_status.set_text(&note);
+                push_log(
+                    &app.shared,
+                    &app.notice.sender(),
+                    &format!("Đã lấy Chat ID Telegram: {} ({}).", id, name),
+                );
+                render_log(app);
+            }
+            NotifyDone::ChatId(Err(e)) => {
+                app.lbl_notify_status.set_text(&format!("Lấy Chat ID thất bại: {}", e));
+            }
+            NotifyDone::Test(channel, Ok(())) => {
+                app.lbl_notify_status.set_text(&format!(
+                    "Đã gửi tin thử qua {} thành công — kiểm tra điện thoại của bạn.",
+                    channel
+                ));
+                push_log(
+                    &app.shared,
+                    &app.notice.sender(),
+                    &format!("Đã gửi tin thử thông báo qua {}.", channel),
+                );
+                render_log(app);
+            }
+            NotifyDone::Test(channel, Err(e)) => {
+                app.lbl_notify_status.set_text(&format!(
+                    "Gửi thử qua {} thất bại: {}",
+                    channel, e
+                ));
+            }
+            NotifyDone::QrCreated(Ok(session)) => {
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let url = session.url();
+                let code = &session.id[..6];
+                app.lbl_notify_status.set_text(&format!("Chờ xác nhận trên điện thoại • Mã {} • 5 phút", code));
+                app.model.borrow_mut().qr_pending = Some((session.clone(), cancel.clone()));
+                qsu_common::qr::show_qr_popup(
+                    "Golden Farm • Liên kết thông báo",
+                    &format!("{}   /   Mã đối chiếu {}", sys::computer_name(), code),
+                    "Quét bằng Zalo hoặc camera. Kiểm tra mã, chọn Telegram, Zalo hoặc cả hai rồi xác nhận. QR hết hạn sau 5 phút.",
+                    &url,
+                );
+                qr_worker(app, move || NotifyDone::QrApproved(session.wait(&cancel)));
+            }
+            NotifyDone::QrCreated(Err(e)) => {
+                app.lbl_notify_status.set_text(&format!("Không tạo được QR: {}", e));
+            }
+            NotifyDone::QrApproved(result) => {
+                let pending = app.model.borrow_mut().qr_pending.take();
+                if let Some((session, cancel)) = pending {
+                    qsu_common::qr::hide_pair_popup(&session.url());
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        app.lbl_notify_status.set_text("Đã hủy liên kết trên máy này.");
+                    } else {
+                        match result {
+                            Ok(channel) => {
+                                app.inp_zalo_url.set_text(&session.base);
+                                app.chk_notify.set_check_state(nwg::CheckBoxState::Checked);
+                                let mut m = app.model.borrow_mut();
+                                m.paired_once_token = session.ticket;
+                                m.qr_channel = Some(channel);
+                                drop(m);
+                                app.lbl_notify_status.set_text(&format!("Đã liên kết {} • Phiên 12 giờ • Có thể gửi thử.", channel));
+                            }
+                            Err(e) => app.lbl_notify_status.set_text(&e),
+                        }
+                    }
+                }
+                set_notify_busy(app, false);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab "Thông báo" (v0.7.27): đọc ô nhập, khoá/nhả nút, các handler
+// ---------------------------------------------------------------------------
+/// Đọc 5 giá trị cấu hình ở tab "Thông báo": (bật?, Bot Token,
+/// Chat ID, Relay URL, Relay Secret) — chuỗi đã cắt khoảng trắng.
+fn notify_inputs(app: &Rc<App>) -> (bool, String, String, String, String) {
+    (
+        app.chk_notify.check_state() == nwg::CheckBoxState::Checked,
+        app.inp_tg_token.text().trim().to_string(),
+        app.inp_tg_chat.text().trim().to_string(),
+        app.inp_zalo_url.text().trim().to_string(),
+        app.inp_zalo_secret.text().trim().to_string(),
+    )
+}
+
+/// Khoá/nhả đồng loạt bốn nút thao tác của tab "Thông báo" trong
+/// lúc một thao tác mạng đang chạy nền. Nhả khoá do `refresh`
+/// gọi khi kết quả về (mọi lối ra của luồng nền đều ghi kết quả,
+/// kể cả panic — xem các `spawn_notify_*`).
+fn set_notify_busy(app: &Rc<App>, busy: bool) {
+    app.model.borrow_mut().notify_busy = busy;
+    let m = app.model.borrow();
+    let paired = m.qr_channel.is_some();
+    let waiting = m.qr_pending.is_some();
+    let manual = !busy && !paired && !waiting;
+    app.btn_tg_fetch.set_enabled(manual);
+    app.btn_tg_test.set_enabled(manual);
+    app.btn_zalo_test.set_enabled(!busy && !waiting);
+    app.btn_zalo_test.set_text(if paired {"Gửi thử qua QR"} else {"Gửi thử Zalo"});
+    if paired {
+        app.btn_zalo_test.set_position(532, 134);
+    } else {
+        app.btn_zalo_test.set_position(698, 340);
+    }
+    app.btn_zalo_qr.set_enabled(manual);
+    app.btn_zalo_poll.set_enabled(waiting || (paired && !busy));
+    app.btn_notify_save.set_enabled(manual);
+    for input in [&app.inp_zalo_url, &app.inp_zalo_secret, &app.inp_tg_token, &app.inp_tg_chat] {
+        input.set_enabled(manual);
+    }
+}
+
+fn on_notify_fetch_chat_id(app: &Rc<App>) {
+    if app.model.borrow().notify_busy {
+        return;
+    }
+    let (_, token, _, _, _) = notify_inputs(app);
+    if token.is_empty() {
+        app.lbl_notify_status
+            .set_text("Nhập Bot Token, nhắn một tin cho bot rồi bấm \"Lấy Chat ID\".");
+        return;
+    }
+    set_notify_busy(app, true);
+    app.lbl_notify_status.set_text("Đang lấy Chat ID từ Telegram...");
+    spawn_notify_fetch_chat_id(app.shared.clone(), app.notice.sender(), token);
+}
+
+fn on_notify_zalo_qr(app: &Rc<App>) {
+    if app.model.borrow().notify_busy || app.model.borrow().running {
+        app.lbl_notify_status.set_text("Hãy liên kết trước khi bắt đầu cài Windows.");
+        return;
+    }
+    let url = app.inp_zalo_url.text();
+    app.lbl_notify_status.set_text("Đang tạo phiên QR…");
+    qr_worker(app, move || NotifyDone::QrCreated(
+        qsu_common::notify::PairSession::create(&url, &sys::computer_name())
+    ));
+}
+
+fn cancel_pair(app: &Rc<App>) {
+    let mut m = app.model.borrow_mut();
+    if m.running {
+        app.lbl_notify_status.set_text("Ca cài đang chạy, không thể thay đổi kênh đã chọn.");
+        return;
+    }
+    if let Some((session, cancel)) = &m.qr_pending {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        qsu_common::qr::hide_pair_popup(&session.url());
+        app.lbl_notify_status.set_text("Đang hủy liên kết…");
+        return;
+    }
+    m.paired_once_token.clear();
+    m.qr_channel = None;
+    drop(m);
+    app.chk_notify.set_check_state(nwg::CheckBoxState::Unchecked);
+    set_notify_busy(app, false);
+    app.lbl_notify_status.set_text("Đã ngắt liên kết trên máy này.");
+}
+
+fn on_notify_qr_readme(app: &Rc<App>) {
+    app.lbl_notify_status.set_text("Đang mở mã QR tài liệu README & Hướng dẫn sử dụng.");
+    qsu_common::qr::show_qr_popup(
+        "Quét QR Đọc README & Hướng Dẫn",
+        "Tài liệu hướng dẫn sử dụng & cấu hình (README)",
+        "Dùng Zalo hoặc Camera điện thoại quét mã QR bên dưới để đọc tài liệu README đầy đủ và hướng dẫn cấu hình Bot Telegram / Zalo Relay ngay trên điện thoại.",
+        qsu_common::notify::README_QR_URL,
+    );
+}
+
+fn on_notify_test_telegram(app: &Rc<App>) {
+    if app.model.borrow().notify_busy {
+        return;
+    }
+    let (_, token, chat_id, _, _) = notify_inputs(app);
+    if token.is_empty() || chat_id.is_empty() {
+        app.lbl_notify_status
+            .set_text("Cần có cả Bot Token và Chat ID mới gửi thử Telegram được.");
+        return;
+    }
+    set_notify_busy(app, true);
+    app.lbl_notify_status.set_text("Đang gửi tin thử qua Telegram...");
+    spawn_notify_test_telegram(app.shared.clone(), app.notice.sender(), token, chat_id);
+}
+
+fn on_notify_test_zalo(app: &Rc<App>) {
+    let channel = app.model.borrow().qr_channel;
+    if let Some(channel) = channel {
+        let ticket = app.model.borrow().paired_once_token.clone();
+        let base = app.inp_zalo_url.text();
+        app.lbl_notify_status.set_text("Đang gửi tin thử qua QR…");
+        qr_worker(app, move || NotifyDone::Test(channel, qsu_common::notify::relay_send_once(
+            &base, &ticket, &qsu_common::notify::text_test(&sys::computer_name())
+        )));
+        return;
+    }
+    if app.model.borrow().notify_busy {
+        return;
+    }
+    let (_, _, _, url, secret) = notify_inputs(app);
+    if url.is_empty() || secret.is_empty() {
+        app.lbl_notify_status
+            .set_text("Cần có cả Relay URL và Relay Secret mới gửi thử Zalo được.");
+        return;
+    }
+    set_notify_busy(app, true);
+    app.lbl_notify_status.set_text("Đang gửi tin thử qua relay Zalo...");
+    spawn_notify_test_zalo(app.shared.clone(), app.notice.sender(), url, secret);
+}
+
+/// "Lưu cấu hình thông báo": ghi 5 khoá vào settings.json (hàm
+/// dùng chung trong qsu_common::settings — sửa đúng vị trí khoá,
+/// giữ nguyên các khoá khác) ĐỒNG THỜI cập nhật bản settings
+/// trong bộ nhớ, để ca staging bắt đầu ngay sau đó dùng đúng
+/// giá trị vừa lưu mà không cần mở lại wizard.
+fn on_notify_save(app: &Rc<App>) {
+    if app.model.borrow().notify_busy {
+        return;
+    }
+    let (enabled, tg_token, tg_chat, z_url, z_secret) = notify_inputs(app);
+    let exe_dir = app.model.borrow().exe_dir.clone();
+    match qsu_common::settings::persist_notify_keys(
+        &exe_dir, enabled, &tg_token, &tg_chat, &z_url, &z_secret,
+    ) {
+        Ok(()) => {
+            {
+                let mut m = app.model.borrow_mut();
+                m.settings.notify_enabled = enabled;
+                m.settings.telegram_bot_token = tg_token;
+                m.settings.telegram_chat_id = tg_chat;
+                m.settings.zalo_relay_url = z_url;
+                m.settings.zalo_relay_secret = z_secret;
+            }
+            app.lbl_notify_status.set_text("Đã lưu cấu hình thông báo vào settings.json.");
+            push_log(
+                &app.shared,
+                &app.notice.sender(),
+                "Đã lưu cấu hình thông báo (tab Thông báo) vào settings.json.",
+            );
+        }
+        Err(e) => {
+            app.lbl_notify_status.set_text(&format!("Lưu cấu hình thất bại: {}", e));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5731,10 +7174,12 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
         }
         nwg::Event::OnButtonClick => {
             if handle == app.btn_close.handle {
-                nwg::stop_thread_dispatch();
+                if !app.model.borrow().running {
+                    nwg::stop_thread_dispatch();
+                }
             } else if handle == app.btn_rescan.handle {
                 push_log(&app.shared, &app.notice.sender(), "Đang quét lại hệ thống...");
-                spawn_preflight(app.shared.clone(), app.notice.sender());
+                ensure_preflight(app, true);
             } else if handle == app.btn_browse.handle {
                 on_browse(app);
             } else if handle == app.btn_fetch.handle {
@@ -5753,6 +7198,27 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 set_partition_mode(app, PartMode::WipeDisk);
             } else if handle == app.btn_part_rebuild.handle {
                 set_partition_mode(app, PartMode::Rebuild);
+            } else if handle == app.btn_copy_serial.handle {
+                // (v0.7.60) Copy serial đầy đủ của đĩa đích đang
+                // chọn vào clipboard — khỏi gõ tay.
+                match selected_disk(app) {
+                    Some(d) if !d.serial.trim().is_empty() && qsu_common::ui::copy_text_to_clipboard(d.serial.trim()) => {
+                        app.lbl_serial_fb.set_text(&format!("Đã copy serial {} — bấm Dán hoặc Ctrl+V vào ô xác nhận.", d.serial.trim()));
+                    }
+                    _ => app.lbl_serial_fb.set_text("Không copy được serial — gõ tay như cũ."),
+                }
+                app.inp_disk_serial.set_focus();
+            } else if handle == app.btn_paste_serial.handle {
+                // (v0.7.60) Dán từ clipboard; phản hồi khớp + chốt
+                // so khớp lúc TIẾN HÀNH giữ nguyên.
+                match qsu_common::ui::paste_text_from_clipboard() {
+                    Some(t) => {
+                        app.inp_disk_serial.set_text(&t);
+                        update_serial_feedback(app);
+                    }
+                    None => app.lbl_serial_fb.set_text("Clipboard trống — bấm Copy serial trước, hoặc gõ tay."),
+                }
+                app.inp_disk_serial.set_focus();
             } else if handle == app.btn_tweaks.handle {
                 let on = {
                     let mut m = app.model.borrow_mut();
@@ -5761,8 +7227,45 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 };
                 app.btn_tweaks
                     .set_text(if on { "Tuỳ chỉnh Windows sau cài: BẬT" } else { "Tuỳ chỉnh Windows sau cài: TẮT" });
+            } else if handle == app.btn_core.handle {
+                let on = {
+                    let mut m = app.model.borrow_mut();
+                    m.core_profile = !m.core_profile;
+                    // v0.7.24: lưu trạng thái nút vào settings.json
+                    // để các lần mở wizard sau vẫn giữ — ca test
+                    // không còn phụ thuộc vào việc nhớ bật lại nút.
+                    persist_core_default(&m.exe_dir, m.core_profile);
+                    m.core_profile
+                };
+                app.btn_core
+                    .set_text(if on { "Ảnh rút gọn (Tiny11 Core): BẬT" } else { "Ảnh rút gọn (Tiny11 Core): TẮT" });
+            } else if handle == app.chk_reentry.handle {
+                // v0.7.30: ghi nhớ trạng thái ô tick vào
+                // settings.json (CHỈ trạng thái bật/tắt — auth
+                // key không bao giờ được lưu) + tính lại cảnh báo.
+                let on = app.chk_reentry.check_state() == nwg::CheckBoxState::Checked;
+                {
+                    let mut m = app.model.borrow_mut();
+                    m.settings.default_reentry_enabled = on;
+                    let _ = qsu_common::settings::persist_reentry_default(&m.exe_dir, on);
+                }
+                update_reentry_warn(app);
             } else if handle == app.btn_start.handle {
                 on_start(app);
+            } else if handle == app.btn_tg_fetch.handle {
+                on_notify_fetch_chat_id(app);
+            } else if handle == app.btn_tg_test.handle {
+                on_notify_test_telegram(app);
+            } else if handle == app.btn_zalo_test.handle {
+                on_notify_test_zalo(app);
+            } else if handle == app.btn_zalo_qr.handle {
+                on_notify_zalo_qr(app);
+            } else if handle == app.btn_zalo_poll.handle {
+                cancel_pair(app);
+            } else if handle == app.btn_qr_readme.handle {
+                on_notify_qr_readme(app);
+            } else if handle == app.btn_notify_save.handle {
+                on_notify_save(app);
             }
         }
         nwg::Event::OnListViewItemChanged => {
@@ -5783,6 +7286,7 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 }
             } else if handle == app.lst_ed.handle {
                 update_ed_info(app);
+                update_reentry_warn(app);
             }
         }
         nwg::Event::OnTextInput => {
@@ -5790,6 +7294,10 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
             // (v0.7.17) — xem `update_serial_feedback`.
             if handle == app.inp_disk_serial.handle {
                 update_serial_feedback(app);
+            } else if handle == app.inp_pw1.handle || handle == app.inp_ts_key.handle {
+                // v0.7.30: cảnh báo đường vào sau cài phụ thuộc
+                // mật khẩu admin + auth key theo từng ký tự gõ.
+                update_reentry_warn(app);
             }
         }
         nwg::Event::OnComboBoxClosed => {
@@ -5834,6 +7342,7 @@ fn set_mode(app: &Rc<App>, clean: bool) {
         "○ Cài mới từ xa (qua WinPE)"
     });
     update_part_ui(app);
+    update_reentry_warn(app);
 }
 
 /// Chọn chế độ phân vùng khi cài mới: giữ nguyên (mặc định),
@@ -5942,6 +7451,33 @@ fn valid_computer_name(name: &str) -> bool {
         && !name.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Tên tài khoản admin cho bản Windows mới có đặt được không
+/// (v0.7.36). Windows cấm tạo tài khoản cục bộ trùng các danh tính
+/// hệ thống (SYSTEM, LOCAL SERVICE, …), chứa ký tự cấm
+/// (`/` `\` `[` `]` `:` `;` `|` `=` `,` `+` `*` `?` `<` `>`) hoặc
+/// dài quá 20 ký tự — lọt qua staging là bản mới không có admin nào
+/// để đăng nhập. "Administrator" HỢP LỆ vì nó nhắm đúng tài khoản
+/// built-in, nên không nằm trong danh sách cấm.
+fn valid_admin_user(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 20 {
+        return false;
+    }
+    const RESERVED: [&str; 7] = [
+        "SYSTEM",
+        "LOCAL SERVICE",
+        "NETWORK SERVICE",
+        "ANONYMOUS LOGON",
+        "EVERYONE",
+        "CREATOR OWNER",
+        "NT AUTHORITY",
+    ];
+    if RESERVED.iter().any(|r| n.eq_ignore_ascii_case(r)) {
+        return false;
+    }
+    !n.chars().any(|c| "/\\[]:;|=,+*?<>".contains(c))
+}
+
 /// Điểm vào của nút Bắt đầu. Toàn bộ thân handler chạy trong
 /// `catch_unwind` (v0.7.4): handler chạy trên luồng giao diện, bên
 /// trong NWG wndproc (`extern "system"`) — MỘT panic thoát ra
@@ -5977,6 +7513,10 @@ fn on_start(app: &Rc<App>) {
 }
 
 fn on_start_inner(app: &Rc<App>) {
+    if app.model.borrow().notify_busy {
+        error_box("Thông báo", "Chờ hoàn tất hoặc hủy liên kết QR trước khi cài đặt.");
+        return;
+    }
     // --- Thu thập + kiểm tra (đặc tả §2/§4/§8) ---
     let plan = {
         let m = app.model.borrow();
@@ -6076,6 +7616,20 @@ fn on_start_inner(app: &Rc<App>) {
             }
             if admin_user.is_empty() {
                 error_box("Cài Đặt Windows", "Hãy nhập tên tài khoản admin cho bản Windows mới.");
+                return;
+            }
+            // (v0.7.36) Chặn cứng tên tài khoản Windows cấm: trùng
+            // tên hệ thống (SYSTEM, LOCAL SERVICE…), ký tự cấm hoặc
+            // quá 20 ký tự — lọt qua là bản Windows mới không tạo
+            // được tài khoản admin nào để đăng nhập.
+            if !valid_admin_user(&admin_user) {
+                error_box(
+                    "Cài Đặt Windows",
+                    &format!(
+                        "Tên tài khoản admin '{}' không hợp lệ — Windows không cho tạo tài khoản trùng tên hệ thống (SYSTEM, LOCAL SERVICE, NETWORK SERVICE…), chứa ký tự cấm (/ \\ [ ] : ; | = , + * ? < >) hoặc dài quá 20 ký tự. Hãy chọn tên khác, ví dụ 'Admin'.",
+                        admin_user
+                    ),
+                );
                 return;
             }
             // Mật khẩu TUỲ CHỌN (v0.7.2): cả hai ô trống = hợp lệ
@@ -6242,14 +7796,14 @@ fn on_start_inner(app: &Rc<App>) {
                         return;
                     }
                     // Vùng trống sau xoá phải đủ cho layout mới:
-                    // boot (+MSR) + Recovery 600MB + Windows ≥ 10GB —
+                    // boot (+MSR) + Recovery 1024MB + Windows ≥ 10GB —
                     // cùng ngưỡng engine sẽ kiểm lại trong WinPE.
-                    let min_region = (if pf.uefi { 876 } else { 700 }) * 1_048_576 + 10 * GB;
+                    let min_region = (if pf.uefi { 1784 } else { 1124 }) * 1_048_576 + 10 * GB;
                     if region < min_region {
                         error_box(
                             "Cài Đặt Windows",
                             &format!(
-                                "Tổng dung lượng các phân vùng hệ thống đã chọn ({}) nhỏ hơn mức tối thiểu {} cho layout mới (boot + Recovery 600MB + Windows tối thiểu 10GB). Hãy tick thêm phân vùng hệ thống (ví dụ Recovery cũ) hoặc chọn chế độ khác.",
+                                "Tổng dung lượng các phân vùng hệ thống đã chọn ({}) nhỏ hơn mức tối thiểu {} cho layout mới (boot + Recovery 1024MB + Windows tối thiểu 10GB). Hãy tick thêm phân vùng hệ thống (ví dụ Recovery cũ) hoặc chọn chế độ khác.",
                                 sys::format_gb(region),
                                 sys::format_gb(min_region)
                             ),
@@ -6265,10 +7819,63 @@ fn on_start_inner(app: &Rc<App>) {
                     rebuild_parts = entries;
                 }
             }
+            if !wipe && !rebuild && pf.uefi {
+                // --- Tiền kiểm EFI (v0.7.28): chế độ preserve cài
+                // vào phân vùng OS có sẵn; nếu đĩa chứa phân vùng OS
+                // là GPT mà KHÔNG có phân vùng EFI System thì engine
+                // chắc chắn thất bại ở bước chốt boot SAU khi bung
+                // ảnh (finalize_boot không tìm thấy EFI trên đĩa) —
+                // đúng lỗi thực địa 2026-11-26 ở module WinPE. Chặn
+                // ngay ở wizard, trước khi staging/reboot. Phán
+                // quyết dùng liệt kê đĩa của qsu_common::disk
+                // (PartKind::Efi theo GUID loại); đĩa liệt kê dự
+                // phòng (from_fallback) bỏ qua để tránh chặn nhầm.
+                if let Some(d) = pf.disks.iter().find(|d| d.contains_letter(pf.os_letter)) {
+                    if !d.from_fallback
+                        && d.style == PartitionStyle::Gpt
+                        && !d.has_efi_partition()
+                    {
+                        error_box(
+                            "Cài Đặt Windows",
+                            &format!(
+                                "Đĩa chứa phân vùng OS {}: (đĩa {} — {}) là đĩa GPT nhưng KHÔNG có phân vùng EFI System.\n\nChế độ \"Giữ nguyên phân vùng\" (preserve) sẽ không tạo được boot UEFI — quá trình cài chắc chắn thất bại ở bước tạo boot sau khi bung ảnh xong.\n\nCách xử lý: chuyển sang chế độ \"Xoá toàn bộ ổ đĩa\" (chia lại từ đầu — tool tự tạo EFI/MSR/Recovery/Windows) hoặc \"Chỉ xoá phân vùng hệ thống\" (rebuild) cho đĩa này.",
+                                pf.os_letter,
+                                d.number,
+                                if d.model.is_empty() { "không rõ model".to_string() } else { d.model.clone() },
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
         } else if data_letter.is_none() {
             // Cài đè không có ổ Data: log/báo cáo để cạnh wizard
             data_letter = Some(pf.os_letter);
         }
+        // --- Đường vào sau cài (v0.7.30): chỉ cài mới ---
+        // Đọc ô tick + auth key, tính sẵn quyền RDP từ bản
+        // Windows đã chọn và mật khẩu admin. Key sai định dạng
+        // (chứa ký tự điều khiển của cmd) thì chặn ngay tại
+        // đây — không để engine phải bỏ qua lặng lẽ trong WinPE.
+        let reentry_enabled = m.mode_clean
+            && app.chk_reentry.check_state() == nwg::CheckBoxState::Checked;
+        let reentry_ts_key = if reentry_enabled {
+            app.inp_ts_key.text().trim().to_string()
+        } else {
+            String::new()
+        };
+        if reentry_enabled
+            && !reentry_ts_key.is_empty()
+            && !qsu_common::reentry::valid_auth_key(&reentry_ts_key)
+        {
+            error_box(
+                "Cài Đặt Windows",
+                "Auth key Tailscale chứa ký tự không hợp lệ (chỉ chấp nhận chữ/số và các dấu - _ . : như định dạng tskey-...). Hãy dán lại auth key, hoặc xoá trống ô key nếu không dùng Tailscale.",
+            );
+            return;
+        }
+        let reentry_rdp =
+            reentry_enabled && edition_supports_rdp(&edition) && !pw1.is_empty();
         let data_letter = data_letter.unwrap();
         ExecPlan {
             mode_clean: m.mode_clean,
@@ -6288,6 +7895,7 @@ fn on_start_inner(app: &Rc<App>) {
             admin_user,
             admin_password: pw1,
             apply_tweaks: m.apply_tweaks,
+            core_profile: m.core_profile,
             part_mode: if wipe {
                 PartMode::WipeDisk
             } else if rebuild {
@@ -6301,6 +7909,10 @@ fn on_start_inner(app: &Rc<App>) {
             target_disk_parts,
             rebuild_parts,
             rebuild_kept,
+            paired_once_token: m.paired_once_token.clone(),
+            reentry_enabled,
+            reentry_rdp,
+            reentry_ts_key,
         }
     };
 
@@ -6320,7 +7932,7 @@ fn on_start_inner(app: &Rc<App>) {
     };
     let summary = if plan.part_mode == PartMode::WipeDisk {
         format!(
-            "ISO: {}\nPhiên bản: {} (index {})\nChế độ: CÀI MỚI HOÀN TOÀN — XOÁ TOÀN BỘ Ổ ĐĨA ĐÍCH, CHIA LẠI TỪ ĐẦU\n\nĐĩa đích: {}\nCác phân vùng trên đĩa đích:\n{}\n\nTOÀN BỘ DỮ LIỆU TRÊN CÁC PHÂN VÙNG NÀY SẼ BỊ XOÁ VĨNH VIỄN.\nĐĩa sẽ được chia lại: phân vùng boot (EFI/System Reserved) + MSR (nếu UEFI) + Windows + Recovery 600MB.\nỔ Data được bảo vệ: {}:{} (nằm trên đĩa khác, chứa staging + log){}\n\nSau khi máy reboot vào WinPE, quá trình KHÔNG huỷ được.",
+            "ISO: {}\nPhiên bản: {} (index {})\nChế độ: CÀI MỚI HOÀN TOÀN — XOÁ TOÀN BỘ Ổ ĐĨA ĐÍCH, CHIA LẠI TỪ ĐẦU\n\nĐĩa đích: {}\nCác phân vùng trên đĩa đích:\n{}\n\nTOÀN BỘ DỮ LIỆU TRÊN CÁC PHÂN VÙNG NÀY SẼ BỊ XOÁ VĨNH VIỄN.\nĐĩa sẽ được chia lại: phân vùng boot (EFI/System Reserved) + MSR (nếu UEFI) + Recovery 1024MB + Windows (phần còn lại).\nỔ Data được bảo vệ: {}:{} (nằm trên đĩa khác, chứa staging + log){}\n\nSau khi máy reboot vào WinPE, quá trình KHÔNG huỷ được.",
             plan.iso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             plan.edition.name,
             plan.edition.index,
@@ -6338,14 +7950,14 @@ fn on_start_inner(app: &Rc<App>) {
         )
     } else if plan.part_mode == PartMode::Rebuild {
         format!(
-            "ISO: {}\nPhiên bản: {} (index {})\nChế độ: CÀI MỚI — CHỈ XOÁ PHÂN VÙNG HỆ THỐNG TRÊN ĐĨA ĐÍCH, GIỮ NGUYÊN PHÂN VÙNG DATA\n\nĐĩa đích: {}\nCác phân vùng hệ thống sẽ bị XOÁ:\n{}\n\nDỮ LIỆU TRÊN CÁC PHÂN VÙNG NÀY SẼ BỊ XOÁ VĨNH VIỄN.\nCác phân vùng trên đĩa đích được GIỮ NGUYÊN:\n{}\n\nVùng trống sau khi xoá sẽ được chia lại: phân vùng boot (EFI 260MB/System Reserved 100MB){} + Windows + Recovery 600MB.\nỔ Data: {}:{} (chứa staging + log — phân vùng của nó KHÔNG nằm trong danh sách xoá){}\n\nSau khi máy reboot vào WinPE, quá trình KHÔNG huỷ được.",
+            "ISO: {}\nPhiên bản: {} (index {})\nChế độ: CÀI MỚI — CHỈ XOÁ PHÂN VÙNG HỆ THỐNG TRÊN ĐĨA ĐÍCH, GIỮ NGUYÊN PHÂN VÙNG DATA\n\nĐĩa đích: {}\nCác phân vùng hệ thống sẽ bị XOÁ:\n{}\n\nDỮ LIỆU TRÊN CÁC PHÂN VÙNG NÀY SẼ BỊ XOÁ VĨNH VIỄN.\nCác phân vùng trên đĩa đích được GIỮ NGUYÊN:\n{}\n\nVùng trống sau khi xoá sẽ được chia lại: phân vùng boot (EFI 260MB/System Reserved 100MB){} + Recovery 1024MB + Windows (phần còn lại).\nỔ Data: {}:{} (chứa staging + log — phân vùng của nó KHÔNG nằm trong danh sách xoá){}\n\nSau khi máy reboot vào WinPE, quá trình KHÔNG huỷ được.",
             plan.iso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             plan.edition.name,
             plan.edition.index,
             plan.target_disk_summary,
             plan.target_disk_parts,
             plan.rebuild_kept,
-            if plan.uefi { " + MSR 16MB" } else { "" },
+            if plan.uefi { " + MSR 500MB" } else { "" },
             plan.data_letter,
             {
                 let m = app.model.borrow();
@@ -6380,8 +7992,31 @@ fn on_start_inner(app: &Rc<App>) {
             }
         )
     };
+    // Dòng trạng thái "Đường vào sau cài" (v0.7.30) cho hộp
+    // xác nhận — chỉ cài mới; nói rõ từng bước BẬT / BỎ QUA
+    // kèm lý do bỏ qua để kỹ thuật viên quyết định trước khi
+    // máy reboot vào WinPE.
+    let reentry_note = if !plan.mode_clean {
+        String::new()
+    } else if !plan.reentry_enabled {
+        "\nĐường vào sau cài: TẮT — Windows mới sẽ không tự mở RDP/Tailscale; ca cài từ xa phải có người cạnh máy.".to_string()
+    } else {
+        let rdp_part = if plan.reentry_rdp {
+            "RDP: BẬT (vào lại bằng Remote Desktop với tài khoản admin đã đặt)"
+        } else if !edition_supports_rdp(&plan.edition) {
+            "RDP: BỎ QUA (bản Windows đích thuộc họ Home — không có RDP host)"
+        } else {
+            "RDP: BỎ QUA (mật khẩu admin đang trống — RDP không đăng nhập qua mạng được)"
+        };
+        let ts_part = if plan.reentry_ts_key.is_empty() {
+            "Tailscale: BỎ QUA (không có auth key)".to_string()
+        } else {
+            format!("Tailscale: tự join tailnet với tên máy {}", plan.computer_name)
+        };
+        format!("\nĐường vào sau cài: {}. {}.", rdp_part, ts_part)
+    };
     let summary = if plan.mode_clean {
-        format!("{}\n\nSau đăng nhập Windows mới: tự cài UltraViewer, Chrome và 7-Zip (cần Internet).", summary)
+        format!("{}{}\n\nSau đăng nhập Windows mới: tự cài UltraViewer, Chrome và 7-Zip (cần Internet).", summary, reentry_note)
     } else { summary };
     if !confirm_box("Xác nhận cài đặt", &summary) {
         return;
@@ -6449,10 +8084,36 @@ fn on_start_inner(app: &Rc<App>) {
             }
         }
     };
-    let (settings, exe_dir) = {
+    let (mut settings, exe_dir) = {
         let m = app.model.borrow();
         (m.settings.clone(), m.exe_dir.clone())
     };
+    // Đồng bộ giá trị đang nhập/quét QR trên tab "Thông báo" vào bản
+    // settings trong RAM cho ca cài này (kể cả khi kỹ thuật viên không
+    // bấm "Lưu cấu hình thông báo" để tránh lưu file xuống máy khách).
+    {
+        let (n_en, n_tg_tok, n_tg_chat, n_z_url, n_z_sec) = notify_inputs(app);
+        settings.notify_enabled = n_en;
+        if !plan.paired_once_token.is_empty() {
+            settings.telegram_bot_token.clear();
+            settings.telegram_chat_id.clear();
+            settings.zalo_relay_secret.clear();
+            settings.zalo_relay_url = n_z_url;
+        } else {
+            if !n_tg_tok.is_empty() {
+                settings.telegram_bot_token = n_tg_tok;
+            }
+            if !n_tg_chat.is_empty() {
+                settings.telegram_chat_id = n_tg_chat;
+            }
+            if !n_z_url.is_empty() {
+                settings.zalo_relay_url = n_z_url;
+            }
+            if !n_z_sec.is_empty() {
+                settings.zalo_relay_secret = n_z_sec;
+            }
+        }
+    }
     {
         let mut m = app.model.borrow_mut();
         m.running = true;
@@ -6507,6 +8168,9 @@ fn main() {
     // CaiDatWinTuDong-panic.log cạnh file exe thay vì biến mất cùng
     // cửa sổ như mặc định của app GUI.
     install_panic_hook();
+    // (v0.7.47) Log THỐNG NHẤT của cả bộ công cụ: mọi module
+    // ghi vào một file UtilityRebuild.log ở thư mục gốc.
+    qsu_common::log::unified_init("CaiDatWinTuDong");
     // Đặc tả §2: bắt buộc quyền admin — tự xin nâng quyền rồi thoát
     if !sys::is_admin() {
         if sys::relaunch_as_admin() {
@@ -6516,11 +8180,79 @@ fn main() {
     }
     nwg::init().expect("Không khởi tạo được native-windows-gui");
     let (_window, app) = build_ui();
+    // (v0.7.41) KHÔNG quét hệ thống lúc khởi động nữa — mở wizard
+    // là dùng ngay (cấu hình thông báo, QR... không cần dữ liệu
+    // quét). Lượt quét tiền đề chạy THEO NHU CẦU: tự kích hoạt khi
+    // chọn ISO để cài (start_edition_load) hoặc khi bấm "Quét
+    // lại"; nút TIẾN HÀNH vẫn chỉ bật khi đã có kết quả quét +
+    // danh sách phiên bản ISO như cũ, nên luồng cài không đổi.
     push_log(
         &app.shared,
         &app.notice.sender(),
-        "Đang quét hệ thống (giai đoạn 0 — kiểm tra tiền đề)...",
+        &format!(
+            "Utility Rebuild v{} — wizard Cài Đặt Windows Tự Động.",
+            qsu_common::VERSION
+        ),
     );
-    spawn_preflight(app.shared.clone(), app.notice.sender());
-    nwg::dispatch_thread_events();
+    push_log(
+        &app.shared,
+        &app.notice.sender(),
+        "Sẵn sàng. Wizard không quét hệ thống lúc khởi động — quét sẽ tự chạy khi chọn ISO cài đặt (hoặc bấm 'Quét lại').",
+    );
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.model.try_borrow().map_or(true, |m| m.running || m.scan_running || m.busy_ed || m.notify_busy),
+        Some(&app.btn_close),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_admin_user;
+
+    /// Ca thực địa 2026-12-03: wizard chạy trong WinPE ngoại nạp
+    /// %USERNAME% = "SYSTEM" vào ô tài khoản admin — tên này Windows
+    /// cấm, bản mới cài xong sẽ không có admin để đăng nhập.
+    #[test]
+    fn admin_user_rejects_reserved_system_names() {
+        for n in [
+            "SYSTEM",
+            "system",
+            " System ",
+            "LOCAL SERVICE",
+            "Local Service",
+            "NETWORK SERVICE",
+            "ANONYMOUS LOGON",
+            "EVERYONE",
+            "CREATOR OWNER",
+            "NT AUTHORITY",
+        ] {
+            assert!(!valid_admin_user(n), "phải chặn tên hệ thống: {n:?}");
+        }
+    }
+
+    #[test]
+    fn admin_user_accepts_normal_names() {
+        assert!(valid_admin_user("Admin"));
+        assert!(valid_admin_user("khoa"));
+        assert!(valid_admin_user("IT Support")); // khoảng trắng giữa tên là hợp lệ
+        assert!(valid_admin_user("  Admin  ")); // khoảng trắng hai đầu được trim
+        // "Administrator" nhắm tài khoản built-in — hợp lệ, không chặn.
+        assert!(valid_admin_user("Administrator"));
+        assert!(valid_admin_user(&"x".repeat(20))); // đúng giới hạn 20 ký tự
+    }
+
+    #[test]
+    fn admin_user_rejects_forbidden_chars_and_overlong() {
+        assert!(!valid_admin_user(""));
+        assert!(!valid_admin_user("   "));
+        for n in [
+            "a/b", "a\\b", "a[b", "a]b", "a:b", "a;b", "a|b", "a=b", "a,b", "a+b", "a*b", "a?b",
+            "a<b", "a>b",
+        ] {
+            assert!(!valid_admin_user(n), "phải chặn ký tự cấm: {n:?}");
+        }
+        assert!(!valid_admin_user(&"x".repeat(21))); // quá 20 ký tự
+    }
 }
