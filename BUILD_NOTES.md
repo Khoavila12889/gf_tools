@@ -2277,6 +2277,12 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
   thật — ca chốt Cứu boot trên C đã bung Windows + cài mới
   theo phân vùng đĩa GPT chưa ESP, D data nguyên vẹn.
 
+## v0.7.66 (2026-12-30) — SỬA ESP KHÔNG MOUNT (DEVICE NOT READY)
+
+- Ca thật .65 15:01: Cứu boot fail 43s, đích boot phân vùng #3 đĩa 0 ký tự K:, bcdboot SYSTEM mã 4 thiếu bootmgfw, thủ công chép bootmgfw device not ready os error 21; trước đó F:/J:/W: cùng lỗi. Layout MiniTool: C 63.85 + Recovery 1024 + SYSTEM EFI 260 FAT32 + MSR 16 + D data — #3 đúng ESP, volume không mount/ghi được thật.
+- `repair_boot_volume` trong qsu_common::disk: diskpart detail partition/volume (log GUID/FS/mount), online volume, attributes clear readonly/hidden, ESP chưa có BCD/bootmgfw thì format quick FAT32 label SYSTEM + assign lại ký tự + xác minh extent/FAT32/ghi thử. Chạy TRƯỚC chốt boot khi boot files thiếu; chốt boot fail device-not-ready/os error 21/mã 4 thì sửa ESP rồi thử lại một lần. Tổng chốt boot giữ dưới ~60s.
+- Kiểm chứng: cargo test --workspace --no-run đạt, build release workspace sạch. Chưa test WinPE thật — ca chốt Cứu boot EFI ghi BCD/bootmgfw, reboot vào Windows, D nguyên vẹn.
+
 ## v0.7.65 (2026-12-30) — GIAO DIỆN GỌN MỘT CỬA SỔ + KÝ TỰ ESP XÁC MINH THẬT
 
 - Ảnh .64 14:52: khoảng trống lớn giữa Nguồn và Ổ đĩa đích,

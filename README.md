@@ -7,9 +7,9 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại v0.7.65** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
+**Phiên bản hiện tại v0.7.66** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
 
-## Luồng đầy đủ v0.7.65 (2026-12-30)
+## Luồng đầy đủ v0.7.66 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -250,3 +250,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 Gói phát hành nội bộ gồm launcher + các module exe + `HUONG-DAN.txt`;
 mã nguồn trong repo này là nguồn sự thật duy nhất của bản rebuild.
+
+
+## v0.7.66 — Sửa ESP không mount
+
+ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.

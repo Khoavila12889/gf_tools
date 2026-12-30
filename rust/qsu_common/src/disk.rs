@@ -2260,6 +2260,45 @@ pub fn ensure_boot_letter(
     ))
 }
 
+
+/// (v0.7.66) Sửa volume ESP không mount/ghi được ("device is
+/// not ready" os error 21 ở mọi ký tự F:/J:/W:/K: ca 14:49-15:01,
+/// dù ký tự đã xác minh extent+FAT32+ghi thử): online volume,
+/// xoá readonly/hidden, và khi BCD/bootmgfw chưa có thì format
+/// lại FAT32 quick (ESP trống, format an toàn) + gán lại ký tự.
+/// Log detail partition/volume để lần sau đọc rõ GUID/FS/mount.
+fn repair_boot_volume(log: &Arc<Logger>, disk_number: u32, part: &DiskPartition, ordinal: u32, letter: char, uefi: bool) -> bool {
+    log.line(&format!(
+        "[Sửa ESP] Phân vùng #{} đĩa {} kind={} size={} offset={} ký tự {}: — online volume, xoá readonly/hidden{}...",
+        part.number, disk_number, part.kind.label_vi(), sys::format_gb(part.size), part.offset, letter,
+        if uefi { ", format lại FAT32 quick (BCD/bootmgfw chưa có)" } else { "" }
+    ));
+    let fmt = if uefi {
+        "format quick fs=fat32 label=\"SYSTEM\"\r\n"
+    } else { "" };
+    let script = format!(
+        "select disk {d}\r\nselect partition {o}\r\ndetail partition\r\ndetail volume\r\nonline volume\r\nattributes volume clear readonly\r\nattributes volume clear hidden\r\n{f}assign letter={l}\r\ndetail volume\r\nexit\r\n",
+        d = disk_number, o = ordinal, f = fmt, l = letter
+    );
+    log.line("  --- diskpart script sửa ESP (nguyên văn) ---");
+    for line in script.lines() { log.line(&format!("  | {}", line)); }
+    log.line("  --- hết script ---");
+    let script_path = std::env::temp_dir().join("qsu_repair_esp.txt");
+    if std::fs::write(&script_path, &script).is_err() { return false; }
+    let sp = script_path.to_string_lossy().into_owned();
+    match cmd::run_logged_timeout(log, "diskpart", &["/s", &sp], std::time::Duration::from_secs(60)) {
+        Ok(out) => {
+            for line in out.stdout.lines().chain(out.stderr.lines()) {
+                let t = line.trim();
+                if !t.is_empty() { log.line(&format!("  [diskpart ESP] {}", t)); }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            verify_boot_letter(log, disk_number, part, letter)
+        }
+        Err(e) => { log.line(&format!("[Sửa ESP] diskpart không chạy được: {}", e)); false }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CHỐT BOOT CHO CÀI THEO PHÂN VÙNG (preserve) — v0.7.19
 //
@@ -3401,8 +3440,35 @@ pub fn finalize_boot_ex(
             .map_err(|e| format!("chốt boot: {}", e))?
     };
 
+    // (v0.7.66) ESP chưa có BCD/bootmgfw mà volume không mount
+    // được thật (device not ready mọi ký tự): sửa volume +
+    // format lại FAT32 TRƯỚC chốt boot, không chờ fail 40s.
+    let boot_letter = if !self_boot && uefi && !verify_boot_files(boot_letter, uefi).is_empty() {
+        let ordinal = if boot_part.number > 0 { boot_part.number } else { 1 };
+        if repair_boot_volume(log, disk_number, &boot_part, ordinal, boot_letter, uefi) {
+            boot_letter
+        } else {
+            ensure_boot_letter(log, disk_number, &boot_part, ordinal, 'S', &[windows_letter])
+                .unwrap_or(boot_letter)
+        }
+    } else { boot_letter };
     // --- Chốt boot 3 đường .64 (trực tiếp/SYSTEM/thủ công) ---
-    match finalize_boot_files(log, windows_letter, boot_letter, uefi) {
+    let boot_result = finalize_boot_files(log, windows_letter, boot_letter, uefi);
+    let boot_result = match boot_result {
+        Err(e) if !self_boot && (e.contains("device is not ready") || e.contains("os error 21") || e.contains("Some(4)")) => {
+            log.line("[Sửa ESP] Chốt boot fail device-not-ready — sửa volume/format ESP rồi thử lại một lần.");
+            let ordinal = if boot_part.number > 0 { boot_part.number } else { 1 };
+            let letter2 = if repair_boot_volume(log, disk_number, &boot_part, ordinal, boot_letter, uefi) {
+                boot_letter
+            } else {
+                ensure_boot_letter(log, disk_number, &boot_part, ordinal, 'S', &[windows_letter]).unwrap_or(boot_letter)
+            };
+            finalize_boot_files(log, windows_letter, letter2, uefi)
+                .map_err(|e2| format!("{} | sau sửa ESP: {}", e, e2))
+        }
+        other => other,
+    };
+    match boot_result {
         Ok(route) => {
             log.line(&format!(
                 "[Cơ chế] Chốt boot xong: đĩa {} — phân vùng boot #{} = {}: — đường {} đạt, đã kiểm chứng file boot thật trên {}: ({}).",

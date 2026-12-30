@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.65)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.66)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,7 @@
 
 ---
 
-## Luồng đầy đủ v0.7.65 (2026-12-30)
+## Luồng đầy đủ v0.7.66 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -1715,3 +1715,8 @@ Mỗi phiên bản một dòng, theo `BUILD_NOTES.md` và các gói phát hành
 
 *Hết tài liệu. Khi báo lỗi, luôn đính kèm: phiên bản gói, máy test
 (UEFI/Legacy, số đĩa), chế độ cài, và trọn bộ log theo mục 4.12.*
+
+
+## v0.7.66 — Sửa ESP không mount
+
+ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
