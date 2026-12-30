@@ -217,6 +217,8 @@ fn lv_insert_row(lv: &nwg::ListView, row: i32, cols: &[String]) {
 // Ứng dụng
 // ---------------------------------------------------------------------------
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     list: nwg::ListView,
     keys: nwg::ListView,
@@ -437,7 +439,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         .size((870, 694))
         .position((190, 100))
         .title("Sao Lưu / Quản Lý Wifi")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -524,6 +526,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
     let app = Rc::new(App {
+        _static_labels: vec![_l1, _l2, _t, _s],
         notice,
         list,
         keys,
@@ -656,5 +659,10 @@ fn main() {
     let (_window, app) = build_ui(exe_dir);
     make_logger(&app).line("--- Khởi động Sao Lưu / Quản Lý Wifi ---");
     spawn_refresh(&app);
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.shared.try_lock().map_or(true, |state| state.busy),
+        None,
+    );
 }

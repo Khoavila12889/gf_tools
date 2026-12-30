@@ -217,6 +217,8 @@ enum RowRef {
 }
 
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     lst_cat: nwg::ListBox<String>,
     txt_search: nwg::TextBox,
@@ -589,7 +591,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         .size((1080, 784))
         .position((120, 80))
         .title("Tuỳ Chỉnh Windows")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -729,6 +731,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
     let app = Rc::new(App {
+        _static_labels: vec![_lc, _ls, _l2, _t, _s],
         notice,
         lst_cat,
         txt_search,
@@ -980,5 +983,10 @@ fn main() {
     let (_window, app) = build_ui(exe_dir);
     make_logger(&app).line("--- Khởi động Tuỳ Chỉnh Windows ---");
     spawn_probe_all(&app);
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.shared.try_lock().map_or(true, |state| state.busy),
+        None,
+    );
 }

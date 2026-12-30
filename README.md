@@ -7,16 +7,11 @@ là một file `.exe` native độc lập, giao diện tiếng Việt. Mục ti�
 không sao chép mã nguồn, tài nguyên đồ họa hay văn bản của bản gốc (ngoại trừ
 các nhãn nút chức năng — vốn thuần túy mô tả tính năng).
 
-**Phiên bản hiện tại: v0.7.52** — bản chốt trên nhánh `final`
-(nhánh maintain về sau); xem lịch sử chi tiết trong
-[BUILD_NOTES.md](BUILD_NOTES.md), hướng dẫn sử dụng cho kỹ thuật viên
-trong [docs/HUONG-DAN-SU-DUNG.md](docs/HUONG-DAN-SU-DUNG.md) và tài
-liệu kiểm thử đầy đủ trong [docs/README_FULL.md](docs/README_FULL.md).
+**Phiên bản hiện tại v0.7.53** dùng launcher một cửa sổ. Trong **Cài Đặt Win Tự Động → Thông báo**, tạo một QR, quét bằng Zalo hoặc camera rồi chọn Telegram, Zalo hoặc cả hai. Bot token và nơi nhận được cấu hình một lần trên máy chủ. Xem [triển khai QR Relay](relay/README.md), [hướng dẫn kỹ thuật viên](docs/HUONG-DAN-SU-DUNG.md) và [lịch sử build](BUILD_NOTES.md).
 
 ## Trạng thái
 
-- **10/32 module đã hoạt động thật** (liệt kê bên dưới); các nút còn lại trả
-  lời "Chưa có module" và được xây dựng **từng module một** khi có yêu cầu.
+- **9 công cụ có giao diện và 1 engine WinPE** (liệt kê bên dưới); launcher chỉ hiển thị các công cụ đã triển khai.
 - Module trọng điểm — **Cài Đặt Win Tự Động** — đã chạy trọn vẹn trên máy
   thật (máy test chuyên dụng, vòng lặp: chạy thử → gửi log → chẩn đoán →
   sửa → bản mới): wizard staging → engine trong WinPE chia đĩa, bung ảnh,

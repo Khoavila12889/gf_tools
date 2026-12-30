@@ -60,7 +60,7 @@ struct NotifyCtx {
 
 static NOTIFY_CTX: Mutex<Option<NotifyCtx>> = Mutex::new(None);
 
-/// Gửi tin kết thúc (CÀI XONG / LỖI) qua relay Zalo bằng token
+/// Gửi tin kết thúc (CÀI XONG / LỖI) qua relay thông báo bằng token
 /// dùng một lần trong stage.json. Best-effort tuyệt đối: chưa
 /// cấu hình thì bỏ qua lặng lẽ; gửi lỗi chỉ ghi log, không đổi
 /// mã thoát, không chặn reboot hay màn hình giữ lỗi.
@@ -81,9 +81,9 @@ fn notify_engine_end(
         qsu_common::notify::text_error(machine, step)
     };
     match qsu_common::notify::relay_send_once(relay_url, once_token, &text) {
-        Ok(()) => log.line("Đã gửi thông báo trạng thái qua relay Zalo."),
+        Ok(()) => log.line("Đã gửi thông báo trạng thái qua relay thông báo."),
         Err(e) => log.line(&format!(
-            "CẢNH BÁO: gửi thông báo qua relay Zalo thất bại (bỏ qua): {}",
+            "CẢNH BÁO: gửi thông báo qua relay thông báo thất bại (bỏ qua): {}",
             e
         )),
     }
@@ -314,7 +314,7 @@ fn main() {
     if code == 0 {
         std::process::exit(0);
     }
-    // Tin LỖI qua relay Zalo (v0.7.27): mọi lối ra lỗi của run()
+    // Tin LỖI qua relay thông báo (v0.7.27): mọi lối ra lỗi của run()
     // đều dồn về đây. Nếu run() đã nạp ngữ cảnh thông báo (stage
     // có token dùng một lần), gửi một tin LỖI — bước dừng lấy từ
     // pha hiện tại của màn hình tiến trình — bằng một Logger phụ
@@ -413,7 +413,7 @@ fn run(ui: &ProgressUi) -> i32 {
                 log_path: log.path().clone(),
             });
         }
-        log.line("Thông báo trạng thái: ĐÃ BẬT qua relay Zalo (token dùng một lần trong stage.json).");
+        log.line("Thông báo trạng thái: ĐÃ BẬT qua relay thông báo (token dùng một lần trong stage.json).");
     }
 
     let drives = sys::list_fixed_drives();

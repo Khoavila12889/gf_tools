@@ -227,6 +227,12 @@ pub fn post_json(url: &str, body: &str, timeout_ms: u32) -> Result<(u32, Vec<u8>
             return Err("WinHttpOpenRequest thất bại".to_string());
         }
         let req = Session(req);
+        // Không chuyển tiếp POST chứa vé phiên hoặc thông tin bot sang URL khác.
+        use winapi::um::winhttp::{WinHttpSetOption, WINHTTP_OPTION_REDIRECT_POLICY};
+        let mut never: u32 = 0;
+        if WinHttpSetOption(req.0, WINHTTP_OPTION_REDIRECT_POLICY, &mut never as *mut _ as _, 4) == 0 {
+            return Err("Không thể tắt chuyển hướng HTTP".into());
+        }
         let headers = wide("Content-Type: application/json\r\n");
         let bytes = body.as_bytes();
         let ok = WinHttpSendRequest(

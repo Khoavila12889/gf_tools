@@ -2383,6 +2383,8 @@ struct Model {
 }
 
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     // --- Khung nhóm giao diện (v0.7.28): NWG Frame tự huỷ cửa sổ
     // khi wrapper bị drop nên PHẢI giữ sống trong App (khác Label —
@@ -2497,7 +2499,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // .28–.49 đã kiểm chứng.
     let dy: i32 = {
         let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        (sh - 768).clamp(0, 120)
+        if in_winpe { (sh - 768).clamp(0, 120) } else { 0 }
     };
 
     let mut window = Default::default();
@@ -2505,7 +2507,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .size((1000, 760 + dy))
         .position((10, 4))
         .title("Cài Đặt Win = WinPE — Utility Rebuild")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -2744,17 +2746,17 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
 
     // ================= Cụm CHUẨN BỊ (Windows thường) =================
     let lbl_prep_explain = add_label!(
-        "Module Cài Đặt Win=WinPE dùng để cài Windows NGAY TRONG WinPE: boot máy bằng USB WinPE, chạy file CaiDatWinWinPE.exe từ ổ dữ liệu/USB, chọn ISO hoặc install.wim, chọn phân vùng đích rồi cài. Trong Windows thường module không cài đặt — chỉ chép sẵn công cụ ra ổ bạn chọn.",
-        f_normal, (16, 90), (952, 66)
+        "Chuẩn bị công cụ trên USB hoặc ổ dữ liệu\nChọn ổ đích bên dưới để chép công cụ. Bạn cần USB khởi động WinPE có sẵn. Thao tác chép không tạo USB boot.",
+        f_normal, (16, 96), (952, 48)
     );
     let lbl_prep_steps = add_label!(
-        "Cách dùng trong WinPE:\n\
-         1) Boot USB WinPE (tạo bằng module Tạo Boot WinPE hoặc bộ WinPE sẵn có).\n\
-         2) Mở CaiDatWinWinPE.exe từ ổ chứa công cụ này.\n\
-         3) Mục 1: bấm Chọn file... (trình duyệt file tích hợp của module) để chọn file .iso — module tự mount bằng VirtDisk, không cần PowerShell — hoặc chọn trực tiếp sources\\install.wim/.esd/.swm; cũng gõ thẳng đường dẫn vào ô được. Bấm Nạp nguồn, chọn phiên bản.\n\
-         4) Mục 2: chọn phân vùng đích — ổ chứa công cụ và ổ chứa nguồn bị loại trừ mặc định; bật Format chỉ khi muốn xoá sạch ổ đích (phải nhập serial xác nhận).\n\
-         5) Mục 3: thư mục driver (inject offline), autounattend (tên máy + tài khoản admin). Bấm BẮT ĐẦU CÀI ĐẶT, xong bấm Khởi động lại.",
-        f_normal, (16, 164), (952, 128)
+        "Cách dùng trong WinPE\n\
+         1. Khởi động máy bằng USB WinPE, sau đó mở CaiDatWinWinPE.exe từ USB hoặc ổ dữ liệu.\n\
+         2. Bấm Chọn file để chọn ISO, install.wim, install.esd hoặc install.swm. Bấm Nạp nguồn và chọn phiên bản.\n\
+         3. Chọn phân vùng đích. Công cụ loại trừ ổ chứa bộ cài và ổ chứa công cụ theo mặc định.\n\
+         4. Chỉ bật Format khi muốn xoá sạch ổ đích. Bạn phải nhập serial để xác nhận.\n\
+         5. Chọn driver và cấu hình tài khoản nếu cần. Bấm BẮT ĐẦU CÀI ĐẶT. Khi hoàn tất, bấm Khởi động lại.",
+        f_normal, (16, 148), (952, 140)
     );
     let lbl_prep_drive_cap = add_label!("Ổ đích để chép công cụ (USB / ổ dữ liệu):", f_normal, (16, 306), (430, 22));
     let mut cmb_prep_drive = Default::default();
@@ -2766,7 +2768,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     qsu_common::ui::make_primary(&btn_prepare);
     let lbl_prep_result = add_label!("", f_normal, (16, 412), (952, 60));
     let lbl_prep_note = add_label!(
-        "Công cụ sẽ chép CaiDatWinWinPE.exe ra thư mục gốc của ổ đã chọn, kèm WinPEInstall.exe nếu thấy cạnh công cụ này (engine cho luồng wizard tự động — module này không bắt buộc phải có nó).",
+        "Công cụ chép CaiDatWinWinPE.exe vào thư mục gốc của ổ đích và chép thêm WinPEInstall.exe nếu có.",
         f_small, (16, 480), (952, 36)
     );
 
@@ -2849,7 +2851,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .ok()
         .and_then(|p| path_letter(&p));
 
-    let app = Rc::new(App {
+    let mut app = Rc::new(App {
+        _static_labels: vec![_mode, _t1, _t2],
         notice,
         grp_source,
         grp_edition,
@@ -2978,6 +2981,12 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.lbl_prep_result.handle.clone(),
         lbl_prep_note.handle.clone(),
     ];
+    // Các danh sách handle chỉ giữ HWND, không giữ quyền sở hữu Label.
+    Rc::get_mut(&mut app).unwrap()._static_labels.extend([
+        lbl_g1, lbl_g2, lbl_g3, lbl_g4, lbl_g5, lbl_custom, lbl_driver_cap,
+        lbl_comp_cap, lbl_user_cap, lbl_pw_cap, lbl_pw2_cap, lbl_pw_note,
+        lbl_prep_explain, lbl_prep_steps, lbl_prep_drive_cap, lbl_prep_note,
+    ]);
     // (v0.7.47) Hai danh sách handle theo cụm được cất vào
     // Model để apply_mode_visibility dùng lại mỗi khi panel
     // trình duyệt đóng — trước .47 vòng lặp hiện/ẩn theo chế
@@ -4578,6 +4587,11 @@ fn main() {
     diag_spawn_heartbeat(app.shared.clone());
     spawn_enumerate(app.shared.clone(), app.notice.sender());
     diag_log("main: bắt đầu dispatch_thread_events");
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.shared.try_lock().map_or(true, |state| state.busy) || guard.model.try_borrow().map_or(true, |m| m.running),
+        Some(&app.btn_close),
+    );
     diag_log("main: dispatch_thread_events đã trả về — tiến trình kết thúc");
 }

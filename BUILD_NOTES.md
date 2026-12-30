@@ -2056,3 +2056,23 @@ từng cửa sổ nằm ở `docs/chuan_giao_dien.md`.
 - Launcher dùng cửa sổ Windows Forms chuẩn (có viền/title bar) thay cho
   cửa sổ không viền vẽ tay của bản gốc; lưới nút, nhãn và thứ tự giữ nguyên.
 - Module driver bỏ liên kết credit ở footer của bản gốc.
+
+## v0.7.52 UI (2026-12-29) — Launcher một cửa sổ
+
+- Nhánh ui/single-window-0752 dựa trên 40b364f. Launcher hiển thị 9 công cụ, bỏ ô tìm kiếm và các nút chưa có EXE. WinPEInstall.exe vẫn là engine riêng.
+- Windows hỏi quyền quản trị lúc mở launcher nếu cần. Công cụ chạy bằng CreateProcessW và kế thừa quyền. WinPE vẫn có thể mở lại công cụ qua Explorer khi thiếu quyền DISM.
+- Launcher ghép cửa sổ đã sẵn sàng theo PID, tự chỉnh chiều cao và có thanh cuộn khi thiếu chỗ. Giữ các nhãn NWG sống đến khi đóng công cụ. Nút quay lại chờ module hết bận.
+- Đã kiểm tra mở và quay lại trên 9 công cụ trong Windows 11 x64, 17 unit test đạt. Chưa thử cài đặt, khởi động WinPE hoặc DPI 125/150%. Dùng nguyên gói UtilityRebuild-v0.7.52-UI.zip.
+
+### UI FixTab (2026-12-29)
+
+Khi nhúng một công cụ, launcher đặt WS_EX_CONTROLPARENT trên cửa sổ con trước SetParent để Windows có thể duyệt các ô nhập trong khung và trang con. Nếu ghép thất bại, khôi phục kiểu cửa sổ ban đầu.
+
+Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài Đặt Win Tự Động, chuyển qua cả 5 tab, nhập dữ liệu thử và nhấn Tab lần lượt ở 4 ô trong Thông báo, đặc biệt ô cuối. Quay lại Nguồn cài đặt, đóng bằng Đóng hoặc Tất cả công cụ. Không lưu hoặc gửi thử. Lặp 3 lần đều thành công. Chưa thử cài hệ điều hành.
+
+## v0.7.53 (2026-12-30) — QR chung Telegram và Zalo
+
+- Tạo QR qua /pair-create. Điện thoại duyệt bằng mã kỹ thuật viên, wizard tự kiểm tra /pair-poll. Chỉ gửi vé riêng trong thân POST. QR không có ticket hoặc bot token.
+- Máy chủ Flask/SQLite tại relay/, có cấu hình Docker Compose và HTTPS. Dùng Telegram Bot API và Zalo Bot Platform với đích được đặt trên server. Giữ nhập thủ công cho hạ tầng cũ.
+- Gửi trạng thái theo giai đoạn qua /notify-once. QR không sao chép Telegram.json vào staging. Cài đè không theo dõi kết quả của setup.exe sau khi bàn giao.
+- Kiểm thử bằng máy chủ cục bộ với bot giả lập và giải mã ảnh QR của wizard. Chưa chạy bot thật, Docker công khai hay cài máy thật.

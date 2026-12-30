@@ -625,6 +625,21 @@ impl Drop for ActiveQrWindow {
     }
 }
 
+thread_local! {
+    static ACTIVE_QR_WINDOWS: std::cell::RefCell<Vec<ActiveQrWindow>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+pub fn hide_pair_popup(url: &str) {
+    ACTIVE_QR_WINDOWS.with(|cell| {
+        for item in cell.borrow().iter() {
+            if item.inp_payload.text() == url {
+                item.win.set_visible(false);
+            }
+        }
+    });
+}
+
 /// Mở một cửa sổ popup hiển thị mã QR kèm tiêu đề, hướng dẫn và ô liên kết
 /// có thể copy (không chặn luồng chính của wizard).
 pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
@@ -765,10 +780,6 @@ pub fn show_qr_popup(title: &str, heading: &str, hint: &str, payload: &str) {
     }
 
     // Giữ cửa sổ và các control/handler sống trong thread-local của luồng giao diện.
-    thread_local! {
-        static ACTIVE_QR_WINDOWS: std::cell::RefCell<Vec<ActiveQrWindow>> =
-            std::cell::RefCell::new(Vec::new());
-    }
     ACTIVE_QR_WINDOWS.with(|cell| {
         let mut list = cell.borrow_mut();
         list.retain(|item| item.win.visible());

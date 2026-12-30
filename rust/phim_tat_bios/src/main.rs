@@ -60,6 +60,8 @@ fn unaccented(text: &str) -> String {
 // Trạng thái ứng dụng
 // ---------------------------------------------------------------------------
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     search: nwg::TextInput,
     list: nwg::ListView,
     lbl_count: nwg::Label,
@@ -97,7 +99,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .size((800, 604))
         .position((220, 130))
         .title("Phím Tắt BIOS / Boot Menu")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -158,6 +160,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     );
 
     let state = Rc::new(App {
+        _static_labels: vec![_ls, _note, _t, _s],
         search,
         list,
         lbl_count,
@@ -183,5 +186,9 @@ fn main() {
     qsu_common::log::unified_init("PhimTatBIOS");
     nwg::init().expect("Không khởi tạo được native-windows-gui");
     let (_window, _state) = build_ui();
-    nwg::dispatch_thread_events();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || false,
+        None,
+    );
 }

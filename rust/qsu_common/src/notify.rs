@@ -264,7 +264,7 @@ pub fn telegram_fetch_chat_id_with_code(
             return Ok((id, name, false));
         }
     }
-    Err("chưa thấy tin nhắn nào gửi cho bot — hãy quét mã QR Telegram (hoặc nhắn 1 tin bất kỳ cho bot) rồi bấm lại.".to_string())
+    Err("Hãy nhắn một tin cho bot rồi bấm Lấy Chat ID.".to_string())
 }
 
 /// Lấy Chat ID từ getUpdates: kỹ thuật viên nhắn trước 1 tin bất
@@ -312,6 +312,10 @@ fn relay_post(relay_url: &str, path: &str, body: Json) -> Result<Json, String> {
                 format!("relay từ chối: {}", relay_err)
             });
         }
+    }
+    if matches!(path, "/pair-create" | "/pair-poll" | "/notify-once")
+        && parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("Phản hồi relay không hợp lệ".into());
     }
     Ok(parsed)
 }
@@ -375,58 +379,82 @@ pub fn relay_send_once(relay_url: &str, token: &str, text: &str) -> Result<(), S
     Ok(())
 }
 
-/// Dữ liệu cấu hình nhận được từ điện thoại qua phiên quét QR trên Relay (v0.7.29).
-#[derive(Clone, Debug, Default)]
-pub struct RelayPairedConfig {
-    pub telegram_bot_token: String,
-    pub telegram_chat_id: String,
-    pub zalo_relay_secret: String,
-    pub once_token: String,
+/// QR chỉ có ID công khai. Vé gửi trạng thái không bao giờ đưa vào URL.
+#[derive(Clone)]
+pub struct PairSession {
+    pub base: String,
+    pub id: String,
+    pub ticket: String,
 }
 
-/// Tạo URL hiển thị trong mã QR cho Zalo / Relay Pairing & Bắn cấu hình từ điện thoại.
-pub fn relay_pair_qr_url(relay_url: &str, pair_code: &str, machine: &str) -> String {
-    let base = relay_base(relay_url);
-    let m: String = machine
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let m_arg = if m.is_empty() { "PC" } else { &m };
-    if base.is_empty() {
-        format!("https://zalo.me/?qsu_pair={}&machine={}", pair_code, m_arg)
-    } else {
-        format!("{}/pair?code={}&machine={}", base, pair_code, m_arg)
+fn valid_id(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl PairSession {
+    pub fn create(url: &str, machine: &str) -> Result<Self, String> {
+        let base = relay_base(url);
+        let host = base.strip_prefix("https://").unwrap_or("");
+        if host.is_empty() || host.len() > 150 ||
+            !host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c)) {
+            return Err("Cần địa chỉ HTTPS của máy chủ, ví dụ https://qr.example.com".into());
+        }
+        let r = relay_post(&base, "/pair-create", json::obj(vec![("machine", json::s(machine))]))?;
+        let id = r.str_or("id", "");
+        let ticket = r.str_or("ticket", "");
+        if !valid_id(&id, 24) || !valid_id(&ticket, 43) {
+            return Err("Máy chủ trả về phiên QR không hợp lệ.".into());
+        }
+        Ok(Self {base, id, ticket})
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/pair/{}", self.base, self.id)
+    }
+
+    pub fn wait(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<&'static str, String> {
+        let started = std::time::Instant::now();
+        let mut errors = 0;
+        while started.elapsed().as_secs() < 300 {
+            for _ in 0..20 {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Đã hủy liên kết.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let reply = relay_post(&self.base, "/pair-poll", json::obj(vec![
+                ("id", json::s(&self.id)), ("ticket", json::s(&self.ticket))
+            ]));
+            match reply {
+                Ok(r) => match r.str_or("channel", "").as_str() {
+                    "telegram" => return Ok("Telegram"),
+                    "zalo" => return Ok("Zalo"),
+                    "both" => return Ok("Telegram + Zalo"),
+                    "pending" => errors = 0,
+                    _ => return Err("Kênh nhận không hợp lệ.".into()),
+                },
+                Err(_) if errors < 2 => errors += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Err("QR hết hạn. Hãy tạo mã mới.".into())
     }
 }
 
-/// Kiểm tra phiên quét QR trên Relay (`POST {relay}/pair-poll`) để nạp
-/// nhanh cấu hình (Telegram Token / Chat ID / Relay Secret / Once Token)
-/// từ điện thoại của kỹ thuật viên vào Wizard trên máy khách từ xa.
-pub fn relay_poll_paired_config(
-    relay_url: &str,
-    pair_code: &str,
-) -> Result<RelayPairedConfig, String> {
-    if pair_code.trim().is_empty() {
-        return Err("chưa có mã phiên QR".to_string());
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    #[test]
+    fn public_url_has_no_ticket() {
+        let s = PairSession {base:"https://qr.example.com".into(),id:"a".repeat(24),ticket:"b".repeat(43)};
+        assert!(!s.url().contains(&s.ticket));
+        assert!(crate::qr::encode_qr(&s.url()).is_ok());
+        assert!(!valid_id("bad?key=1",9));
     }
-    let resp = relay_post(
-        relay_url,
-        "/pair-poll",
-        json::obj(vec![("code", json::s(pair_code.trim()))]),
-    )?;
-    let cfg = RelayPairedConfig {
-        telegram_bot_token: resp.str_or("telegramBotToken", ""),
-        telegram_chat_id: resp.str_or("telegramChatId", ""),
-        zalo_relay_secret: resp.str_or("zaloRelaySecret", ""),
-        once_token: resp.str_or("onceToken", ""),
-    };
-    if cfg.telegram_bot_token.is_empty()
-        && cfg.telegram_chat_id.is_empty()
-        && cfg.zalo_relay_secret.is_empty()
-        && cfg.once_token.is_empty()
-    {
-        return Err("phiên QR chưa được xác nhận trên điện thoại — hãy quét mã QR trên điện thoại và gửi cấu hình rồi bấm lại.".to_string());
+    #[test]
+    fn reject_insecure_origin() {
+        for url in ["http://test", "https://x/?secret", "https://a@b", ""] {
+            assert!(PairSession::create(url, "TEST").is_err());
+        }
     }
-    Ok(cfg)
 }

@@ -5,7 +5,7 @@ máy khách bằng bộ công cụ, sao cho **người ở máy khách không ph
 gì** — máy cài xong tự mở đường remote, tự cài ứng dụng cơ bản, và tự
 giữ kết nối để kỹ thuật viên vào kiểm tra.
 
-Áp dụng cho bản **v0.7.52** trở đi. Chi tiết kỹ thuật từng phiên bản:
+Áp dụng cho bản **v0.7.53** trở đi. Chi tiết kỹ thuật từng phiên bản:
 [../BUILD_NOTES.md](../BUILD_NOTES.md).
 
 ---
@@ -13,7 +13,7 @@ giữ kết nối để kỹ thuật viên vào kiểm tra.
 ## 1. Chuẩn bị (làm một lần, trên máy của kỹ thuật viên)
 
 1. **Gói công cụ mới nhất** (`UtilityRebuild-vX.Y.Z.zip`) — giải nén ra
-   một thư mục cố định, ví dụ `D:\softs\UtilityRebuild-v0.7.52`.
+   một thư mục cố định, ví dụ `D:\softs\UtilityRebuild-v0.7.53`.
    Trong gói đã có sẵn bộ cài Tailscale chính hãng ở
    `modules\custom\tailscale-setup-1.104.7.exe` — **không cần chuẩn bị
    thêm gì**.
@@ -28,9 +28,7 @@ giữ kết nối để kỹ thuật viên vào kiểm tra.
      chứng thực địa: cùng key join thành công 2 máy liên tiếp).
    - Key chỉ dán vào wizard lúc cài; công cụ **không lưu key** trong
      cấu hình của nó.
-4. (Tuỳ chọn) **Thông báo tiến trình**: tab *Thông báo* của wizard cho
-   phép cấu hình Telegram (bot của bạn) và/hoặc Zalo relay để nhận tin
-   BẮT ĐẦU / CÀI XONG / LỖI kèm tên máy.
+4. **Thông báo qua QR** (tuỳ chọn). [Cấu hình máy chủ](../relay/README.md) một lần. Trong tab Thông báo, nhập Relay URL rồi bấm **Tạo QR liên kết**. Quét bằng Zalo hoặc camera, kiểm tra tên miền, mã và máy. Chọn Telegram, Zalo hoặc cả hai rồi nhập mã xác nhận trên điện thoại. Chờ wizard báo đã liên kết và bấm **Gửi thử qua QR**. Vé có hạn 12 giờ, dùng QR mới cho mỗi ca. Không nhập Bot Token trên máy khách khi dùng QR.
 
 ## 2. Các bước cài (trên máy đích, qua UltraViewer hoặc tại chỗ)
 

@@ -227,6 +227,8 @@ fn lv_insert_row(lv: &nwg::ListView, row: i32, cols: &[String]) {
 // Ứng dụng
 // ---------------------------------------------------------------------------
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     list: nwg::ListView,
     txt_log: nwg::TextBox,
@@ -385,7 +387,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         .size((880, 664))
         .position((180, 110))
         .title("Quản Lý Update Windows")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -475,6 +477,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
     let app = Rc::new(App {
+        _static_labels: vec![_l1, _l2, _t, _s],
         notice,
         list,
         txt_log,
@@ -598,5 +601,10 @@ fn main() {
     let (_window, app) = build_ui(exe_dir);
     make_logger(&app).line("--- Khởi động Quản Lý Update Windows ---");
     spawn_refresh(&app);
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.shared.try_lock().map_or(true, |state| state.busy),
+        None,
+    );
 }

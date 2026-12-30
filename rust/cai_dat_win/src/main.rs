@@ -175,18 +175,14 @@ struct EditionInfo {
 
 /// Kết quả một thao tác mạng của tab "Thông báo" (v0.7.27) —
 /// luồng nền ghi vào `Shared::notify_done`, `refresh` đọc ra để
-/// nhả khoá nút + hiện kết quả. Không biến thể nào mang theo
-/// token/secret (kể cả trong thông điệp lỗi — `qsu_common::notify`
-/// đã lọc Bot Token khỏi lỗi trước khi trả).
+/// nhả khoá nút và hiện kết quả. Không ghi vé phiên QR vào log.
 enum NotifyDone {
-    /// "Lấy Chat ID": Ok((chat_id, tên người gửi / nhóm, khớp mã QR?))
-    ChatId(Result<(String, String, bool), String>),
+    /// Lấy Chat ID thủ công và tên người gửi hoặc nhóm.
+    ChatId(Result<(String, String), String>),
     /// "Gửi thử ...": kèm tên kênh để hiện đúng dòng trạng thái
     Test(&'static str, Result<(), String>),
-    /// "Hiện QR Telegram": lấy username của bot qua getMe
-    TgQr(Result<String, String>),
-    /// "Nhận cấu hình QR" từ Zalo Relay / điện thoại
-    RelayPair(Result<qsu_common::notify::RelayPairedConfig, String>),
+    QrCreated(Result<qsu_common::notify::PairSession, String>),
+    QrApproved(Result<&'static str, String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -718,16 +714,10 @@ fn spawn_notify_fetch_chat_id(
     shared: SharedRef,
     sender: nwg::NoticeSender,
     token: String,
-    pair_code: String,
 ) {
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let code_opt = if pair_code.trim().is_empty() {
-                None
-            } else {
-                Some(pair_code.as_str())
-            };
-            qsu_common::notify::telegram_fetch_chat_id_with_code(&token, code_opt)
+            qsu_common::notify::telegram_fetch_chat_id(&token)
         }));
         let result = match result {
             Ok(r) => r,
@@ -738,35 +728,14 @@ fn spawn_notify_fetch_chat_id(
     });
 }
 
-fn spawn_notify_tg_qr(shared: SharedRef, sender: nwg::NoticeSender, token: String) {
+fn qr_worker(app: &Rc<App>, job: impl FnOnce() -> NotifyDone + Send + 'static) {
+    let shared = app.shared.clone();
+    let sender = app.notice.sender();
+    set_notify_busy(app, true);
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            qsu_common::notify::telegram_get_bot_username(&token)
-        }));
-        let result = match result {
-            Ok(r) => r,
-            Err(p) => Err(format!("lỗi nội bộ: {}", panic_payload_text(&*p))),
-        };
-        lock_shared(&shared).notify_done = Some(NotifyDone::TgQr(result));
-        sender.notice();
-    });
-}
-
-fn spawn_notify_relay_pair(
-    shared: SharedRef,
-    sender: nwg::NoticeSender,
-    url: String,
-    pair_code: String,
-) {
-    std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            qsu_common::notify::relay_poll_paired_config(&url, &pair_code)
-        }));
-        let result = match result {
-            Ok(r) => r,
-            Err(p) => Err(format!("lỗi nội bộ: {}", panic_payload_text(&*p))),
-        };
-        lock_shared(&shared).notify_done = Some(NotifyDone::RelayPair(result));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            .unwrap_or_else(|_| NotifyDone::QrApproved(Err("Lỗi xử lý phiên QR.".into())));
+        lock_shared(&shared).notify_done = Some(done);
         sender.notice();
     });
 }
@@ -2147,10 +2116,20 @@ fn spawn_exec(
                 panic_payload_text(&*payload)
             );
             log.line(&format!("PANIC trong luồng cài đặt: {}", msg));
+            qr_failure(&settings, &plan, &log);
             lock_shared(&shared).exec_done = Some(Err(msg));
             sender.notice();
         }
     });
+}
+
+fn qr_failure(settings: &Settings, plan: &ExecPlan, log: &Logger) {
+    if settings.notify_enabled && !plan.paired_once_token.is_empty() {
+        let text = qsu_common::notify::text_error(&plan.computer_name, "Chuẩn bị cài đặt");
+        if qsu_common::notify::relay_send_once(&settings.zalo_relay_url, &plan.paired_once_token, &text).is_err() {
+            log.line("Không gửi được thông báo lỗi qua QR.");
+        }
+    }
 }
 
 /// Thân luồng cài đặt (chạy trên luồng nền do `spawn_exec` tạo, đã
@@ -2166,10 +2145,18 @@ fn exec_main(
     plan: &ExecPlan,
 ) {
         let fail = |msg: String| {
+            qr_failure(settings, plan, log);
             log.line(&format!("LỖI: {}", msg));
             lock_shared(shared).exec_done = Some(Err(msg));
             sender.notice();
         };
+        if settings.notify_enabled && !plan.paired_once_token.is_empty() {
+            let text = qsu_common::notify::text_start(&plan.computer_name, &plan.edition.name,
+                if plan.mode_clean { "Cài mới" } else { "Cài đè" });
+            if qsu_common::notify::relay_send_once(&settings.zalo_relay_url, &plan.paired_once_token, &text).is_err() {
+                log.line("Không gửi được thông báo bắt đầu qua QR. Kiểm tra kết nối và hạn phiên.");
+            }
+        }
         // Nhịp tim đầu tiên: báo tiến độ NGAY khi luồng bắt đầu —
         // người dùng thấy phản hồi trong vòng một nhịp notice đầu
         // tiên sau khi bấm Yes, trước mọi thao tác dài (sao lưu
@@ -2299,7 +2286,7 @@ fn exec_inplace(
     shared: &SharedRef,
     sender: &nwg::NoticeSender,
     log: &Arc<Logger>,
-    _settings: &Settings,
+    settings: &Settings,
     exe_dir: &Path,
     plan: &ExecPlan,
     _data_root: &Path,
@@ -2307,6 +2294,7 @@ fn exec_inplace(
     logs_dir: &Path,
 ) {
     let fail = |msg: String| {
+        qr_failure(settings, plan, log);
         log.line(&format!("LỖI: {}", msg));
         lock_shared(shared).exec_done = Some(Err(msg));
         sender.notice();
@@ -3279,6 +3267,7 @@ fn exec_clean(
     data_root: &Path,
 ) {
     let fail = |msg: String| {
+        qr_failure(settings, plan, log);
         log.line(&format!("LỖI: {}", msg));
         lock_shared(shared).exec_done = Some(Err(msg));
         sender.notice();
@@ -3331,7 +3320,11 @@ fn exec_clean(
     // ca thực địa khoa-2 ngày 2026-12-04. Nay: wizard có cấu hình thì
     // tự sinh file; không có mới rơi về sao chép file sẵn; cả hai đều
     // không có thì CẢNH BÁO rõ trong log staging thay vì lặng lẽ.
-    if settings.notify_enabled {
+    if !plan.paired_once_token.is_empty() && stage_dir.join("Telegram.json").exists() {
+        fail("Staging còn Telegram.json cũ. Kiểm tra thư mục staging trước khi dùng QR.".into());
+        return;
+    }
+    if settings.notify_enabled && plan.paired_once_token.is_empty() {
         match qsu_common::post_install::write_telegram_config(
             &stage_dir,
             &settings.telegram_bot_token,
@@ -3690,7 +3683,7 @@ fn exec_clean(
         if !plan.paired_once_token.trim().is_empty() {
             notify_relay_url = settings.zalo_relay_url.trim().to_string();
             notify_once_token = plan.paired_once_token.trim().to_string();
-            log.line("[Cơ chế] Thông báo (v0.7.29): sử dụng token dùng một lần đã nhận qua phiên quét QR trên điện thoại — máy khách không cần lưu Relay Secret dài hạn.");
+            log.line("[Cơ chế] Thông báo (v0.7.29): sử dụng vé giới hạn theo từng trạng thái qua QR — máy khách không cần lưu Relay Secret dài hạn.");
         } else if !settings.zalo_relay_secret.trim().is_empty() {
             match qsu_common::notify::relay_register(
                 settings.zalo_relay_url.trim(),
@@ -3816,7 +3809,7 @@ fn exec_clean(
     // tin CÀI XONG / LỖI do engine gửi qua relay bằng token dùng
     // một lần trong stage.json. Gửi lỗi chỉ ghi cảnh báo — không
     // đổi kết quả staging, không chặn reboot.
-    if settings.notify_enabled {
+    if settings.notify_enabled && plan.paired_once_token.is_empty() {
         let mode_desc = format!(
             "{}{}",
             match plan.part_mode {
@@ -4295,9 +4288,9 @@ struct Model {
     /// (lấy Chat ID / gửi thử) — các nút của tab bị khoá cho tới
     /// khi `refresh` nhận kết quả qua `Shared::notify_done`.
     notify_busy: bool,
-    /// Mã phiên ngắn cho phiên quét QR hiện tại (v0.7.29).
-    pair_code: String,
-    /// Token dùng một lần nhận qua quét QR Zalo Relay (v0.7.29).
+    /// Vé riêng cho một ca cài đặt, không lưu trong settings.json.
+    qr_pending: Option<(qsu_common::notify::PairSession, Arc<std::sync::atomic::AtomicBool>)>,
+    qr_channel: Option<&'static str>,
     paired_once_token: String,
     busy_ed: bool,
     /// Một lượt quét tiền đề đang chạy (v0.7.41) — chống kích hoạt
@@ -4327,6 +4320,8 @@ struct Model {
 }
 
 struct App {
+    // NWG huỷ control khi Label bị drop, kể cả nhãn tĩnh.
+    _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     /// Khung tab + các trang (2 trang biểu mẫu ở v0.7.10, cộng 2
     /// trang tài liệu ở v0.7.12, cộng trang "Thông báo" ở
@@ -4423,7 +4418,6 @@ struct App {
     inp_zalo_secret: nwg::TextInput,
     btn_tg_fetch: nwg::Button,
     btn_tg_test: nwg::Button,
-    btn_tg_qr: nwg::Button,
     btn_zalo_test: nwg::Button,
     btn_zalo_qr: nwg::Button,
     btn_zalo_poll: nwg::Button,
@@ -4452,7 +4446,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         .size((1036, 812))
         .position((120, 30))
         .title(&window_title)
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
     qsu_common::ui::set_window_icon(&window);
@@ -4604,85 +4598,82 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     chk_notify.set_position(8, 34);
     chk_notify.set_size(700, 24);
 
-    let _tg_sec = add_label!(&tab_notify, "KÊNH TELEGRAM — BOT CỦA CHÍNH BẠN (TẠO QUA @BOTFATHER):", font_section, (8, 66), (760, 24));
-    let _l_tg_token = add_label!(&tab_notify, "Bot Token:", font_normal, (8, 98), (110, 22));
+    let _z_sec = add_label!(&tab_notify, "Liên kết bằng QR  •  Telegram và Zalo", font_section, (8, 68), (760, 24));
+    let _l_z_url = add_label!(&tab_notify, "Relay URL:", font_normal, (8, 100), (110, 22));
+    let mut inp_zalo_url = Default::default();
+    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_zalo_url).expect("input");
+    inp_zalo_url.set_position(124, 98);
+    inp_zalo_url.set_size(560, 24);
+    let mut btn_zalo_qr = Default::default();
+    nwg::Button::builder().text("Tạo QR liên kết").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_qr).expect("btn");
+    btn_zalo_qr.set_position(124, 134);
+    btn_zalo_qr.set_size(214, 32);
+    let mut btn_zalo_poll = Default::default();
+    nwg::Button::builder().text("Hủy liên kết").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_poll).expect("btn");
+    btn_zalo_poll.set_position(350, 134);
+    btn_zalo_poll.set_size(170, 32);
+    qsu_common::ui::make_primary(&btn_zalo_qr);
+    let _z_hint = add_label!(
+        &tab_notify,
+        "Quét QR bằng Zalo hoặc camera, kiểm tra mã và chọn kênh trên điện thoại. Máy tự nhận liên kết. Không cần nhập bot token hoặc Relay Secret.",
+        font_small, (8, 168), (961, 26)
+    );
+
+    let lbl_notify_status = add_label!(&tab_notify, "", font_normal, (8, 202), (961, 28));
+    let _tg_sec = add_label!(&tab_notify, "Cấu hình thủ công  •  Bỏ qua khi dùng QR", font_section, (8, 246), (760, 24));
+    let _l_tg_token = add_label!(&tab_notify, "Bot Token:", font_normal, (8, 278), (110, 22));
     let mut inp_tg_token = Default::default();
     nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_tg_token).expect("input");
-    inp_tg_token.set_position(124, 96);
+    inp_tg_token.set_position(124, 276);
     inp_tg_token.set_size(560, 24);
     set_edit_style(inp_tg_token.handle.hwnd(), ES_PASSWORD);
-    let _l_tg_chat = add_label!(&tab_notify, "Chat ID:", font_normal, (8, 128), (110, 22));
+    let _l_tg_chat = add_label!(&tab_notify, "Chat ID:", font_normal, (8, 308), (110, 22));
     let mut inp_tg_chat = Default::default();
     nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_tg_chat).expect("input");
-    inp_tg_chat.set_position(124, 126);
+    inp_tg_chat.set_position(124, 306);
     inp_tg_chat.set_size(200, 24);
     let mut btn_tg_fetch = Default::default();
     nwg::Button::builder().text("Lấy Chat ID").font(Some(font_button)).parent(&tab_notify).build(&mut btn_tg_fetch).expect("btn");
-    btn_tg_fetch.set_position(336, 122);
+    btn_tg_fetch.set_position(336, 302);
     btn_tg_fetch.set_size(130, 32);
     let mut btn_tg_test = Default::default();
     nwg::Button::builder().text("Gửi thử Telegram").font(Some(font_button)).parent(&tab_notify).build(&mut btn_tg_test).expect("btn");
-    btn_tg_test.set_position(478, 122);
+    btn_tg_test.set_position(478, 302);
     btn_tg_test.set_size(170, 32);
-    let mut btn_tg_qr = Default::default();
-    nwg::Button::builder().text("Hiện QR Telegram").font(Some(font_button)).parent(&tab_notify).build(&mut btn_tg_qr).expect("btn");
-    btn_tg_qr.set_position(660, 122);
-    btn_tg_qr.set_size(170, 32);
     let _tg_hint = add_label!(
         &tab_notify,
-        "Lấy Chat ID: bấm \"Hiện QR Telegram\" để quét mã QR trên điện thoại và bấm Start (hoặc nhắn 1 tin cho bot), rồi bấm \"Lấy Chat ID\" — wizard tự điền Chat ID vừa quét.",
-        font_small, (8, 162), (961, 34)
+        "Telegram trực tiếp cần Bot Token và Chat ID. Relay Secret chỉ dùng cho máy chủ Zalo cũ.",
+        font_small, (8, 376), (961, 24)
     );
 
-    let _z_sec = add_label!(&tab_notify, "KÊNH ZALO — QUA RELAY GOLDEN FARM TRÊN SERVER CỦA BẠN:", font_section, (8, 206), (760, 24));
-    let _l_z_url = add_label!(&tab_notify, "Relay URL:", font_normal, (8, 238), (110, 22));
-    let mut inp_zalo_url = Default::default();
-    nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_zalo_url).expect("input");
-    inp_zalo_url.set_position(124, 236);
-    inp_zalo_url.set_size(560, 24);
-    let _l_z_secret = add_label!(&tab_notify, "Relay Secret:", font_normal, (8, 268), (110, 22));
+    let _l_z_secret = add_label!(&tab_notify, "Relay Secret:", font_normal, (8, 346), (110, 22));
     let mut inp_zalo_secret = Default::default();
     nwg::TextInput::builder().font(Some(font_normal)).parent(&tab_notify).build(&mut inp_zalo_secret).expect("input");
-    inp_zalo_secret.set_position(124, 266);
+    inp_zalo_secret.set_position(124, 344);
     inp_zalo_secret.set_size(560, 24);
     set_edit_style(inp_zalo_secret.handle.hwnd(), ES_PASSWORD);
     let mut btn_zalo_test = Default::default();
     nwg::Button::builder().text("Gửi thử Zalo").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_test).expect("btn");
-    btn_zalo_test.set_position(124, 298);
+    btn_zalo_test.set_position(698, 340);
     btn_zalo_test.set_size(170, 32);
-    let mut btn_zalo_qr = Default::default();
-    nwg::Button::builder().text("QR Liên kết / Nạp từ ĐT").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_qr).expect("btn");
-    btn_zalo_qr.set_position(306, 298);
-    btn_zalo_qr.set_size(214, 32);
-    let mut btn_zalo_poll = Default::default();
-    nwg::Button::builder().text("Nhận cấu hình QR").font(Some(font_button)).parent(&tab_notify).build(&mut btn_zalo_poll).expect("btn");
-    btn_zalo_poll.set_position(532, 298);
-    btn_zalo_poll.set_size(170, 32);
-    let _z_hint = add_label!(
-        &tab_notify,
-        "Relay nhận trạng thái và chuyển tiếp vào Zalo của bạn qua bot Zalo Golden Farm. Trên PC khách từ xa, bấm \"QR Liên kết / Nạp từ ĐT\" để quét mã từ điện thoại rồi bấm \"Nhận cấu hình QR\" (dùng trong RAM, không cần lưu Secret lên máy khách).",
-        font_small, (8, 338), (961, 34)
-    );
-
     let mut btn_notify_save = Default::default();
     nwg::Button::builder().text("Lưu cấu hình thông báo").font(Some(font_button)).parent(&tab_notify).build(&mut btn_notify_save).expect("btn");
-    btn_notify_save.set_position(8, 388);
+    btn_notify_save.set_position(8, 408);
     btn_notify_save.set_size(230, 36);
-    let lbl_notify_status = add_label!(&tab_notify, "", font_normal, (250, 394), (719, 24));
     let _sec_note = add_label!(
         &tab_notify,
-        "Token/secret chỉ lưu trong settings.json cạnh wizard và không ghi vào log. Nội dung tin chỉ gồm trạng thái + tên máy — không gửi bất kỳ thông tin đăng nhập nào.",
-        font_small, (8, 432), (961, 30)
+        "QR có hiệu lực 5 phút. Phiên nhận trạng thái kéo dài 12 giờ. Chỉ dùng Lưu cấu hình nếu muốn lưu thông tin nhập thủ công trên máy này.",
+        font_small, (8, 450), (961, 30)
     );
 
     // --- Tab 1, mục 1: tiền đề ---
     let _s1 = add_label!(&tab_src, "1 — KIỂM TRA HỆ THỐNG", font_section, (8, 6), (420, 24));
-    let l_os = add_label!(&tab_src, "Ổ Cài Windows (OS): đang quét...", font_normal, (8, 34), (961, 20));
+    let l_os = add_label!(&tab_src, "Ổ cài Windows (OS): chưa quét", font_normal, (8, 34), (961, 20));
     let l_boot = add_label!(&tab_src, "Boot Mode: ...", font_normal, (8, 56), (961, 20));
     let _l_data = add_label!(&tab_src, "Ổ Chứa Dữ Liệu (Data):", font_normal, (8, 80), (262, 20));
     let l_data_info = add_label!(&tab_src, "", font_normal, (652, 80), (317, 20));
     let l_power = add_label!(&tab_src, "Nguồn điện: ...", font_normal, (8, 102), (961, 20));
-    let l_verdict = add_label!(&tab_src, "Kết luận: đang quét hệ thống...", font_normal, (8, 124), (961, 20));
+    let l_verdict = add_label!(&tab_src, "Chọn ISO hoặc bấm Quét lại để kiểm tra hệ thống.", font_normal, (8, 124), (961, 20));
 
     let mut cmb_data = Default::default();
     nwg::ComboBox::builder().parent(&tab_src).build(&mut cmb_data).expect("combo");
@@ -4707,7 +4698,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     btn_browse.set_size(150, 32);
     let _iso_hint = add_label!(
         &tab_src,
-        "Chọn một ISO trong danh sách (hoặc bấm Chọn ISO...) — wizard sẽ mount và đọc danh sách phiên bản.",
+        "Chọn ISO để xem các phiên bản Windows.",
         font_small, (652, 210), (317, 50)
     );
 
@@ -5043,7 +5034,6 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     lay!(inp_tg_chat, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
     lay!(btn_tg_fetch, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
     lay!(btn_tg_test, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
-    lay!(btn_tg_qr, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
     lay!(_tg_hint, GROUP_TAB5, XMode::Fixed, WMode::Grow, None);
     lay!(_z_sec, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
     lay!(_l_z_url, GROUP_TAB5, XMode::Fixed, WMode::Fixed, None);
@@ -5096,6 +5086,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             .push_back(format!("CẢNH BÁO: {}", e));
     }
     let app = Rc::new(App {
+        _static_labels: vec![_t1, _t2, _s5, _tg_sec, _l_tg_token, _l_tg_chat, _tg_hint, _z_sec, _l_z_url, _l_z_secret, _z_hint, _sec_note, _s1, _l_data, _s2, _iso_hint, _l_cat, _s3, _s4, _lc, _lu, _lp, _lp2, _pw_note],
         notice,
         tabs, tab_src, tab_opt, tab_guide, tab_docs, tab_notify,
         txt_guide, txt_docs,
@@ -5112,7 +5103,7 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
         lbl_disk_cap, cmb_disk, lbl_disk_hint, lst_disk_parts, lbl_disk_warn, lbl_serial_cap, inp_disk_serial,
         lbl_disk_id, lbl_serial_fb,
         chk_notify, inp_tg_token, inp_tg_chat, inp_zalo_url, inp_zalo_secret,
-        btn_tg_fetch, btn_tg_test, btn_tg_qr, btn_zalo_test, btn_zalo_qr, btn_zalo_poll, btn_qr_readme, btn_notify_save, lbl_notify_status,
+        btn_tg_fetch, btn_tg_test, btn_zalo_test, btn_zalo_qr, btn_zalo_poll, btn_qr_readme, btn_notify_save, lbl_notify_status,
         model: RefCell::new(Model {
             settings,
             exe_dir,
@@ -5135,7 +5126,8 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
             apply_tweaks: false,
             core_profile: core_default,
             notify_busy: false,
-            pair_code: qsu_common::notify::generate_pair_code(),
+            qr_pending: None,
+            qr_channel: None,
             paired_once_token: String::new(),
             busy_ed: false,
             scan_running: false,
@@ -5162,6 +5154,8 @@ fn build_ui() -> (nwg::Window, Rc<App>) {
     app.inp_tg_chat.set_text(&notify_init.2);
     app.inp_zalo_url.set_text(&notify_init.3);
     app.inp_zalo_secret.set_text(&notify_init.4);
+    app.btn_zalo_poll.set_enabled(false);
+    app.lbl_notify_status.set_text("Để dùng QR chung, nhập Relay URL rồi bấm Tạo QR liên kết.");
     // v0.7.30: trạng thái ban đầu của ô tick đường vào sau cài.
     app.chk_reentry.set_check_state(if reentry_default {
         nwg::CheckBoxState::Checked
@@ -5230,6 +5224,15 @@ fn shift_window_for_exec(app: &Rc<App>) {
         Some(h) => h,
         None => return,
     };
+    // Trong launcher, toạ độ con tính theo khung, không theo màn hình.
+    unsafe {
+        let frame = GetParent(hwnd);
+        if !frame.is_null() {
+            use winapi::um::winuser::{PostMessageW, WM_VSCROLL, SB_BOTTOM};
+            PostMessageW(frame, WM_VSCROLL, SB_BOTTOM as usize, 0);
+            return;
+        }
+    }
     unsafe {
         let mut work: RECT = std::mem::zeroed();
         if SystemParametersInfoW(
@@ -6872,19 +6875,9 @@ fn refresh_inner(app: &Rc<App>) {
         // nhả khoá bốn nút TRƯỚC khi hiện kết quả, ở mọi nhánh.
         set_notify_busy(app, false);
         match nd {
-            NotifyDone::ChatId(Ok((id, name, matched_qr))) => {
+            NotifyDone::ChatId(Ok((id, name))) => {
                 app.inp_tg_chat.set_text(&id);
-                let note = if matched_qr {
-                    format!(
-                        "Đã khớp mã QR Telegram: Chat ID {} ({}). Có thể dùng ngay cho ca này hoặc bấm \"Lưu cấu hình thông báo\".",
-                        id, name
-                    )
-                } else {
-                    format!(
-                        "Đã lấy Chat ID {} ({}). Bấm \"Lưu cấu hình thông báo\" nếu muốn lưu cố định.",
-                        id, name
-                    )
-                };
+                let note = format!("Chat gần nhất: {} ({}). Kiểm tra đúng người nhận trước khi gửi.", id, name);
                 app.lbl_notify_status.set_text(&note);
                 push_log(
                     &app.shared,
@@ -6914,65 +6907,45 @@ fn refresh_inner(app: &Rc<App>) {
                     channel, e
                 ));
             }
-            NotifyDone::TgQr(Ok(uname)) => {
-                let code = app.model.borrow().pair_code.clone();
-                let url = format!("https://t.me/{}?start={}", uname, code);
-                app.lbl_notify_status.set_text(&format!(
-                    "Đang hiện QR cho @{}: quét QR -> bấm Start trên Telegram -> bấm \"Lấy Chat ID\".",
-                    uname
-                ));
+            NotifyDone::QrCreated(Ok(session)) => {
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let url = session.url();
+                let code = &session.id[..6];
+                app.lbl_notify_status.set_text(&format!("Chờ xác nhận trên điện thoại • Mã {} • 5 phút", code));
+                app.model.borrow_mut().qr_pending = Some((session.clone(), cancel.clone()));
                 qsu_common::qr::show_qr_popup(
-                    "Quét QR Liên Kết Telegram",
-                    &format!("Liên kết nhận thông báo qua @{}", uname),
-                    &format!(
-                        "1. Mở camera hoặc Telegram trên điện thoại quét mã QR bên dưới.\n2. Bấm \"Start\" trong Telegram (mã phiên: {}).\n3. Quay lại Wizard bấm \"Lấy Chat ID\".",
-                        code
-                    ),
+                    "Golden Farm • Liên kết thông báo",
+                    &format!("{}   /   Mã đối chiếu {}", sys::computer_name(), code),
+                    "Quét bằng Zalo hoặc camera. Kiểm tra mã, chọn Telegram, Zalo hoặc cả hai rồi xác nhận. QR hết hạn sau 5 phút.",
                     &url,
                 );
+                qr_worker(app, move || NotifyDone::QrApproved(session.wait(&cancel)));
             }
-            NotifyDone::TgQr(Err(e)) => {
-                app.lbl_notify_status.set_text(&format!("Không tạo được QR Telegram: {}", e));
+            NotifyDone::QrCreated(Err(e)) => {
+                app.lbl_notify_status.set_text(&format!("Không tạo được QR: {}", e));
             }
-            NotifyDone::RelayPair(Ok(cfg)) => {
-                app.chk_notify.set_check_state(nwg::CheckBoxState::Checked);
-                if !cfg.telegram_bot_token.is_empty() {
-                    app.inp_tg_token.set_text(&cfg.telegram_bot_token);
-                }
-                if !cfg.telegram_chat_id.is_empty() {
-                    app.inp_tg_chat.set_text(&cfg.telegram_chat_id);
-                }
-                if !cfg.zalo_relay_secret.is_empty() {
-                    app.inp_zalo_secret.set_text(&cfg.zalo_relay_secret);
-                }
-                {
-                    let mut m = app.model.borrow_mut();
-                    m.settings.notify_enabled = true;
-                    if !cfg.telegram_bot_token.is_empty() {
-                        m.settings.telegram_bot_token = cfg.telegram_bot_token;
-                    }
-                    if !cfg.telegram_chat_id.is_empty() {
-                        m.settings.telegram_chat_id = cfg.telegram_chat_id;
-                    }
-                    if !cfg.zalo_relay_secret.is_empty() {
-                        m.settings.zalo_relay_secret = cfg.zalo_relay_secret;
-                    }
-                    if !cfg.once_token.is_empty() {
-                        m.paired_once_token = cfg.once_token;
+            NotifyDone::QrApproved(result) => {
+                let pending = app.model.borrow_mut().qr_pending.take();
+                if let Some((session, cancel)) = pending {
+                    qsu_common::qr::hide_pair_popup(&session.url());
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        app.lbl_notify_status.set_text("Đã hủy liên kết trên máy này.");
+                    } else {
+                        match result {
+                            Ok(channel) => {
+                                app.inp_zalo_url.set_text(&session.base);
+                                app.chk_notify.set_check_state(nwg::CheckBoxState::Checked);
+                                let mut m = app.model.borrow_mut();
+                                m.paired_once_token = session.ticket;
+                                m.qr_channel = Some(channel);
+                                drop(m);
+                                app.lbl_notify_status.set_text(&format!("Đã liên kết {} • Phiên 12 giờ • Có thể gửi thử.", channel));
+                            }
+                            Err(e) => app.lbl_notify_status.set_text(&e),
+                        }
                     }
                 }
-                app.lbl_notify_status.set_text(
-                    "Đã nhận cấu hình từ điện thoại (chỉ giữ trong RAM cho ca cài này — không tự ghi xuống máy khách).",
-                );
-                push_log(
-                    &app.shared,
-                    &app.notice.sender(),
-                    "Đã nạp cấu hình thông báo từ phiên quét QR trên điện thoại (chế độ RAM).",
-                );
-                render_log(app);
-            }
-            NotifyDone::RelayPair(Err(e)) => {
-                app.lbl_notify_status.set_text(&format!("Nhận cấu hình QR chưa xong: {}", e));
+                set_notify_busy(app, false);
             }
         }
     }
@@ -6999,14 +6972,25 @@ fn notify_inputs(app: &Rc<App>) -> (bool, String, String, String, String) {
 /// kể cả panic — xem các `spawn_notify_*`).
 fn set_notify_busy(app: &Rc<App>, busy: bool) {
     app.model.borrow_mut().notify_busy = busy;
-    let enabled = !busy;
-    app.btn_tg_fetch.set_enabled(enabled);
-    app.btn_tg_test.set_enabled(enabled);
-    app.btn_tg_qr.set_enabled(enabled);
-    app.btn_zalo_test.set_enabled(enabled);
-    app.btn_zalo_qr.set_enabled(enabled);
-    app.btn_zalo_poll.set_enabled(enabled);
-    app.btn_notify_save.set_enabled(enabled);
+    let m = app.model.borrow();
+    let paired = m.qr_channel.is_some();
+    let waiting = m.qr_pending.is_some();
+    let manual = !busy && !paired && !waiting;
+    app.btn_tg_fetch.set_enabled(manual);
+    app.btn_tg_test.set_enabled(manual);
+    app.btn_zalo_test.set_enabled(!busy && !waiting);
+    app.btn_zalo_test.set_text(if paired {"Gửi thử qua QR"} else {"Gửi thử Zalo"});
+    if paired {
+        app.btn_zalo_test.set_position(532, 134);
+    } else {
+        app.btn_zalo_test.set_position(698, 340);
+    }
+    app.btn_zalo_qr.set_enabled(manual);
+    app.btn_zalo_poll.set_enabled(waiting || (paired && !busy));
+    app.btn_notify_save.set_enabled(manual);
+    for input in [&app.inp_zalo_url, &app.inp_zalo_secret, &app.inp_tg_token, &app.inp_tg_chat] {
+        input.set_enabled(manual);
+    }
 }
 
 fn on_notify_fetch_chat_id(app: &Rc<App>) {
@@ -7016,99 +7000,44 @@ fn on_notify_fetch_chat_id(app: &Rc<App>) {
     let (_, token, _, _, _) = notify_inputs(app);
     if token.is_empty() {
         app.lbl_notify_status
-            .set_text("Hãy nhập Bot Token trước, quét QR (hoặc nhắn 1 tin cho bot) rồi bấm \"Lấy Chat ID\".");
+            .set_text("Nhập Bot Token, nhắn một tin cho bot rồi bấm \"Lấy Chat ID\".");
         return;
     }
-    let pair_code = app.model.borrow().pair_code.clone();
     set_notify_busy(app, true);
     app.lbl_notify_status.set_text("Đang lấy Chat ID từ Telegram...");
-    spawn_notify_fetch_chat_id(app.shared.clone(), app.notice.sender(), token, pair_code);
-}
-
-fn on_notify_tg_qr(app: &Rc<App>) {
-    if app.model.borrow().notify_busy {
-        return;
-    }
-    let (_, token, _, _, _) = notify_inputs(app);
-    // (v0.7.37) Chặn QR Telegram khi ô Bot Token đang trống:
-    // telegram_get_bot_username sẽ rơi về bot mặc định
-    // @gfwin_bot khi không có token — kỹ thuật viên quét mã sẽ
-    // vào NHẦM bot, bấm Start ở đó rồi quay lại "Lấy Chat ID" bằng
-    // token của bot mình thì không bao giờ khớp (thực địa
-    // 2026-12-03: quét được vào bot nhưng không lưu được gì).
-    // Báo rõ ngay tại wizard thay vì sinh một mã QR vô dụng.
-    if token.is_empty() {
-        app.lbl_notify_status.set_text(
-            "Chưa có Bot Token Telegram — hãy nhập Token của bot mình trước rồi mới hiện QR.",
-        );
-        error_box(
-            "Cài Đặt Windows",
-            &format!(
-                "Chưa nhập Bot Token Telegram.\n\nNếu hiện QR lúc này, mã QR sẽ trỏ tới bot mặc định @{} — KHÔNG phải bot của anh. Quét mã sẽ vào nhầm bot đó và bước \"Lấy Chat ID\" sau đó sẽ không lấy được gì.\n\nHãy dán Bot Token của bot mình vào ô \"Bot Token\" ở tab Thông báo trước, rồi bấm \"Hiện QR Telegram\" lại.",
-                qsu_common::notify::DEFAULT_TELEGRAM_BOT_USERNAME
-            ),
-        );
-        return;
-    }
-    set_notify_busy(app, true);
-    app.lbl_notify_status.set_text("Đang tạo mã QR liên kết Telegram...");
-    spawn_notify_tg_qr(app.shared.clone(), app.notice.sender(), token);
+    spawn_notify_fetch_chat_id(app.shared.clone(), app.notice.sender(), token);
 }
 
 fn on_notify_zalo_qr(app: &Rc<App>) {
-    let (_, _, _, url, _) = notify_inputs(app);
-    // (v0.7.37) Chặn QR Zalo khi ô Relay URL đang trống:
-    // relay_pair_qr_url sẽ rơi về link zalo.me chung chung khi
-    // không có URL — quét mã đó chỉ mở thẳng Zalo trên điện
-    // thoại, không hề chạm được trang nạp cấu hình của relay
-    // (thực địa 2026-12-03: "quét không được, vô trực tiếp web
-    // zalo"). Relay URL là bắt buộc cho tính năng này nên báo
-    // rõ ngay tại wizard thay vì sinh mã QR vô dụng.
-    if url.is_empty() {
-        app.lbl_notify_status
-            .set_text("Chưa có Relay URL — hãy nhập địa chỉ relay Zalo trước rồi mới hiện QR.");
-        error_box(
-            "Cài Đặt Windows",
-            "Chưa nhập Relay URL của relay Zalo.\n\nMã QR nạp cấu hình phải trỏ tới trang /pair trên relay (ví dụ http://10.0.0.114:3210). Nếu hiện QR lúc này, mã sẽ rơi về link zalo.me chung chung — quét vào chỉ mở Zalo trên điện thoại, không nạp được cấu hình nào về wizard.\n\nHãy nhập Relay URL vào ô \"Relay URL\" ở tab Thông báo trước, rồi bấm \"QR Liên kết / Nạp từ ĐT\" lại.",
-        );
+    if app.model.borrow().notify_busy || app.model.borrow().running {
+        app.lbl_notify_status.set_text("Hãy liên kết trước khi bắt đầu cài Windows.");
         return;
     }
-    let pair_code = app.model.borrow().pair_code.clone();
-    let comp = {
-        let c = app.inp_computer.text().trim().to_string();
-        if c.is_empty() {
-            sys::computer_name()
-        } else {
-            c
-        }
-    };
-    let qr_url = qsu_common::notify::relay_pair_qr_url(&url, &pair_code, &comp);
-    app.lbl_notify_status.set_text(&format!(
-        "Đang hiện QR Liên kết / Nạp cấu hình (mã phiên: {}). Quét xong bấm \"Nhận cấu hình QR\".",
-        pair_code
+    let url = app.inp_zalo_url.text();
+    app.lbl_notify_status.set_text("Đang tạo phiên QR…");
+    qr_worker(app, move || NotifyDone::QrCreated(
+        qsu_common::notify::PairSession::create(&url, &sys::computer_name())
     ));
-    qsu_common::qr::show_qr_popup(
-        "Quét QR Zalo / Nạp Cấu Hình Từ Điện Thoại",
-        &format!("Phiên liên kết máy {} — Mã: {}", comp, pair_code),
-        "Dùng Zalo hoặc Camera điện thoại quét mã QR bên dưới để liên kết nhận thông báo hoặc bắn cấu hình vào Wizard (chỉ giữ trong RAM cho ca cài này, không lưu Secret lên máy khách).",
-        &qr_url,
-    );
 }
 
-fn on_notify_zalo_poll(app: &Rc<App>) {
-    if app.model.borrow().notify_busy {
+fn cancel_pair(app: &Rc<App>) {
+    let mut m = app.model.borrow_mut();
+    if m.running {
+        app.lbl_notify_status.set_text("Ca cài đang chạy, không thể thay đổi kênh đã chọn.");
         return;
     }
-    let (_, _, _, url, _) = notify_inputs(app);
-    if url.is_empty() {
-        app.lbl_notify_status
-            .set_text("Hãy nhập Relay URL trước rồi bấm \"QR Liên kết / Nạp từ ĐT\" và \"Nhận cấu hình QR\".");
+    if let Some((session, cancel)) = &m.qr_pending {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        qsu_common::qr::hide_pair_popup(&session.url());
+        app.lbl_notify_status.set_text("Đang hủy liên kết…");
         return;
     }
-    let pair_code = app.model.borrow().pair_code.clone();
-    set_notify_busy(app, true);
-    app.lbl_notify_status.set_text("Đang kiểm tra dữ liệu cấu hình từ phiên QR...");
-    spawn_notify_relay_pair(app.shared.clone(), app.notice.sender(), url, pair_code);
+    m.paired_once_token.clear();
+    m.qr_channel = None;
+    drop(m);
+    app.chk_notify.set_check_state(nwg::CheckBoxState::Unchecked);
+    set_notify_busy(app, false);
+    app.lbl_notify_status.set_text("Đã ngắt liên kết trên máy này.");
 }
 
 fn on_notify_qr_readme(app: &Rc<App>) {
@@ -7137,6 +7066,16 @@ fn on_notify_test_telegram(app: &Rc<App>) {
 }
 
 fn on_notify_test_zalo(app: &Rc<App>) {
+    let channel = app.model.borrow().qr_channel;
+    if let Some(channel) = channel {
+        let ticket = app.model.borrow().paired_once_token.clone();
+        let base = app.inp_zalo_url.text();
+        app.lbl_notify_status.set_text("Đang gửi tin thử qua QR…");
+        qr_worker(app, move || NotifyDone::Test(channel, qsu_common::notify::relay_send_once(
+            &base, &ticket, &qsu_common::notify::text_test(&sys::computer_name())
+        )));
+        return;
+    }
     if app.model.borrow().notify_busy {
         return;
     }
@@ -7210,7 +7149,9 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
         }
         nwg::Event::OnButtonClick => {
             if handle == app.btn_close.handle {
-                nwg::stop_thread_dispatch();
+                if !app.model.borrow().running {
+                    nwg::stop_thread_dispatch();
+                }
             } else if handle == app.btn_rescan.handle {
                 push_log(&app.shared, &app.notice.sender(), "Đang quét lại hệ thống...");
                 ensure_preflight(app, true);
@@ -7269,14 +7210,12 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, handle: nwg::ControlHandle) {
                 on_notify_fetch_chat_id(app);
             } else if handle == app.btn_tg_test.handle {
                 on_notify_test_telegram(app);
-            } else if handle == app.btn_tg_qr.handle {
-                on_notify_tg_qr(app);
             } else if handle == app.btn_zalo_test.handle {
                 on_notify_test_zalo(app);
             } else if handle == app.btn_zalo_qr.handle {
                 on_notify_zalo_qr(app);
             } else if handle == app.btn_zalo_poll.handle {
-                on_notify_zalo_poll(app);
+                cancel_pair(app);
             } else if handle == app.btn_qr_readme.handle {
                 on_notify_qr_readme(app);
             } else if handle == app.btn_notify_save.handle {
@@ -7528,6 +7467,10 @@ fn on_start(app: &Rc<App>) {
 }
 
 fn on_start_inner(app: &Rc<App>) {
+    if app.model.borrow().notify_busy {
+        error_box("Thông báo", "Chờ hoàn tất hoặc hủy liên kết QR trước khi cài đặt.");
+        return;
+    }
     // --- Thu thập + kiểm tra (đặc tả §2/§4/§8) ---
     let plan = {
         let m = app.model.borrow();
@@ -8105,17 +8048,24 @@ fn on_start_inner(app: &Rc<App>) {
     {
         let (n_en, n_tg_tok, n_tg_chat, n_z_url, n_z_sec) = notify_inputs(app);
         settings.notify_enabled = n_en;
-        if !n_tg_tok.is_empty() {
-            settings.telegram_bot_token = n_tg_tok;
-        }
-        if !n_tg_chat.is_empty() {
-            settings.telegram_chat_id = n_tg_chat;
-        }
-        if !n_z_url.is_empty() {
+        if !plan.paired_once_token.is_empty() {
+            settings.telegram_bot_token.clear();
+            settings.telegram_chat_id.clear();
+            settings.zalo_relay_secret.clear();
             settings.zalo_relay_url = n_z_url;
-        }
-        if !n_z_sec.is_empty() {
-            settings.zalo_relay_secret = n_z_sec;
+        } else {
+            if !n_tg_tok.is_empty() {
+                settings.telegram_bot_token = n_tg_tok;
+            }
+            if !n_tg_chat.is_empty() {
+                settings.telegram_chat_id = n_tg_chat;
+            }
+            if !n_z_url.is_empty() {
+                settings.zalo_relay_url = n_z_url;
+            }
+            if !n_z_sec.is_empty() {
+                settings.zalo_relay_secret = n_z_sec;
+            }
         }
     }
     {
@@ -8203,7 +8153,12 @@ fn main() {
         &app.notice.sender(),
         "Sẵn sàng. Wizard không quét hệ thống lúc khởi động — quét sẽ tự chạy khi chọn ISO cài đặt (hoặc bấm 'Quét lại').",
     );
-    nwg::dispatch_thread_events();
+    let guard = app.clone();
+    qsu_common::ui::dispatch_module(
+        &_window,
+        move || guard.model.try_borrow().map_or(true, |m| m.running || m.scan_running || m.busy_ed || m.notify_busy),
+        Some(&app.btn_close),
+    );
 }
 
 #[cfg(test)]
