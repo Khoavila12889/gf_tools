@@ -304,6 +304,22 @@ hệ thống nguy hiểm.
 
 | .69 | Máy mới lên OOBE dừng 'Checking for updates' dù ProtectYourPC=3, ô 'Windows Update hỏi trước khi tải' đã tick | OOBE Win11 tự check ZDP khi có mạng trước first logon; AUOptions=2 chỉ đặt ở FirstLogonCommands nên quá muộn; engine tự động tắt WU offline từ .42 nhưng module WinPE cài tay chưa từng gọi | .70 cơ chế dùng chung qsu_common::wu cho cả engine + module WinPE: offline NoAutoUpdate=1 (+AUOptions=2 khi tick hỏi trước) + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1 trước boot đầu; first logon PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch vụ Manual; bỏ tick = tắt hẳn | Cài chọn C giữ D: log '[Cơ chế] Windows Update (v0.7.70)', OOBE không dừng Checking for updates, vào desktop; PostInstall.log ghi AUOptions=2 |
 
+### Maintenance v0.7.70 — OOBE/update/tiếng Anh/tối ưu, rollback từng mục
+
+| Mục | Cơ chế | Rollback |
+|---|---|---|
+| Tắt check update OOBE | Offline WinPE: NoAutoUpdate=1 + vô hiệu wuauserv/UsoSvc/WaaSMedicSvc + BypassNRO=1 (`qsu_common::wu`, engine + module WinPE) | Module Quản Lý Update → Bật cập nhật tự động; hoặc xoá NoAutoUpdate + đặt 3 dịch vụ Manual |
+| Hỏi trước khi tải (mặc định tick) | Offline AUOptions=2 kèm NoAutoUpdate; first logon PostInstall gỡ NoAutoUpdate, giữ AUOptions=2, khôi phục dịch vụ Manual | Bỏ tick trước cài = tắt hẳn; sau cài xoá AUOptions trong Policies\\Microsoft\\Windows\\WindowsUpdate\\AU |
+| OOBE tối ưu | HideEULAPage/HideOnlineAccountScreens/HideWirelessSetupInOOBE/HideLocalAccountScreen, ProtectYourPC=3, Admin + AutoLogon 1 lần | Chỉ áp lúc cài; máy đã cài không đổi |
+| Mặc định tiếng Anh | en-US UILanguage/SystemLocale/UserLocale, bàn phím 0409:00000409 (anh đính chính, không vi-VN); múi giờ SE Asia Standard Time | Settings → Time & language; tzutil /s "SE Asia Standard Time" là mặc định tool |
+| Telemetry/theo dõi | AllowTelemetry=1, tắt tailored experiences, Advertising ID, Publish/UploadUserActivities; DiagTrack + dmwappushservice Disabled | Xoá policy tương ứng; Set-Service DiagTrack,dmwappushservice -StartupType Manual |
+| Quảng cáo/gợi ý bỏ hết | SubscribedContent-*, SystemPaneSuggestions, Start_IrisRecommendations, ShowSyncProviderNotifications = 0 | Xoá các giá trị ContentDeliveryManager/Explorer\\Advanced tương ứng |
+| Copilot/Widgets/News | TurnOffWindowsCopilot=1, AllowNewsAndInterests=0, TaskbarDa/Mn=0 | Xoá policy, đặt TaskbarDa=1 |
+| Giảm RAM nền | RetailDemo + MapsBroker Disabled (cùng DiagTrack/dmwappush) | Set-Service RetailDemo,MapsBroker -StartupType Manual |
+| Không đụng | Windows Update (ngoài cơ chế trên)/Defender/dịch vụ hệ thống nguy hiểm giữ nguyên | — |
+
+Preset ghi từng mục vào PostInstall.log (dòng `Optimize:`).
+
 Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
 ## v0.7.67 — Repo tham khảo GitHub + cải thiện đã lấy
 
