@@ -36,12 +36,23 @@ use winapi::shared::guiddef::GUID;
 use winapi::shared::minwindef::DWORD;
 use winapi::um::errhandlingapi::GetLastError;
 use winapi::um::fileapi::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileAttributesW,
-    GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNamesForVolumeNameW,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
+    GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
     INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
-use winapi::um::winbase::{DeleteVolumeMountPointA, SetVolumeMountPointW};
+use winapi::um::winbase::SetVolumeMountPointW;
+
+// winapi 0.3 không khai bản W của ba hàm này — khai extern trực tiếp.
+extern "system" {
+    fn DefineDosDeviceW(flags: DWORD, device_name: *const u16, target_path: *const u16) -> i32;
+    fn DeleteVolumeMountPointW(mount_point: *const u16) -> i32;
+    fn QueryDosDeviceW(
+        device_name: *const u16,
+        target_path: *mut u16,
+        max: DWORD,
+    ) -> DWORD;
+}
 use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
 use winapi::um::ioapiset::DeviceIoControl;
 use winapi::um::winioctl::{
@@ -1432,21 +1443,235 @@ fn volume_letters(disk_number: u32, part: &DiskPartition) -> Vec<char> {
     letters
 }
 
-/// Gỡ một ký tự ổ khỏi volume (DeleteVolumeMountPointW) — dùng để
-/// dọn ký tự thừa của ESP bị gán nhiều lần. Không xoá dữ liệu.
+/// Đích DOS device của một ký tự ổ (QueryDosDeviceW), vd
+/// `\Device\HarddiskVolume5`. None = ký tự không còn định nghĩa.
+fn dos_device_target(letter: char) -> Option<String> {
+    let name = sys::wide(&format!("{}:", letter));
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as DWORD) };
+    if n == 0 {
+        None
+    } else {
+        let s = sys::from_wide(&buf);
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// Ký tự đã biến mất thật chưa: hết định nghĩa DOS device VÀ hết
+/// bit trong GetLogicalDrives (Explorer chỉ còn cache hiển thị).
+fn drive_letter_gone(letter: char) -> bool {
+    let mask = unsafe { GetLogicalDrives() };
+    mask & (1u32 << (letter as u32 - 'A' as u32)) == 0 && dos_device_target(letter).is_none()
+}
+
+/// Phán quyết gỡ ký tự ổ thừa (thuần, test được) — v0.7.69.
+/// Giữ: ký tự Windows đích, A:/B: (ramdisk/floppy), CD/DVD (Y:
+/// PhoenixPE), ổ mạng/removable, phân vùng thường (C/D/E data +
+/// tool), volume có hệ file + probe gốc đạt (B: Ramdisk, X: Boot).
+/// Gỡ: ký tự trỏ phân vùng hệ thống ẩn (ESP/MSR/Recovery/System —
+/// mọi ký tự, không giữ lại một cái) hoặc ký tự stale không hệ
+/// file / probe gốc fail (hàng Local Disk H:–Z: không dung lượng).
+pub fn classify_letter_removal(
+    letter: char,
+    windows_letter: char,
+    drive_type: u32,
+    fs: &str,
+    label: &str,
+    probe_ok: bool,
+    kind: Option<PartKind>,
+) -> Option<&'static str> {
+    if letter == windows_letter || letter == 'A' || letter == 'B' {
+        return None;
+    }
+    // 2=removable, 4=remote, 5=CDROM: không bao giờ là ký tự thừa ESP.
+    if matches!(drive_type, 2 | 4 | 5) {
+        return None;
+    }
+    match kind {
+        Some(PartKind::Efi) => return Some("trỏ EFI System (ESP ẩn)"),
+        Some(PartKind::Msr) => return Some("trỏ MSR ẩn"),
+        Some(PartKind::Recovery) => return Some("trỏ Recovery ẩn"),
+        Some(PartKind::System) => return Some("trỏ System Reserved ẩn"),
+        Some(PartKind::Normal) => return None,
+        _ => {}
+    }
+    if label.eq_ignore_ascii_case("Boot") || label.eq_ignore_ascii_case("Ramdisk") {
+        return None;
+    }
+    if fs.trim().is_empty() || !probe_ok {
+        return Some("stale: không hệ file / gốc ổ không truy cập được");
+    }
+    None
+}
+
+/// Thông tin một ký tự ổ đang hiện, để phán quyết + log kế hoạch.
+struct LetterScan {
+    letter: char,
+    drive_type: u32,
+    fs: String,
+    label: String,
+    probe_ok: bool,
+    kind: Option<PartKind>,
+    target: String,
+}
+
+fn scan_drive_letters(windows_letter: char) -> Vec<LetterScan> {
+    let disks = list_physical_disks();
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for letter in 'A'..='Z' {
+        let in_mask = mask & (1u32 << (letter as u32 - 'A' as u32)) != 0;
+        let target = dos_device_target(letter);
+        if !in_mask && target.is_none() {
+            continue;
+        }
+        let root = format!("{}:\\", letter);
+        let root_w = sys::wide(&root);
+        let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        let mut label_buf = vec![0u16; 256];
+        let mut fs_buf = vec![0u16; 64];
+        let mut serial: DWORD = 0;
+        let (mut label, mut fs) = (String::new(), String::new());
+        if unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as DWORD,
+                &mut serial,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as DWORD,
+            )
+        } != 0
+        {
+            label = sys::from_wide(&label_buf);
+            fs = sys::from_wide(&fs_buf);
+        }
+        let kind = volume_disk_extent(letter).and_then(|(disk_no, offset, _)| {
+            disks
+                .iter()
+                .find(|d| d.number == disk_no)
+                .and_then(|d| {
+                    d.partitions
+                        .iter()
+                        .find(|p| p.offset == offset)
+                        .map(|p| p.kind)
+                })
+        });
+        let _ = windows_letter;
+        out.push(LetterScan {
+            letter,
+            drive_type,
+            fs,
+            label,
+            probe_ok: probe_drive_root(letter),
+            kind,
+            target: target.unwrap_or_default(),
+        });
+    }
+    out
+}
+
+/// Gỡ một ký tự ổ thừa bằng nhiều đường, xác minh biến mất thật
+/// sau từng đường (v0.7.69). Bản cũ gọi DeleteVolumeMountPointA
+/// với chuỗi Rust KHÔNG có NUL kết thúc — API đọc quá chuỗi, gỡ
+/// không bao giờ đạt mà vẫn báo đã gỡ theo kế hoạch. Không xoá
+/// dữ liệu: chỉ gỡ mount point / định nghĩa ký tự.
 fn remove_drive_letter(log: &Arc<Logger>, letter: char) -> bool {
-    let mount = format!("{}:\\", letter);
-    let ok = unsafe { DeleteVolumeMountPointA(mount.as_ptr() as *const i8) } != 0;
+    if drive_letter_gone(letter) {
+        log.line(&format!("  gỡ ký tự thừa {}: đã không còn", letter));
+        return true;
+    }
+    let target_before = dos_device_target(letter);
+    // Đường 1: DeleteVolumeMountPointW (chuỗi wide có NUL).
+    {
+        let mount_w = sys::wide(&format!("{}:\\", letter));
+        let ok = unsafe { DeleteVolumeMountPointW(mount_w.as_ptr()) } != 0;
+        let err = unsafe { GetLastError() };
+        log.line(&format!(
+            "  gỡ {}: DeleteVolumeMountPointW {}",
+            letter,
+            if ok { "OK".to_string() } else { format!("fail (GetLastError={})", err) }
+        ));
+        if drive_letter_gone(letter) {
+            return true;
+        }
+    }
+    // Đường 2: mountvol <letter>: /D
+    {
+        let arg = format!("{}:", letter);
+        match cmd::run_logged_timeout(
+            log,
+            "mountvol",
+            &[&arg, "/D"],
+            std::time::Duration::from_secs(30),
+        ) {
+            Ok(out) => log.line(&format!("  gỡ {}: mountvol /D mã {:?}", letter, out.code)),
+            Err(e) => log.line(&format!("  gỡ {}: mountvol không chạy được: {}", letter, e)),
+        }
+        if drive_letter_gone(letter) {
+            return true;
+        }
+    }
+    // Đường 3: diskpart remove letter.
+    {
+        let script = format!(
+            "select volume {}\r\nremove letter={}\r\nexit\r\n",
+            letter, letter
+        );
+        match run_diskpart_logged(
+            log,
+            &script,
+            &format!("qsu_remove_letter_{}.txt", letter),
+            &format!("gỡ ký tự {}", letter),
+        ) {
+            Ok(()) => log.line(&format!("  gỡ {}: diskpart remove letter OK", letter)),
+            Err(e) => log.line(&format!("  gỡ {}: diskpart remove letter fail: {}", letter, e)),
+        }
+        if drive_letter_gone(letter) {
+            return true;
+        }
+    }
+    // Đường 4: DefineDosDevice xoá định nghĩa (stale DOS device).
+    {
+        const DDD_REMOVE_DEFINITION: DWORD = 0x0000_0002;
+        const DDD_EXACT_MATCH_ON_REMOVE: DWORD = 0x0000_0004;
+        let name_w = sys::wide(&format!("{}:", letter));
+        if let Some(t) = &target_before {
+            let target_w = sys::wide(t);
+            let ok = unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                    name_w.as_ptr(),
+                    target_w.as_ptr(),
+                )
+            } != 0;
+            log.line(&format!(
+                "  gỡ {}: DefineDosDevice exact-remove {}",
+                letter,
+                if ok { "OK" } else { "fail" }
+            ));
+            if drive_letter_gone(letter) {
+                return true;
+            }
+        }
+        let ok = unsafe {
+            DefineDosDeviceW(DDD_REMOVE_DEFINITION, name_w.as_ptr(), ptr::null())
+        } != 0;
+        log.line(&format!(
+            "  gỡ {}: DefineDosDevice remove {}",
+            letter,
+            if ok { "OK" } else { "fail" }
+        ));
+    }
+    let gone = drive_letter_gone(letter);
     log.line(&format!(
         "  gỡ ký tự thừa {}: {}",
         letter,
-        if ok {
-            "OK".to_string()
-        } else {
-            format!("thất bại (GetLastError={})", unsafe { GetLastError() })
-        }
+        if gone { "OK — đã biến mất" } else { "CHƯA gỡ được sau 4 đường" }
     ));
-    ok
+    gone
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,8 +1691,11 @@ pub struct BootDupPlan {
     pub windows_letter: char,
     pub keep: Vec<DiskPartition>,
     pub delete: Vec<DiskPartition>,
-    /// Ký tự ổ thừa trên các phân vùng giữ lại (gỡ, không xoá).
+    /// Ký tự ổ thừa (gỡ, không xoá): trỏ phân vùng hệ thống ẩn
+    /// hoặc stale không hệ file — quét mọi ký tự A–Z (v0.7.69).
     pub extra_letters: Vec<char>,
+    /// Lý do gỡ từng ký tự, cùng thứ tự extra_letters.
+    pub extra_reasons: Vec<String>,
     pub describe_vi: String,
 }
 
@@ -1561,26 +1789,39 @@ pub fn plan_boot_dup_cleanup(
         }
     }
     let (keep, delete) = plan_duplicate_partitions(&disk.partitions, windows_letter, &preferred);
+    // v0.7.69: quét MỌI ký tự A–Z đang hiện (GetLogicalDrives +
+    // QueryDosDevice) và phán quyết từng ký tự. Bản cũ chỉ lấy
+    // ký tự thứ 2 trở đi của phân vùng giữ lại qua
+    // GetVolumePathNames — ESP ẩn không trả đủ ký tự nên hàng
+    // Local Disk H:–Z: không bao giờ vào kế hoạch, bấm Dọn trùng
+    // báo không có gì / gỡ không đạt.
     let mut extra_letters: Vec<char> = Vec::new();
-    for p in &keep {
-        let letters = volume_letters(disk.number, p);
-        for &l in letters.iter().skip(1) {
-            if l != windows_letter && !extra_letters.contains(&l) {
-                extra_letters.push(l);
-            }
-        }
-    }
-    // Ký tự stale: còn trong GetLogicalDrives nhưng probe gốc
-    // thất bại (phân vùng không còn) — gỡ luôn khi dọn.
-    {
-        let mask = unsafe { GetLogicalDrives() };
-        for c in 'D'..='Z' {
-            if c != windows_letter
-                && mask & (1u32 << (c as u32 - 'A' as u32)) != 0
-                && !probe_drive_root(c)
-                && !extra_letters.contains(&c)
-            {
-                extra_letters.push(c);
+    let mut extra_reasons: Vec<String> = Vec::new();
+    for s in scan_drive_letters(windows_letter) {
+        let verdict = classify_letter_removal(
+            s.letter,
+            windows_letter,
+            s.drive_type,
+            &s.fs,
+            &s.label,
+            s.probe_ok,
+            s.kind,
+        );
+        log.line(&format!(
+            "  [quét ký tự] {}: type={} fs='{}' nhãn='{}' probe={} loại={} đích='{}' -> {}",
+            s.letter,
+            s.drive_type,
+            s.fs,
+            s.label,
+            if s.probe_ok { "đạt" } else { "fail" },
+            s.kind.map(|k| k.label_vi()).unwrap_or("không khớp phân vùng"),
+            s.target,
+            verdict.unwrap_or("giữ")
+        ));
+        if let Some(reason) = verdict {
+            if !extra_letters.contains(&s.letter) {
+                extra_letters.push(s.letter);
+                extra_reasons.push(format!("{}: {}", s.letter, reason));
             }
         }
     }
@@ -1613,10 +1854,10 @@ pub fn plan_boot_dup_cleanup(
         windows_letter,
         fmt_parts(&keep),
         fmt_parts(&delete),
-        if extra_letters.is_empty() {
+        if extra_reasons.is_empty() {
             "(không có)".to_string()
         } else {
-            extra_letters.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
+            extra_reasons.join("; ")
         },
         windows_letter
     );
@@ -1628,6 +1869,7 @@ pub fn plan_boot_dup_cleanup(
         keep,
         delete,
         extra_letters,
+        extra_reasons,
         describe_vi,
     })
 }
@@ -1654,9 +1896,15 @@ pub fn cleanup_boot_dups(
             plan.disk_number, plan.disk_serial
         ));
     }
-    // Gỡ ký tự thừa trên phân vùng giữ lại trước.
+    // Gỡ ký tự thừa trước, đếm theo xác minh biến mất thật.
+    let mut removed_letters = 0usize;
+    let mut failed_letters: Vec<char> = Vec::new();
     for &l in &plan.extra_letters {
-        remove_drive_letter(log, l);
+        if remove_drive_letter(log, l) {
+            removed_letters += 1;
+        } else {
+            failed_letters.push(l);
+        }
     }
     let (_, target_before, _) = disk_and_target(windows_letter)?;
     let mut deleted_after_target = false;
@@ -1734,17 +1982,32 @@ pub fn cleanup_boot_dups(
     }
     let (disk, _t, _) = disk_and_target(windows_letter)?;
     log.line(&format!(
-        "[Dọn boot trùng] Xong: xoá {} phân vùng trùng, gỡ {} ký tự thừa. Layout đĩa {}:\n{}",
+        "[Dọn boot trùng] Xong: xoá {} phân vùng trùng, gỡ {}/{} ký tự thừa (chưa gỡ được: {}). Layout đĩa {}:\n{}",
         deleted,
+        removed_letters,
         plan.extra_letters.len(),
+        if failed_letters.is_empty() {
+            "(không có)".to_string()
+        } else {
+            failed_letters.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
+        },
         disk.number,
         disk.describe_partitions()
     ));
     Ok(format!(
-        "Đã dọn phân vùng boot trùng trên đĩa {}: xoá {} bản trùng, gỡ {} ký tự ổ thừa, giữ đúng 1 ESP/1 MSR/1 Recovery.{}",
+        "Đã dọn phân vùng boot trùng trên đĩa {}: xoá {} bản trùng, gỡ {}/{} ký tự ổ thừa{}, giữ đúng 1 ESP/1 MSR/1 Recovery.{}",
         plan.disk_number,
         deleted,
+        removed_letters,
         plan.extra_letters.len(),
+        if failed_letters.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (CHƯA gỡ được: {} — xem log từng đường gỡ)",
+                failed_letters.iter().map(|c| format!("{}:", c)).collect::<Vec<_>>().join(" ")
+            )
+        },
         extended
     ))
 }
@@ -1812,6 +2075,25 @@ mod dup_cleanup_tests {
         let del: Vec<u32> = delete.iter().map(|p| p.number).collect();
         assert_eq!(del, vec![2, 3, 6]);
         assert!(!del.contains(&1) && !del.contains(&8));
+    }
+
+    #[test]
+    fn phan_quyet_ky_tu_thua_h_z_giu_cde_bxy() {
+        // Ca 15:41: H:–Z: Local Disk không dung lượng -> gỡ;
+        // C Windows, D data, E tool, B Ramdisk, X Boot, Y DVD giữ.
+        let rm = |l, t, fs, label, probe, kind| {
+            classify_letter_removal(l, 'C', t, fs, label, probe, kind).is_some()
+        };
+        assert!(rm('H', 3, "", "", false, None));
+        assert!(rm('Z', 3, "", "", false, Some(PartKind::Efi)));
+        assert!(rm('S', 3, "FAT32", "SYSTEM", true, Some(PartKind::Efi)));
+        assert!(rm('R', 3, "NTFS", "Recovery", true, Some(PartKind::Recovery)));
+        assert!(!rm('C', 3, "NTFS", "Windows", true, Some(PartKind::Normal)));
+        assert!(!rm('D', 3, "NTFS", "data", true, Some(PartKind::Normal)));
+        assert!(!rm('E', 3, "NTFS", "New Volume", true, Some(PartKind::Normal)));
+        assert!(!rm('B', 3, "NTFS", "Ramdisk", true, None));
+        assert!(!rm('X', 3, "NTFS", "Boot", true, None));
+        assert!(!rm('Y', 5, "UDF", "PhoenixPE", true, None));
     }
 
     #[test]

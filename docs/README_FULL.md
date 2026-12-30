@@ -1,4 +1,4 @@
-# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.68)
+# UtilityRebuild — README đầy đủ cho kiểm thử (bản v0.7.69)
 
 > Tài liệu này mô tả toàn bộ dự án **UtilityRebuild** đúng như mã nguồn
 > và tài liệu nội bộ tại thời điểm **v0.7.13** (2026-11-17). Đối tượng
@@ -20,7 +20,7 @@
 
 ---
 
-## Luồng đầy đủ v0.7.68 (2026-12-30)
+## Luồng đầy đủ v0.7.69 (2026-12-30)
 
 - Giao diện module WinPE gọn một cửa sổ 984x618 vừa WinPE 1024x768
   không cuộn trang: xoá tiêu đề "Bộ công cụ Windows" ở launcher,
@@ -1721,7 +1721,7 @@ Mỗi phiên bản một dòng, theo `BUILD_NOTES.md` và các gói phát hành
 
 ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online volume, xoá readonly/hidden, format lại FAT32 quick, gán ký tự, xác minh ghi được trước chốt boot; fail thì sửa ESP thử lại một lần.
 
-## Maintenance — lỗi đã gặp .53–.68 (để bảo trì sau này)
+## Maintenance — lỗi đã gặp .53–.69 (để bảo trì sau này)
 
 | Bản | Triệu chứng | Nguyên nhân | Bản sửa | Cách kiểm chứng |
 |---|---|---|---|---|
@@ -1735,6 +1735,8 @@ ESP chưa có BCD/bootmgfw mà volume device-not-ready (os error 21): online vol
 | .64/.65 | ESP ký tự F:/J:/W:/K: device not ready os error 21 khi bcdboot/chép tay | Ký tự ESP xung đột DVD ISO/stale, volume không mount/ghi được thật dù probe gốc đạt | .65 xác minh extent+FAT32+ghi thử, bỏ bcdboot trực tiếp khi thiếu quyền; .66 online volume, xoá readonly/hidden, format lại FAT32 ESP trống trước chốt boot, fail thì sửa ESP thử lại 1 lần | Log detail partition/volume GUID/FS/mount; Cứu boot ghi BCD/bootmgfw, reboot vào Windows |
 | .63/.64 | Mở module load chậm, giao diện trắng | Đối chiếu diskpart/vol liệt kê ổ chặn UI lúc mở | .64 bỏ đối chiếu diskpart 20s + vol 5s/ổ, danh sách hiện ngay, quét nền có trạng thái, log [Thời gian mở] | Mở module hiện khung ngay, log thời gian mở đo thật |
 | .64/.65 | UI trống nhiều ở trên, log đáy phải cuộn, nhãn mục biến mất | Bố cục module WinPE không vừa 1024×768, Frame che nhãn 01/02/04 | .65 xoá tiêu đề Bộ công cụ Windows, 01+02 một hàng gọn, log cố định đáy tự cuộn dòng mới, nhãn 01–05 lên trên cùng | Mở module vừa màn hình không cuộn trang, log thấy dòng mới nhất |
+
+| .68 | Dọn boot trùng không gỡ hàng Local Disk H:–Z:; Copy serial chép serial volume C (E2F3-CCA0) nên xác nhận serial đĩa DP-... luôn sai | Kế hoạch chỉ lấy ký tự thứ 2+ của phân vùng giữ lại qua GetVolumePathNames (ESP ẩn không trả đủ); gỡ dùng DeleteVolumeMountPointA chuỗi không NUL; Copy ưu tiên pending_plan (FORMAT) hơn pending_cleanup | .69 quét mọi ký tự A–Z (GetLogicalDrives+QueryDosDevice+extent+FS+probe) phán quyết giữ C/D/E/B/X/Y gỡ hệ thống ẩn/stale; gỡ 4 đường DeleteVolumeMountPointW/mountvol/diskpart/DefineDosDevice + xác minh biến mất; ngữ cảnh Dọn trùng Copy serial ĐĨA DP-..., FORMAT giữ serial volume | Kế hoạch liệt kê H:–Z: kèm lý do; log gỡ từng ký tự OK/biến mất, This PC sạch; Copy serial đĩa → Dán → xác nhận khớp |
 
 Nguyên tắc rút ra: không chặn cứng khi còn đường chạy khác; mọi bước sau thao tác phá huỷ phải tự chữa; kiểm chứng file boot thật, không tin mã thoát; ký tự ổ phải xác minh extent + hệ file + ghi thử; timeout cứng + heartbeat UI cho mọi bước chờ.
 ## v0.7.67 — Repo tham khảo GitHub + cải thiện đã lấy

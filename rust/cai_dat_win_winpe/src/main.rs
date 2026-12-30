@@ -3641,6 +3641,14 @@ fn on_start(app: &Rc<App>) {
                 plan.confirm_display, plan.target_letter
             ));
         }
+        // Ngữ cảnh FORMAT/XOÁ ĐĨA: Copy serial chép serial của
+        // chính ngữ cảnh này (volume khi format phân vùng, đĩa
+        // khi wipe) — xoá ngữ cảnh Dọn trùng cũ để không lẫn.
+        app.btn_copy_serial.set_text(if plan.wipe.is_some() {
+            "Copy serial đĩa"
+        } else {
+            "Copy serial volume"
+        });
         set_ctrl_visible(&app.lbl_serial.handle, true);
         set_ctrl_visible(&app.btn_copy_serial.handle, true);
         set_ctrl_visible(&app.inp_serial.handle, true);
@@ -3648,6 +3656,7 @@ fn on_start(app: &Rc<App>) {
         set_ctrl_visible(&app.btn_confirm_format.handle, true);
         app.inp_serial.set_text("");
         app.inp_serial.set_focus();
+        app.model.borrow_mut().pending_cleanup = None;
         app.model.borrow_mut().pending_plan = Some(plan);
         return;
     }
@@ -4649,9 +4658,16 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                                     error_box(title, "Không đọc được serial đĩa — không chắc chắn, không dọn. Chi tiết trong UtilityRebuild.log.");
                                     return;
                                 }
-                                app.lbl_serial.set_text(&format!("DỌN BOOT TRÙNG đĩa {} — serial {}", plan.disk_number, plan.disk_serial));
-                                app.lbl_status.set_text(&format!("Kế hoạch dọn:\n{}\nNhập serial đĩa vào ô xác nhận (Copy serial → Dán) để dọn.", plan.describe_vi));
-                                app.btn_confirm_format.set_text("Xác nhận serial và dọn");
+                                // v0.7.69: Dọn trùng đòi serial ĐĨA
+                                // (DP-...), không phải serial volume
+                                // C (XXXX-XXXX). Nhãn + nút Copy ghi
+                                // rõ serial đĩa, xoá ngữ cảnh FORMAT
+                                // cũ để Copy không chép nhầm volume.
+                                app.lbl_serial.set_text(&format!("DỌN BOOT TRÙNG — nhập serial ĐĨA {}: {}", plan.disk_number, plan.disk_serial));
+                                app.lbl_status.set_text(&format!("Kế hoạch dọn:\n{}\nBấm Copy serial đĩa → Dán vào ô xác nhận (serial ĐĨA {}, không phải serial volume {}:) để dọn.", plan.describe_vi, plan.disk_serial, v.letter));
+                                app.btn_copy_serial.set_text("Copy serial đĩa");
+                                app.btn_confirm_format.set_text("Xác nhận serial đĩa và dọn");
+                                app.model.borrow_mut().pending_plan = None;
                                 set_ctrl_visible(&app.lbl_serial.handle, true);
                                 set_ctrl_visible(&app.btn_copy_serial.handle, true);
                                 set_ctrl_visible(&app.inp_serial.handle, true);
@@ -4682,12 +4698,21 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                 on_start(app);
             } else if handle == app.btn_copy_serial.handle {
                 // (v0.7.60) Copy serial đầy đủ của đích đang chờ
-                // xác nhận vào clipboard — khỏi gõ tay.
-                let serial = app.model.borrow().pending_plan.as_ref().map(|p| p.confirm_display.clone())
-                    .or_else(|| app.model.borrow().pending_cleanup.as_ref().map(|c| c.1.clone()));
+                // xác nhận vào clipboard — khỏi gõ tay. v0.7.69:
+                // ngữ cảnh Dọn boot trùng ưu tiên TUYỆT ĐỐI serial
+                // đĩa DP-...; bản cũ ưu tiên pending_plan nên chép
+                // serial volume C (E2F3-CCA0) và xác nhận luôn sai.
+                let serial = app.model.borrow().pending_cleanup.as_ref().map(|c| c.1.clone())
+                    .or_else(|| app.model.borrow().pending_plan.as_ref().map(|p| p.confirm_display.clone()));
                 match serial {
                     Some(s) if qsu_common::ui::copy_text_to_clipboard(&s) => {
-                        app.lbl_status.set_text(&format!("Đã copy serial {}. Bấm Dán (hoặc Ctrl+V) vào ô xác nhận rồi Xác nhận serial và cài.", s));
+                        let cleanup = app.model.borrow().pending_cleanup.is_some();
+                        app.lbl_status.set_text(&format!(
+                            "Đã copy {} {}. Bấm Dán (hoặc Ctrl+V) vào ô xác nhận rồi {}.",
+                            if cleanup { "serial ĐĨA" } else { "serial" },
+                            s,
+                            if cleanup { "Xác nhận serial đĩa và dọn" } else { "Xác nhận serial và cài" }
+                        ));
                     }
                     _ => app.lbl_status.set_text("Không copy được serial vào clipboard — gõ tay serial như cũ."),
                 }

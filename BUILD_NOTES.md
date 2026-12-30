@@ -2438,3 +2438,28 @@ Kiểm thử hồi quy trên Windows 11 x64 với cấu hình trống. Mở Cài
 - Kiểm chứng: cargo test --workspace --no-run + build release
   sạch. Chưa test WinPE thật — ca chốt Cứu boot EFI .68 ghi
   BCD/bootmgfw, reboot vào Windows, D nguyên vẹn.
+
+## v0.7.69 (2026-12-30) — DỌN BOOT TRÙNG GỠ KÝ TỰ THẬT + SERIAL ĐĨA
+- Anh: 'bấm dọn trùng có được đâu' — hàng Local Disk H:-Z:
+  không gỡ được. Nguyên nhân: kế hoạch chỉ lấy ký tự thứ 2+
+  của phân vùng giữ lại qua GetVolumePathNames (ESP ẩn không
+  trả đủ); gỡ dùng DeleteVolumeMountPointA chuỗi Rust không
+  NUL kết thúc nên không bao giờ đạt, vẫn báo theo kế hoạch.
+- Sửa: quét mọi ký tự A-Z (GetLogicalDrives + QueryDosDevice +
+  extent khớp loại phân vùng + FS/nhãn + probe gốc), phán quyết
+  thuần classify_letter_removal: giữ C Windows/D data/E tool/
+  B Ramdisk/X Boot/Y DVD PhoenixPE/removable/mạng/phân vùng
+  thường; gỡ ký tự trỏ ESP/MSR/Recovery/System ẩn (mọi ký tự)
+  và stale không hệ file/probe fail. Kế hoạch + log [quét ký tự]
+  từng ký tự kèm lý do.
+- Gỡ 4 đường, xác minh biến mất thật sau từng đường:
+  DeleteVolumeMountPointW, mountvol /D, diskpart remove letter,
+  DefineDosDevice exact-remove/plain. Đếm gỡ theo xác minh,
+  chưa gỡ được liệt kê rõ, không báo khống.
+- Serial: ngữ cảnh Dọn boot trùng Copy serial ĐĨA DP-... ưu
+  tiên tuyệt đối, nhãn ghi serial ĐĨA, xoá ngữ cảnh FORMAT cũ;
+  FORMAT ổ C giữ Copy serial volume. Ca 15:43 chép E2F3-CCA0.
+- Kiểm chứng: cargo test --workspace --no-run + build release
+  sạch, test phán quyết H-Z gỡ/CDEBXY giữ. Chưa test WinPE thật
+  — ca chốt Dọn boot trùng: kế hoạch H:-Z:, Copy serial đĩa ->
+  Dán -> xác nhận, This PC sạch ký tự thừa, D nguyên vẹn.
