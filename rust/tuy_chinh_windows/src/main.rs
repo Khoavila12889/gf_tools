@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 //! TuyChinhWindows — Tuỳ Chỉnh Windows.
 //!
-//! Catalogue tinh chỉnh dạng dữ liệu (src/tweaks.rs, 49 tweak) biên
+//! Catalogue tinh chỉnh dạng dữ liệu (src/tweaks.rs, 54 tweak) biên
 //! soạn theo chuẩn **Sophia Script for Windows** (farag2, MIT) và đối
 //! chiếu winutil (MIT): mỗi tweak có ÁP DỤNG + HOÀN TÁC + dò trạng thái
 //! thật. Nhóm thứ sáu liệt kê động các gói Appx tuyển chọn để gỡ an
@@ -18,6 +18,7 @@ mod appx;
 mod engine;
 mod reg;
 mod tweaks;
+mod winhance;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -41,30 +42,20 @@ const HEADER_H: i32 = 66;
 const CAT_ALL: usize = 0;
 const CAT_APPX: usize = 6;
 
-/// Bỏ dấu tiếng Việt để tìm kiếm không phân biệt dấu.
-fn unaccented(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let rep = match ch {
-            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
-            'À' | 'Á' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ầ' | 'Ấ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'A',
-            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
-            'È' | 'É' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ề' | 'Ế' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
-            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-            'Ì' | 'Í' | 'Ỉ' | 'Ĩ' | 'Ị' => 'I',
-            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
-            'Ò' | 'Ó' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ồ' | 'Ố' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ờ' | 'Ớ' | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
-            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
-            'Ù' | 'Ú' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
-            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-            'Ỳ' | 'Ý' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'Y',
-            'đ' => 'd',
-            'Đ' => 'D',
-            other => other,
-        };
-        out.push(rep);
-    }
-    out.to_lowercase()
+const LOW_END: &[&str] = &[
+    "perf_icons_only", "perf_window_animation", "perf_taskbar_animation",
+    "ui_transparency_off", "ui_launchto", "sys_restartapps_off", "perf_gamedvr_off", "prv_suggest",
+];
+const LOW_END_CATEGORY: usize = CAT_APPX + 1;
+const PROFILES: &[(&str, &[&str])] = &[
+    ("4 GB + HDD", LOW_END),
+    ("Máy mới", &["ui_ext", "ui_launchto", "ui_fullpath", "prv_suggest", "sys_restartapps_off"]),
+    ("Riêng tư", &["prv_adid", "prv_activity", "prv_tailored", "prv_suggest", "prv_ink", "prv_recent", "prv_frequent"]),
+    ("Chơi game", &["perf_gamemode", "perf_gamedvr_off", "ui_transparency_off"]),
+];
+
+fn profile(sel: usize) -> Option<&'static [&'static str]> {
+    PROFILES.get(sel.checked_sub(CAT_APPX + 1)?).map(|p| p.1)
 }
 
 /// Ngắt dòng thủ công cho nhãn mô tả (Label của NWG không tự wrap).
@@ -94,7 +85,7 @@ fn wrap_text(text: &str, width: usize, max_lines: usize) -> String {
             lines.last_mut().unwrap().push_str("…");
         }
     }
-    lines.join("\r\n")
+    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -221,7 +212,11 @@ struct App {
     _static_labels: Vec<nwg::Label>,
     notice: nwg::Notice,
     lst_cat: nwg::ListBox<String>,
-    txt_search: nwg::TextBox,
+    btn_optimize: nwg::Button,
+    btn_startup: nwg::Button,
+    btn_winhance: nwg::Button,
+    btn_csv: nwg::Button,
+    lbl_count: nwg::Label,
     list: nwg::ListView,
     lbl_desc: nwg::Label,
     txt_log: nwg::TextBox,
@@ -268,22 +263,27 @@ fn is_appx_mode(app: &Rc<App>) -> bool {
     *app.cat_sel.borrow() == CAT_APPX
 }
 
-/// Nạp lại toàn bộ trạng thái (49 probe + danh sách Appx) trên luồng nền.
+/// Chỉ khởi chạy PowerShell liệt kê Appx khi người dùng mở nhóm gỡ ứng dụng.
 fn spawn_probe_all(app: &Rc<App>) {
     let shared = app.shared.clone();
     let sender = app.notice.sender();
     let exe_dir = app.exe_dir.clone();
-    let logger = make_logger(app);
-    {
-        shared.lock().unwrap().busy = true;
-    }
-    set_status(&shared, &sender, "Đang đọc trạng thái hệ thống...");
+    let appx_logger = is_appx_mode(app).then(|| make_logger(app));
+    shared.lock().unwrap().busy = true;
+    set_status(&shared, &sender, if appx_logger.is_some() {
+        "Đang đọc danh sách ứng dụng…"
+    } else {
+        "Đang đọc trạng thái hệ thống…"
+    });
     std::thread::spawn(move || {
-        let states: Vec<TweakState> = TWEAKS.iter().map(|t| engine::probe(t, &exe_dir)).collect();
-        let appx_res = appx::list_installed(&logger);
+        let apps = appx_logger.map(|logger| appx::list_installed(&logger));
+        let states = apps.is_none().then(|| {
+            TWEAKS.iter().map(|t| engine::probe(t, &exe_dir)).collect()
+        });
         let mut s = shared.lock().unwrap();
-        s.states = Some(states);
-        s.appx = Some(appx_res);
+        s.states = states;
+        s.appx = apps;
+        s.status = None;
         s.busy = false;
         drop(s);
         sender.notice();
@@ -291,8 +291,7 @@ fn spawn_probe_all(app: &Rc<App>) {
 }
 
 /// Áp dụng/hoàn tác một loạt tweak. `with_restore` = tạo điểm khôi phục
-/// trước (lỗi tạo điểm khôi phục chỉ ghi log, vẫn tiếp tục theo lựa chọn
-/// của người dùng).
+/// trước và dừng nếu Windows không tạo được điểm khôi phục.
 fn spawn_apply(app: &Rc<App>, indices: Vec<usize>, undo: bool, with_restore: bool) {
     if indices.is_empty() {
         return;
@@ -313,7 +312,10 @@ fn spawn_apply(app: &Rc<App>, indices: Vec<usize>, undo: bool, with_restore: boo
         if with_restore {
             match engine::create_restore_point(&logger) {
                 Ok(()) => {}
-                Err(e) => logger.line(&format!("Không tạo được điểm khôi phục: {} — vẫn tiếp tục theo lựa chọn của bạn", e)),
+                Err(e) => {
+                    finish(&shared, &sender, None, Some(format!("Không tạo được điểm khôi phục ({e}). Chưa áp dụng tinh chỉnh.")));
+                    return;
+                }
             }
         }
         let mut ok_count = 0usize;
@@ -323,7 +325,10 @@ fn spawn_apply(app: &Rc<App>, indices: Vec<usize>, undo: bool, with_restore: boo
             logger.line(&format!("=== {}: {} [{}] ===", if undo { "HOÀN TÁC" } else { "ÁP DỤNG" }, t.name, t.id));
             let ops = if undo { t.undo } else { t.apply };
             let (ok, bad, _) = engine::run_ops(ops, &exe_dir, &logger);
-            if bad == 0 && ok > 0 {
+            let verified = undo || !LOW_END.contains(&t.id) ||
+                engine::probe(t, &exe_dir) == TweakState::Applied;
+            if !verified { logger.line("Không xác minh được đầy đủ thiết lập vừa ghi."); }
+            if bad == 0 && ok > 0 && verified {
                 ok_count += 1;
             } else {
                 err_count += 1;
@@ -417,7 +422,6 @@ fn ensure_restore_prompt(app: &Rc<App>) -> Option<bool> {
     if *app.restore_prompted.borrow() {
         return Some(false);
     }
-    *app.restore_prompted.borrow_mut() = true;
     let p = nwg::MessageParams {
         title: "Tạo điểm khôi phục trước?",
         content: "Đây là lần áp dụng đầu tiên trong phiên này.\n\n\
@@ -428,8 +432,10 @@ fn ensure_restore_prompt(app: &Rc<App>) -> Option<bool> {
         icons: nwg::MessageIcons::Question,
     };
     match nwg::message(&p) {
-        nwg::MessageChoice::Yes => Some(true),
-        nwg::MessageChoice::No => Some(false),
+        choice @ (nwg::MessageChoice::Yes | nwg::MessageChoice::No) => {
+            *app.restore_prompted.borrow_mut() = true;
+            Some(choice == nwg::MessageChoice::Yes)
+        }
         _ => None,
     }
 }
@@ -484,21 +490,126 @@ fn update_desc(app: &Rc<App>) {
             ),
             None => String::new(),
         },
-        None => "Chọn một mục để xem mô tả chi tiết. Tick ô vuông để chọn nhiều mục rồi bấm Áp dụng/Hoàn tác hàng loạt; nhấp đúp một tinh chỉnh để áp dụng/hoàn tác ngay.".to_string(),
+        None if *app.cat_sel.borrow() == LOW_END_CATEGORY =>
+            "Bỏ chọn mục ảnh thu nhỏ nếu cần xem trước ảnh. Giữ ghi hình Xbox nếu cần quay game.".to_string(),
+        None => "Nhấp đúp để xem chi tiết. Đánh dấu các mục muốn thay đổi rồi bấm Áp dụng mục đã chọn.".to_string(),
     };
-    app.lbl_desc.set_text(&wrap_text(&text, 118, 3));
+    app.lbl_desc.set_text(&wrap_text(&text, 100, 3));
 }
 
-/// Dựng lại ListView theo nhóm + từ khoá tìm kiếm + trạng thái đã nạp.
+fn batch_preview(indices: &[usize], undo: bool, low_end: bool) -> bool {
+    let caution = indices.iter().filter(|&&i| TWEAKS[i].risk == tweaks::Risk::Caution).count();
+    let mut msg = format!("{} {} mục, trong đó {} mục cần cân nhắc.\n\n",
+        if undo { "Hoàn tác" } else { "Áp dụng" }, indices.len(), caution);
+    for &i in indices.iter().take(12) {
+        let t = &TWEAKS[i];
+        msg.push_str(&format!("• {} ({})\n", t.name, t.risk.label()));
+    }
+    if indices.len() > 12 { msg.push_str(&format!("… và {} mục khác.\n", indices.len()-12)); }
+    if undo { msg.push_str("\nHoàn tác đưa về mặc định của công cụ, có thể khác cấu hình ban đầu.\n"); }
+    if low_end {
+        msg.push_str("\nCác mục này chỉ áp dụng cho tài khoản hiện tại. Giữ nguyên bộ nhớ ảo, SysMain, Windows Search và Defender.\nChọn Không để chỉnh lại danh sách.\n");
+    }
+    msg.push_str("\nBạn muốn tiếp tục?");
+    confirm_box("Xem lại thay đổi", &msg)
+}
+
+fn select_low_end(app: &Rc<App>) {
+    if *app.cat_sel.borrow() != LOW_END_CATEGORY {
+        app.lst_cat.set_selection(Some(LOW_END_CATEGORY));
+        *app.cat_sel.borrow_mut() = LOW_END_CATEGORY;
+        rebuild_list(app);
+    }
+}
+
+fn apply_checked(app: &Rc<App>) {
+    let low_end = *app.cat_sel.borrow() == LOW_END_CATEGORY;
+    let indices = checked_tweaks(app);
+    if indices.is_empty() {
+        let complete = low_end && app.rows.borrow().iter().all(|r|
+            matches!(r, RowRef::Tweak(i) if app.states.borrow()[*i] == TweakState::Applied));
+        info_box("Tùy chỉnh Windows", if complete {
+            "Tất cả mục của hồ sơ 4 GB + HDD đã được áp dụng."
+        } else { "Chưa chọn mục nào. Hãy đánh dấu các mục cần áp dụng." });
+    } else if batch_preview(&indices, false, low_end) {
+        if let Some(restore) = ensure_restore_prompt(app) {
+            spawn_apply(app, indices, false, restore);
+        }
+    }
+}
+
+fn open_startup_settings() {
+    let uri: Vec<u16> = "ms-settings:startupapps\0".encode_utf16().collect();
+    let rc = unsafe {
+        winapi::um::shellapi::ShellExecuteW(
+            std::ptr::null_mut(), std::ptr::null(), uri.as_ptr(),
+            std::ptr::null(), std::ptr::null(), winapi::um::winuser::SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc <= 32 {
+        info_box("Ứng dụng khởi động", "Mở Trình quản lý tác vụ bằng Ctrl + Shift + Esc, chọn Ứng dụng khởi động và xem các mục có tác động cao.");
+    }
+}
+
+fn download_winhance(app: &Rc<App>) {
+    let dir = app.exe_dir.join("Downloads");
+    let version = winhance::VERSION;
+    if !confirm_box("Winhance", &format!(
+        "Tải Winhance v{version} (65,2 MiB) từ GitHub của memstechtips vào {}?\n\nCông cụ kiểm tra SHA-256. Bạn tự mở bộ cài nếu muốn cài đặt.", dir.display())) { return; }
+    let shared = app.shared.clone();
+    let sender = app.notice.sender();
+    shared.lock().unwrap().busy = true;
+    set_status(&shared, &sender, "Đang kiểm tra bộ cài Winhance…");
+    std::thread::spawn(move || {
+        let result = winhance::download(&dir, |n| set_status(&shared, &sender, &format!("Đang tải Winhance… {n}%")));
+        let msg = match result {
+            Ok(path) => format!("Winhance v{version} đã khớp SHA-256.\n{}", path.display()),
+            Err(e) => format!("Không thể tải Winhance. {e}"),
+        };
+        push_log(&shared, &sender, &msg);
+        shared.lock().unwrap().busy = false;
+        set_status(&shared, &sender, &msg.replace('\n', " "));
+    });
+}
+
+fn csv_cell(text: &str) -> String {
+    let prefix = if text.trim_start().starts_with(['=', '+', '-', '@']) { "'" } else { "" };
+    format!("\"{}{}\"", prefix, text.replace('"', "\"\""))
+}
+
+fn export_csv(app: &Rc<App>) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let mut csv = String::from("\u{feff}ID,Tên,Trạng thái hoặc phiên bản,Mức,Đã chọn\r\n");
+    for (row, item) in app.rows.borrow().iter().enumerate() {
+        let fields = match *item {
+            RowRef::Tweak(i) => {
+                let t = &TWEAKS[i];
+                [csv_cell(t.id), csv_cell(t.name), csv_cell(app.states.borrow()[i].label()), csv_cell(t.risk.label())]
+            }
+            RowRef::Appx(i) => {
+                let items = app.appx_items.borrow();
+                let a = &items[i];
+                [csv_cell(&a.name), csv_cell(&a.display), csv_cell(&a.version), csv_cell(a.risk.label())]
+            }
+        };
+        csv.push_str(&fields.join(","));
+        csv.push_str(if lv_item_checked(&app.list, row) { ",1\r\n" } else { ",0\r\n" });
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let path = app.exe_dir.join(format!("TuyChinh-{stamp}.csv"));
+    std::fs::File::create_new(&path)?.write_all(csv.as_bytes())?;
+    Ok(path)
+}
+
 fn rebuild_list(app: &Rc<App>) {
     let appx_mode = is_appx_mode(app);
     // Đổi tiêu đề cột theo chế độ
     if *app.columns_appx.borrow() != appx_mode {
         *app.columns_appx.borrow_mut() = appx_mode;
         let cols: [(&str, i32); 4] = if appx_mode {
-            [("Ứng dụng", 300), ("Tên gói", 280), ("Phiên bản", 110), ("Mức", 110)]
+            [("Ứng dụng", 220), ("Tên gói", 254), ("Phiên bản", 132), ("Mức", 100)]
         } else {
-            [("Tên tinh chỉnh", 300), ("Trạng thái", 110), ("Mức", 110), ("Mô tả tóm tắt", 480)]
+            [("Tên tinh chỉnh", 324), ("Trạng thái", 104), ("Mức", 100), ("Mô tả tóm tắt", 178)]
         };
         for (i, (name, w)) in cols.iter().enumerate() {
             app.list.update_column(
@@ -512,7 +623,7 @@ fn rebuild_list(app: &Rc<App>) {
         }
     }
 
-    let query = unaccented(&app.txt_search.text());
+    let group = profile(*app.cat_sel.borrow());
     let cat = cat_of_index(*app.cat_sel.borrow());
     let mut rows: Vec<RowRef> = Vec::new();
     app.list.clear();
@@ -520,12 +631,6 @@ fn rebuild_list(app: &Rc<App>) {
     if appx_mode {
         let items = app.appx_items.borrow();
         for (i, p) in items.iter().enumerate() {
-            if !query.is_empty()
-                && !unaccented(&p.display).contains(&query)
-                && !unaccented(&p.name).contains(&query)
-            {
-                continue;
-            }
             let r = rows.len() as i32;
             lv_insert_row(&app.list, r, &[p.display.clone(), p.name.clone(), p.version.clone(), p.risk.label().to_string()]);
             rows.push(RowRef::Appx(i));
@@ -538,12 +643,7 @@ fn rebuild_list(app: &Rc<App>) {
                     continue;
                 }
             }
-            if !query.is_empty()
-                && !unaccented(t.name).contains(&query)
-                && !unaccented(t.desc).contains(&query)
-            {
-                continue;
-            }
+            if group.is_some_and(|ids| !ids.contains(&t.id)) { continue; }
             let state = states.get(i).copied().unwrap_or(TweakState::Unknown);
             let short_desc: String = t.desc.chars().take(90).collect();
             let r = rows.len() as i32;
@@ -556,9 +656,24 @@ fn rebuild_list(app: &Rc<App>) {
         }
     }
     *app.rows.borrow_mut() = rows;
+    let rows = app.rows.borrow();
+    let states = app.states.borrow();
+    let mut applied = 0;
+    for (r, item) in rows.iter().enumerate() {
+        if let RowRef::Tweak(i) = *item {
+            if states[i] == TweakState::Applied { applied += 1; }
+            if group.is_some() && states[i] == TweakState::NotApplied {
+                lv_set_checked(&app.list, r, true);
+            }
+        }
+    }
+    let summary = if appx_mode { format!("{} ứng dụng đã cài", rows.len()) }
+        else { format!("{applied}/{} đã áp dụng", rows.len()) };
+    app.lbl_count.set_text(&summary);
 
     // Bật/tắt các nút theo chế độ
     let busy = app.shared.lock().unwrap().busy;
+    app.lst_cat.set_enabled(!busy);
     app.btn_apply_one.set_visible(!appx_mode);
     app.btn_undo_one.set_visible(!appx_mode);
     app.btn_apply_checked.set_visible(!appx_mode);
@@ -572,6 +687,10 @@ fn rebuild_list(app: &Rc<App>) {
         &app.btn_remove_appx,
         &app.btn_check_all,
         &app.btn_uncheck_all,
+        &app.btn_csv,
+        &app.btn_optimize,
+        &app.btn_startup,
+        &app.btn_winhance,
         &app.btn_refresh,
         &app.btn_restore,
     ] {
@@ -588,8 +707,8 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
 
     let mut window = Default::default();
     nwg::Window::builder()
-        .size((1080, 784))
-        .position((120, 80))
+        .size((984, 666))
+        .position((10, 4))
         .title("Tuỳ Chỉnh Windows")
         .flags(qsu_common::ui::module_flags())
         .build(&mut window)
@@ -610,16 +729,19 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         lbl
     };
 
-    let (_t, _s) = qsu_common::ui::add_header(&window, "Tuỳ Chỉnh Windows", "Catalogue tinh chỉnh theo chuẩn Sophia Script — mọi tinh chỉnh đều hoàn tác được về mặc định Windows");
+    let (_t, _s) = qsu_common::ui::add_header(&window, "Tuỳ Chỉnh Windows", "Chọn hồ sơ để đánh dấu các mục chưa áp dụng. Kiểm tra danh sách trước khi thay đổi Windows.");
 
     // --- Cột trái: nhóm ---
-    let _lc = add_label("Nhóm:", f_normal, (14, HEADER_H + 10), (200, 22));
+    let _lc = add_label("Nhóm và hồ sơ", qsu_common::ui::font_section(), (16, HEADER_H + 6), (208, 24));
     let mut cat_items: Vec<String> = vec![format!("Tất cả tinh chỉnh ({})", TWEAKS.len())];
     for c in Category::tweak_categories() {
         let n = TWEAKS.iter().filter(|t| t.category == c).count();
         cat_items.push(format!("{} ({})", c.label(), n));
     }
     cat_items.push(Category::Appx.label().to_string());
+    for (name, ids) in PROFILES {
+        cat_items.push(format!("Hồ sơ · {} ({})", name, ids.len()));
+    }
     let mut lst_cat = Default::default();
     nwg::ListBox::builder()
         .parent(&window)
@@ -627,21 +749,12 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         .collection(cat_items)
         .build(&mut lst_cat)
         .expect("listbox");
-    lst_cat.set_position(14, HEADER_H + 36);
-    lst_cat.set_size(212, 380);
+    lst_cat.set_position(16, HEADER_H + 42);
+    lst_cat.set_size(208, 182);
     lst_cat.set_selection(Some(0));
 
-    // --- Hàng trên phải: tìm kiếm + nút tiện ích ---
-    let _ls = add_label("Tìm kiếm:", f_normal, (238, HEADER_H + 10), (90, 22));
-    let mut txt_search = Default::default();
-    nwg::TextBox::builder()
-        .parent(&window)
-        .font(Some(f_normal))
-        .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
-        .build(&mut txt_search)
-        .expect("search");
-    txt_search.set_position(238, HEADER_H + 34);
-    txt_search.set_size(330, 26);
+    let lbl_count = add_label("Đang đọc…", qsu_common::ui::font_section(), (240, 72), (182, 24));
+    let _hint = add_label("Winhance tải từ GitHub, kiểm tra\nSHA-256 và không tự chạy.", f_small, (16, 402), (212, 32));
 
     let mk_btn = |text: &str, pos: (i32, i32), size: (u32, u32)| -> nwg::Button {
         let mut b = Default::default();
@@ -650,15 +763,18 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
         b.set_size(size.0, size.1);
         b
     };
-    let btn_restore = mk_btn("Tạo điểm khôi phục", (580, HEADER_H + 32), (168, 32));
-    let btn_refresh = mk_btn("Làm mới trạng thái", (756, HEADER_H + 32), (150, 32));
-    let btn_about = mk_btn("Giới thiệu", (914, HEADER_H + 32), (110, 32));
+    let btn_restore = mk_btn("Tạo điểm khôi phục", (424, 66), (166, 32));
+    let btn_refresh = mk_btn("Làm mới", (598, 66), (108, 32));
+    let btn_about = mk_btn("Giới thiệu", (858, 66), (110, 32));
+    let btn_csv = mk_btn("Xuất CSV", (714, 66), (136, 32));
+    let btn_optimize = mk_btn("Tối ưu máy yếu 4 GB + HDD", (16, 294), (208, 34));
+    let btn_startup = mk_btn("Xem ứng dụng khởi động", (16, 332), (208, 32));
+    let btn_winhance = mk_btn(&format!("Tải Winhance v{}", winhance::VERSION), (16, 368), (208, 32));
 
-    // --- Danh sách chính ---
-    let list_x = 238;
-    let list_y = HEADER_H + 68;
-    let list_w = (client_w - list_x - 14) as u32;
-    let list_h = 318u32;
+    let list_x = 240;
+    let list_y = HEADER_H + 42;
+    let list_w = (client_w - list_x - 16) as u32;
+    let list_h = 268u32;
     let mut list = Default::default();
     nwg::ListView::builder()
         .parent(&window)
@@ -670,7 +786,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     list.set_headers_enabled(true);
     list.set_position(list_x, list_y);
     list.set_size(list_w, list_h);
-    for (i, (name, w)) in [("Tên tinh chỉnh", 300), ("Trạng thái", 110), ("Mức", 110), ("Mô tả tóm tắt", 480)].iter().enumerate() {
+    for (i, (name, w)) in [("Tên tinh chỉnh", 324), ("Trạng thái", 104), ("Mức", 100), ("Mô tả tóm tắt", 178)].iter().enumerate() {
         list.insert_column(nwg::InsertListViewColumn {
             index: Some(i as i32),
             text: Some(name.to_string()),
@@ -691,15 +807,15 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
 
     // --- Hàng nút thao tác ---
     let btn_y = desc_y + 54;
-    let btn_apply_one = mk_btn("Áp dụng mục chọn", (list_x, btn_y), (150, 32));
-    let btn_undo_one = mk_btn("Hoàn tác mục chọn", (list_x + 158, btn_y), (150, 32));
-    let btn_apply_checked = mk_btn("Áp dụng mục đã tick", (list_x + 316, btn_y), (168, 32));
+    let btn_apply_one = mk_btn("Áp dụng dòng", (16, btn_y), (128, 34));
+    let btn_undo_one = mk_btn("Hoàn tác dòng", (152, btn_y), (128, 34));
+    let btn_apply_checked = mk_btn("Áp dụng mục đã chọn", (288, btn_y), (196, 34));
     qsu_common::ui::make_primary(&btn_apply_checked);
-    let btn_undo_checked = mk_btn("Hoàn tác mục đã tick", (list_x + 492, btn_y), (168, 32));
-    let btn_remove_appx = mk_btn("Gỡ các gói đã tick", (list_x, btn_y), (200, 32));
+    let btn_undo_checked = mk_btn("Hoàn tác mục đã chọn", (492, btn_y), (196, 34));
+    let btn_remove_appx = mk_btn("Gỡ ứng dụng đã chọn", (16, btn_y), (216, 34));
     btn_remove_appx.set_visible(false);
-    let btn_check_all = mk_btn("Tick tất cả", (client_w - 196, btn_y), (86, 32));
-    let btn_uncheck_all = mk_btn("Bỏ tick", (client_w - 102, btn_y), (86, 32));
+    let btn_check_all = mk_btn("Chọn tất cả", (716, btn_y), (124, 34));
+    let btn_uncheck_all = mk_btn("Bỏ chọn", (848, btn_y), (120, 34));
 
     // --- Nhật ký ---
     let log_y = btn_y + 46;
@@ -731,10 +847,10 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
     nwg::Notice::builder().parent(&window).build(&mut notice).expect("notice");
 
     let app = Rc::new(App {
-        _static_labels: vec![_lc, _ls, _l2, _t, _s],
+        _static_labels: vec![_lc, _l2, _t, _s, _hint],
         notice,
         lst_cat,
-        txt_search,
+        lbl_count, btn_csv, btn_optimize, btn_startup, btn_winhance,
         list,
         lbl_desc,
         txt_log,
@@ -771,14 +887,14 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
             nwg::Event::OnListBoxSelect => {
                 if handle == handler.lst_cat.handle {
                     if let Some(sel) = handler.lst_cat.selection() {
+                        if handler.shared.lock().unwrap().busy {
+                            handler.lst_cat.set_selection(Some(*handler.cat_sel.borrow()));
+                            return;
+                        }
                         *handler.cat_sel.borrow_mut() = sel;
+                        if sel == CAT_APPX { spawn_probe_all(&handler); }
                         rebuild_list(&handler);
                     }
-                }
-            }
-            nwg::Event::OnTextInput => {
-                if handle == handler.txt_search.handle {
-                    rebuild_list(&handler);
                 }
             }
             nwg::Event::OnListViewClick | nwg::Event::OnListViewItemChanged => {
@@ -787,21 +903,9 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
                 }
             }
             nwg::Event::OnListViewDoubleClick => {
-                if handle == handler.list.handle && !is_appx_mode(&handler) {
-                    if handler.shared.lock().unwrap().busy {
-                        return;
-                    }
+                if handle == handler.list.handle {
                     if let Some(i) = selected_tweak(&handler) {
-                        let state = handler.states.borrow().get(i).copied().unwrap_or(TweakState::Unknown);
-                        let undo = state == TweakState::Applied;
-                        if !undo {
-                            match ensure_restore_prompt(&handler) {
-                                Some(with_restore) => spawn_apply(&handler, vec![i], false, with_restore),
-                                None => {}
-                            }
-                        } else {
-                            spawn_apply(&handler, vec![i], true, false);
-                        }
+                        info_box(TWEAKS[i].name, TWEAKS[i].desc);
                     }
                 }
             }
@@ -809,7 +913,7 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
                 if handle == handler.btn_about.handle {
                     info_box(
                         "Tuỳ Chỉnh Windows — Giới thiệu",
-                        "Công cụ tinh chỉnh Windows thuộc bộ Utility Rebuild.\n\n\
+                        "Công cụ tinh chỉnh Windows thuộc bộ Utility Rebuild. Winhance được tải riêng từ github.com/memstechtips/Winhance.\n\n\
                         Danh mục tinh chỉnh được biên soạn theo catalogue của Sophia Script for Windows \
                         (tác giả farag2 — giấy phép MIT, https://github.com/farag2/Sophia-Script-for-Windows) \
                         và đối chiếu với winutil (ChrisTitusTech, MIT). Mô tả tiếng Việt do dự án tự viết; \
@@ -822,7 +926,19 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
                 if handler.shared.lock().unwrap().busy {
                     return;
                 }
-                if handle == handler.btn_refresh.handle {
+                if handle == handler.btn_optimize.handle {
+                    select_low_end(&handler);
+                    apply_checked(&handler);
+                } else if handle == handler.btn_startup.handle {
+                    open_startup_settings();
+                } else if handle == handler.btn_winhance.handle {
+                    download_winhance(&handler);
+                } else if handle == handler.btn_csv.handle {
+                    match export_csv(&handler) {
+                        Ok(p) => info_box("Xuất CSV", &format!("Đã lưu danh sách đang hiển thị vào\n{}", p.display())),
+                        Err(e) => error_box("Xuất CSV", &e.to_string()),
+                    }
+                } else if handle == handler.btn_refresh.handle {
                     spawn_probe_all(&handler);
                 } else if handle == handler.btn_restore.handle {
                     if confirm_box(
@@ -855,20 +971,12 @@ fn build_ui(exe_dir: PathBuf) -> (nwg::Window, Rc<App>) {
                         info_box("Tuỳ Chỉnh Windows", "Hãy chọn một tinh chỉnh trong danh sách trước.");
                     }
                 } else if handle == handler.btn_apply_checked.handle {
-                    let idx = checked_tweaks(&handler);
-                    if idx.is_empty() {
-                        info_box("Tuỳ Chỉnh Windows", "Chưa tick tinh chỉnh nào.");
-                    } else {
-                        match ensure_restore_prompt(&handler) {
-                            Some(with_restore) => spawn_apply(&handler, idx, false, with_restore),
-                            None => {}
-                        }
-                    }
+                    apply_checked(&handler);
                 } else if handle == handler.btn_undo_checked.handle {
                     let idx = checked_tweaks(&handler);
                     if idx.is_empty() {
                         info_box("Tuỳ Chỉnh Windows", "Chưa tick tinh chỉnh nào.");
-                    } else {
+                    } else if batch_preview(&idx, true, false) {
                         spawn_apply(&handler, idx, true, false);
                     }
                 } else if handle == handler.btn_remove_appx.handle {
@@ -946,10 +1054,12 @@ fn refresh(app: &Rc<App>) {
     if let Some(msg) = err {
         app.lbl_status.set_text("Có lỗi xảy ra.");
         rebuild_list(app);
+        *app.restore_prompted.borrow_mut() = false;
         error_box("Tuỳ Chỉnh Windows", &msg);
     }
     // Đồng bộ trạng thái bật/tắt nút theo busy
     let busy = app.shared.lock().unwrap().busy;
+    app.lst_cat.set_enabled(!busy);
     for b in [
         &app.btn_apply_one,
         &app.btn_undo_one,
@@ -958,6 +1068,10 @@ fn refresh(app: &Rc<App>) {
         &app.btn_remove_appx,
         &app.btn_check_all,
         &app.btn_uncheck_all,
+        &app.btn_csv,
+        &app.btn_optimize,
+        &app.btn_startup,
+        &app.btn_winhance,
         &app.btn_refresh,
         &app.btn_restore,
     ] {
@@ -989,4 +1103,37 @@ fn main() {
         move || guard.shared.try_lock().map_or(true, |state| state.busy),
         None,
     );
+}
+
+#[test]
+fn profiles_reference_unique_reversible_settings() {
+    assert_eq!(profile(CAT_APPX), None);
+    for (n, (_, ids)) in PROFILES.iter().enumerate() {
+        assert_eq!(profile(CAT_APPX+1+n), Some(*ids));
+        for (i,id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id));
+            let t = TWEAKS.iter().find(|t| t.id == *id).unwrap();
+            assert!(t.risk == tweaks::Risk::Safe && !t.apply.is_empty() && !t.undo.is_empty());
+        }
+    }
+}
+
+#[test]
+fn csv_quotes_and_neutralizes_formula_cells() {
+    assert_eq!(csv_cell("a,\"b\""), "\"a,\"\"b\"\"\"");
+    assert_eq!(csv_cell(" =1+1"), "\"' =1+1\"");
+}
+
+#[test]
+fn low_end_only_changes_user_preferences() {
+    use tweaks::Op;
+    use reg::Root::Hkcu;
+    assert_eq!(profile(LOW_END_CATEGORY), Some(LOW_END));
+    assert_eq!(LOW_END.len(), 8);
+    for t in TWEAKS.iter().filter(|t| LOW_END.contains(&t.id)) {
+        for op in t.apply.iter().chain(t.undo) {
+            assert!(matches!(op, Op::Dword { root: Hkcu, .. } | Op::Sz { root: Hkcu, .. }
+                | Op::DelValue { root: Hkcu, .. }), "{}", t.id);
+        }
+    }
 }

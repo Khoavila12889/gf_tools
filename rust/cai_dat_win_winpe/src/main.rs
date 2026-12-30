@@ -1369,7 +1369,7 @@ fn xml_escape(s: &str) -> String {
 // (pha specialize vắng hẳn): vẫn tự qua các màn hình thiết
 // lập, tự tạo LocalAccount và AutoLogon như hồ sơ standard —
 // tiêu chí của tool là cài TỰ ĐỘNG — trong khi mọi phần còn
-// lại giữ công thức WinNTSetup (không FirstLogonCommands,
+// lại giữ công thức WinNTSetup (có FirstLogonCommands cài ứng dụng,
 // không SetupComplete, không agent hậu cài; driver/WinRE do
 // engine/module bỏ qua ở tầng của chúng). Đánh đổi: không
 // đặt được tên máy và múi giờ (chỉ nằm ở pha specialize —
@@ -1383,7 +1383,7 @@ fn xml_escape(s: &str) -> String {
 // minh oan SetupComplete (0xEF là do entry boot của bcdboot,
 // xem mục 17) — nên ca cài CORE từ v0.7.26 vào thẳng desktop,
 // không còn dừng ở màn hình đổi mật khẩu.
-fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_password: &str, core_profile: bool) -> String {
+fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_password: &str, core_profile: bool, desktop: &DesktopOptions) -> String {
     let comp = xml_escape(computer_name);
     let user = xml_escape(admin_user);
     let pass = xml_escape(admin_password);
@@ -1436,13 +1436,13 @@ fn build_unattend(st: &Settings, computer_name: &str, admin_user: &str, admin_pa
     let fl_block = if core_profile {
         format!(
             "      <FirstLogonCommands>\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>1</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
-            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            post = xml_escape(&desktop.command()),
         )
     } else {
         format!(
             "      <FirstLogonCommands>\n{flc}\n        <SynchronousCommand wcm:action=\"add\">\n          <Order>3</Order>\n          <CommandLine>{post}</CommandLine>\n          <Description>Tự cài các ứng dụng cơ bản sau khi vào Windows mới</Description>\n          <RequiresUserInput>false</RequiresUserInput>\n        </SynchronousCommand>\n      </FirstLogonCommands>\n",
             flc = fl_commands,
-            post = xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND),
+            post = xml_escape(&desktop.command()),
         )
     };
     // Pha specialize của hồ sơ standard. Hồ sơ CORE: vắng hẳn —
@@ -1851,7 +1851,74 @@ struct WipeTarget {
     disk_parts: String,
 }
 
+const TS_SETUP: &str = "tailscale-setup-1.104.7.exe";
+const TS_HASH: &str = "F56D1BC9B154717DDA97DBC5CEC5722F42212383D096BCA4F3F69DC225DA2AA2";
+
+fn checked_setup(dir: &Path) -> Result<PathBuf, String> {
+    let file = dir.join("custom").join(TS_SETUP);
+    if !file.is_file() || !qsu_common::sha256::hash_file(&file, None)
+        .is_ok_and(|hash| hash.eq_ignore_ascii_case(TS_HASH)) {
+        return Err(format!("Thiếu hoặc sai bộ cài custom\\{}. Giải nén lại gói WinPE hoặc bỏ chọn Tailscale.", TS_SETUP));
+    }
+    Ok(file)
+}
+
+#[derive(Default)]
+struct DesktopOptions {
+    notify_updates: bool,
+    tailscale: bool,
+    profiles: Vec<PathBuf>,
+}
+
+impl DesktopOptions {
+    fn command(&self) -> String {
+        let mut cmd = qsu_common::post_install::FIRST_LOGON_COMMAND.to_owned();
+        if self.notify_updates { cmd.push_str(" -NotifyUpdates"); }
+        if self.tailscale { cmd.push_str(" -InstallTailscale"); }
+        if !self.profiles.is_empty() { cmd.push_str(" -PeWifi"); }
+        cmd
+    }
+
+    fn prepare(dir: &Path, auto: bool, notify_updates: bool, tailscale: bool, wifi: bool) -> Result<Self, String> {
+        if !auto && (tailscale || wifi || notify_updates) {
+            return Err("Bật tự thiết lập Windows để chạy các tùy chọn sau đăng nhập, hoặc bỏ chọn cả ba tùy chọn.".into());
+        }
+        if tailscale { checked_setup(dir)?; }
+        let mut profiles = Vec::new();
+        if wifi {
+            let folder = dir.join(qsu_common::wifi::WIFI_PROFILES_FOLDER);
+            let err = "Cần tệp XML trong WifiProfiles cạnh CaiDatWinWinPE.exe. Xuất hồ sơ từ Windows cũ trước khi xóa ổ.";
+            for entry in std::fs::read_dir(folder).map_err(|_| err)? {
+                let entry = entry.map_err(|_| err)?;
+                let path = entry.path();
+                if entry.file_type().map_err(|_| err)?.is_file() &&
+                    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) {
+                    profiles.push(path);
+                }
+            }
+            if profiles.is_empty() { return Err(err.into()); }
+        }
+        Ok(Self { notify_updates, tailscale, profiles })
+    }
+
+    fn stage_wifi(&self, root: &Path) -> std::io::Result<()> {
+        if self.profiles.is_empty() { return Ok(()); }
+        let folder = root.join("ProgramData").join("QSU").join("PeWifi");
+        std::fs::create_dir(&folder)?;
+        let acl = qsu_common::cmd::run_capture("icacls.exe", &[&folder.to_string_lossy(),
+            "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])?;
+        if acl.code != Some(0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Không bảo vệ được thư mục Wi-Fi"));
+        }
+        for (i, file) in self.profiles.iter().enumerate() {
+            std::fs::copy(file, folder.join(format!("profile-{}.xml", i)))?;
+        }
+        Ok(())
+    }
+}
+
 struct InstallPlan {
+    desktop: DesktopOptions,
     image_path: PathBuf,
     swm_pattern: Option<String>,
     index: u32,
@@ -2177,7 +2244,7 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
                     std::fs::write(panther.join("unattend.xml"), xml)
                 });
                 match write_res {
-                    Ok(_) => log.line("[Cơ chế] Hồ sơ CORE (v0.7.23): đã ghi autounattend (chỉ pha oobeSystem) vào Windows\\Panther — không agent hậu cài, không FirstLogonCommands."),
+                    Ok(_) => log.line("[Cơ chế] Hồ sơ CORE (v0.7.23): đã ghi autounattend (chỉ pha oobeSystem) vào Windows\\Panther — có lệnh cài ứng dụng ở lần đăng nhập đầu."),
                     Err(e) => {
                         done(&shared, &sender, fail("Ghi autounattend.xml", e.to_string()));
                         return;
@@ -2266,6 +2333,12 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
                     warnings.push(w);
                 }
             }
+        }
+
+        if let Err(e) = plan.desktop.stage_wifi(Path::new(&target_root)) {
+            let warning = format!("Không chuẩn bị đủ hồ sơ Wi-Fi ({}). Giữ lại bản sao trên USB.", e);
+            log.line(&warning);
+            warnings.push(warning);
         }
 
         // --- Bước 5b: WinRE vào phân vùng Recovery mới (chỉ wipeDisk) ---
@@ -2406,6 +2479,9 @@ struct App {
     chk_override: nwg::CheckBox,
     btn_refresh_vols: nwg::Button,
     lbl_target_info: nwg::Label,
+    chk_ts: nwg::CheckBox,
+    chk_wifi: nwg::CheckBox,
+    chk_updates: nwg::CheckBox,
     chk_format: nwg::CheckBox,
     inp_driver: nwg::TextInput,
     btn_browse_driver: nwg::Button,
@@ -2488,25 +2564,23 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     let f_button = qsu_common::ui::font_button();
     let f_mono = qsu_common::ui::font_mono();
 
-    // (v0.7.50) Chiều cao cộng thêm theo màn hình thật: bố cục
-    // gốc tính cho màn hình 1024×768 của WinPE (cửa sổ 1000×760);
-    // màn hình cao hơn thì phần dư (tối đa 120px) dồn hết vào
-    // khung danh sách Ổ ĐĨA ĐÍCH — trước đây danh sách chỉ cao
-    // 56px, thấy được ~1 dòng phân vùng (phản ánh thực địa
-    // 08/12/2026: "phần chọn disk đích box nhỏ"). Mọi control
-    // từ nhóm 4 trở xuống dịch xuống đúng dy; nhóm 1–3 giữ
-    // nguyên toạ độ gốc, nên ở màn hình 768 bố cục y hệt bản
-    // .28–.49 đã kiểm chứng.
-    let dy: i32 = {
-        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        if in_winpe { (sh - 768).clamp(0, 120) } else { 0 }
-    };
+    // Dành chỗ cho viền cửa sổ và thanh điều hướng khi chạy trong launcher.
+    let dy = if in_winpe {
+        use winapi::um::winuser::{SystemParametersInfoW, SPI_GETWORKAREA};
+        let mut work: RECT = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0)
+        };
+        let height = if ok != 0 { work.bottom - work.top } else { unsafe { GetSystemMetrics(SM_CYSCREEN) } };
+        let chrome = if std::env::var_os(qsu_common::ui::HOSTED).is_some() { 104 } else { 48 };
+        (height - chrome - 666).clamp(0, 160)
+    } else { 0 };
 
     let mut window = Default::default();
     nwg::Window::builder()
-        .size((1000, 760 + dy))
+        .size((984, 666 + dy))
         .position((10, 4))
-        .title("Cài Đặt Win = WinPE — Utility Rebuild")
+        .title("Cài Windows từ WinPE — Utility Rebuild")
         .flags(qsu_common::ui::module_flags())
         .build(&mut window)
         .expect("window");
@@ -2552,66 +2626,49 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     macro_rules! add_group {
         ($title:expr, $pos:expr, $size:expr) => {{
             let mut fr = Default::default();
-            nwg::Frame::builder().parent(&window).build(&mut fr).expect("frame");
+            nwg::Frame::builder().flags(nwg::FrameFlags::VISIBLE).parent(&window).build(&mut fr).expect("frame");
             fr.set_position($pos.0, $pos.1);
             fr.set_size($size.0, $size.1);
             let mut lbl = Default::default();
-            nwg::Label::builder().text($title).font(Some(f_section)).parent(&window).build(&mut lbl).expect("group title");
-            lbl.set_position($pos.0 + 12, $pos.1 - 9);
-            lbl.set_size(430, 22);
+            nwg::Label::builder().text($title).background_color(Some([219, 234, 249])).font(Some(f_section)).parent(&window).build(&mut lbl).expect("group title");
+            lbl.set_position($pos.0, $pos.1);
+            lbl.set_size($size.0, 22);
             (fr, lbl)
         }};
     }
 
     // --- Header ---
-    let subtitle = if in_winpe {
-        "Trình cài Windows tương tác trong WinPE: chọn nguồn, chọn phân vùng đích, cài ngay tại máy"
-    } else {
-        "Module này chỉ cài đặt khi chạy trong WinPE — ở Windows thường, dùng mục Chuẩn bị bên dưới"
-    };
-    let (_t1, _t2) = qsu_common::ui::add_header(&window, "Cài Đặt Win = WinPE", subtitle);
     let uefi = sys::firmware_is_uefi();
-    let mode_text = if in_winpe {
-        format!(
-            "Môi trường: WinPE — chế độ CÀI ĐẶT (firmware: {})",
-            if uefi { "UEFI" } else { "Legacy BIOS" }
-        )
+    let (title, subtitle, mode) = if in_winpe {
+        let mode = if uefi { "WinPE   /   UEFI" } else { "WinPE   /   Legacy BIOS" };
+        ("Cài Windows từ WinPE", "Tùy chọn sau đăng nhập áp dụng cho Standard và Tiny11 Core. Wi-Fi cần hồ sơ XML đã sao lưu.", mode)
     } else {
-        "Môi trường: Windows thường — chế độ CHUẨN BỊ".to_string()
+        ("Chuẩn bị công cụ WinPE", "Chép công cụ vào USB hoặc ổ dữ liệu. Khởi động vào WinPE để cài Windows.", "Windows   /   Chuẩn bị")
     };
-    let _mode = add_label!(&mode_text, f_normal, (16, 63), (952, 18));
+    let _t1 = add_label!(title, qsu_common::ui::font_title(), (16, 4), (720, 30));
+    let _t2 = add_label!(subtitle, f_normal, (16, 34), (952, 22));
+    let _mode = add_label!(mode, f_section, (770, 10), (198, 22));
 
-    // ================= Cụm CÀI ĐẶT (WinPE) =================
-    // Bố cục v0.7.28: năm khung nhóm có tiêu đề, cửa sổ 1000×760
-    // vừa màn hình 1024×768 của WinPE (bản cũ 1060×940 tràn mép
-    // phải + mép dưới). Lề 16, nội dung nhóm lề 28, lưới 8px —
-    // đúng token docs/chuan_giao_dien.md. Control ID/logic giữ
-    // nguyên, chỉ vị trí/kích thước/nhóm thay đổi.
-    // (v0.7.50) Danh sách đích cao thêm 12px tĩnh (nhóm 2 thu
-    // 6px, nhóm 3 bắt đầu sớm 6px) cộng toàn bộ dy theo chiều
-    // cao màn hình — xem khai báo dy ở đầu hàm. Ở màn hình 768
-    // (dy=0) danh sách cao 68px (~2 dòng); màn hình 864 cao
-    // 164px (~6 dòng).
-    let (grp_source, lbl_g1) = add_group!("1 — Nguồn cài đặt", (16, 84), (952, 46));
-    let inp_source = add_input!((28, 98), (592, 28));
-    let btn_browse_source = add_button!("Chọn file...", (628, 96), (150, 32));
-    let btn_load_source = add_button!("Nạp nguồn", (786, 96), (170, 32));
+    let (grp_source, lbl_g1) = add_group!("  01    Nguồn cài đặt", (16, 60), (510, 94));
+    let inp_source = add_input!((16, 88), (260, 28));
+    let btn_browse_source = add_button!("Chọn file...", (284, 86), (112, 32));
+    let btn_load_source = add_button!("Nạp nguồn", (404, 86), (122, 32));
 
-    let (grp_edition, lbl_g2) = add_group!("2 — Phiên bản", (16, 136), (952, 76));
+    let (grp_edition, lbl_g2) = add_group!("  02    Phiên bản Windows", (538, 60), (430, 94));
     let lbl_source_info = add_label!(
-        "Chọn file .iso hoặc file sources\\install.wim / .esd / .swm trên bất kỳ ổ nào, rồi bấm Nạp nguồn.",
-        f_small, (28, 152), (928, 18)
+        "Chọn tệp ISO, WIM, ESD hoặc SWM rồi bấm Nạp nguồn.",
+        f_small, (16, 122), (510, 32)
     );
     let mut lst_editions = Default::default();
     nwg::ListBox::builder().font(Some(f_normal)).parent(&window).build(&mut lst_editions).expect("listbox");
-    lst_editions.set_position(28, 170);
-    lst_editions.set_size(596, 30);
+    lst_editions.set_position(538, 86);
+    lst_editions.set_size(430, 46);
     let lbl_edition_info = add_label!(
-        "Danh sách phiên bản trong image sẽ hiện ở đây sau khi nạp nguồn.",
-        f_small, (636, 170), (320, 30)
+        "Nạp nguồn để xem các phiên bản Windows.",
+        f_small, (538, 132), (430, 22)
     );
 
-    let (grp_target, lbl_g3) = add_group!("3 — Ổ đĩa đích", (16, 218), (952, (154 + dy) as u32));
+    let (grp_target, lbl_g3) = add_group!("  03    Ổ đĩa đích", (16, 158), (952, (154 + dy) as u32));
     let mut lst_targets = Default::default();
     nwg::ListView::builder()
         .parent(&window)
@@ -2625,8 +2682,8 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // dùng font GUI mặc định của hệ thống, vốn đã hiển thị
     // tiếng Việt đúng ở thực địa; giữ nguyên như bản .47–.50.
     lst_targets.set_headers_enabled(true);
-    lst_targets.set_position(28, 236);
-    lst_targets.set_size(928, (68 + dy) as u32);
+    lst_targets.set_position(16, 184);
+    lst_targets.set_size(952, (82 + dy) as u32);
     for (i, (name, w)) in [
         ("Ổ", 44),
         ("Nhãn", 110),
@@ -2654,45 +2711,45 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         .parent(&window)
         .build(&mut chk_override)
         .expect("checkbox");
-    chk_override.set_position(28, 310 + dy);
-    chk_override.set_size(928, 20);
+    chk_override.set_position(16, 268 + dy);
+    chk_override.set_size(780, 20);
     let lbl_target_info = add_label!(
-        "Chưa chọn đích cài. Chọn một phân vùng, hoặc một dòng TOÀN BỘ Ổ ĐĨA để xoá sạch & chia lại từ đầu. Ổ RAM của WinPE (X:) không được liệt kê làm đích.",
-        f_small, (28, 336 + dy), (740, 22)
+        "Chọn phân vùng đích. Chọn TOÀN BỘ Ổ ĐĨA sẽ xóa tất cả phân vùng trên ổ đó.",
+        f_small, (16, 291 + dy), (780, 22)
     );
-    let btn_refresh_vols = add_button!("Quét lại ổ đĩa", (776, 332 + dy), (180, 32));
+    let btn_refresh_vols = add_button!("Quét lại ổ đĩa", (806, 272 + dy), (162, 32));
 
-    let (grp_setup, lbl_g4) = add_group!("4 — Thông tin thiết lập", (16, 378 + dy), (952, 228));
+    let (grp_setup, lbl_g4) = add_group!("  04    Thiết lập Windows", (16, 316 + dy), (952, 232));
     let mut chk_format = Default::default();
     nwg::CheckBox::builder()
-        .text("Format phân vùng đích trước khi cài (NTFS, nhanh) — xoá sạch dữ liệu trên ổ đích")
+        .text("Định dạng nhanh NTFS trước khi cài. Xóa toàn bộ dữ liệu trên phân vùng đích.")
         .font(Some(f_normal))
         .parent(&window)
         .build(&mut chk_format)
         .expect("checkbox");
-    chk_format.set_position(28, 396 + dy);
-    chk_format.set_size(928, 20);
+    chk_format.set_position(16, 342 + dy);
+    chk_format.set_size(618, 20);
     let custom_dir = exe_dir.join("custom");
     let custom_text = if custom_dir.is_dir() {
-        "Thư mục custom: CÓ — sẽ copy vào ProgramData\\QSU\\custom của Windows mới"
+        "Sẽ chép thư mục custom vào Windows mới."
     } else {
         "Thư mục custom: không có (bỏ qua)"
     };
     // Trạng thái thư mục custom nằm ở hàng tiêu đề của nhóm (v0.7.28)
-    let lbl_custom = add_label!(custom_text, f_small, (468, 371 + dy), (488, 18));
-    let lbl_driver_cap = add_label!("Thư mục driver (tuỳ chọn):", f_normal, (28, 424 + dy), (170, 20));
-    let inp_driver = add_input!((206, 422 + dy), (556, 28));
-    let btn_browse_driver = add_button!("Duyệt...", (770, 420 + dy), (186, 32));
+    let lbl_custom = add_label!(custom_text, f_small, (640, 344 + dy), (328, 18));
+    let lbl_driver_cap = add_label!("Thư mục driver (tuỳ chọn):", f_normal, (16, 372 + dy), (190, 20));
+    let inp_driver = add_input!((214, 368 + dy), (590, 28));
+    let btn_browse_driver = add_button!("Duyệt...", (812, 366 + dy), (156, 32));
     let mut chk_unattend = Default::default();
     nwg::CheckBox::builder()
-        .text("Tự thiết lập Windows: tài khoản admin, AutoLogon; tự cài UltraViewer, Chrome, 7-Zip (cần mạng)")
+        .text("Tự thiết lập Windows, đăng nhập và cài 6 ứng dụng (gồm UltraViewer)")
         .font(Some(f_normal))
         .parent(&window)
         .check_state(nwg::CheckBoxState::Checked)
         .build(&mut chk_unattend)
         .expect("checkbox");
-    chk_unattend.set_position(28, 458 + dy);
-    chk_unattend.set_size(928, 20);
+    chk_unattend.set_position(16, 400 + dy);
+    chk_unattend.set_size(504, 20);
     // Ô chọn hồ sơ CORE cho ảnh rút gọn (v0.7.21; định nghĩa lại
     // ở v0.7.22) — nằm ngay dưới ô autounattend trong nhóm Thông
     // tin thiết lập (bố cục v0.7.28). Từ v0.7.22 ô này độc lập
@@ -2700,87 +2757,99 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     // WinNTSetup (không unattend/driver/WinRE).
     let mut chk_core = Default::default();
     nwg::CheckBox::builder()
-        .text("Ảnh rút gọn (Tiny11 Core): unattend chỉ pha OOBE (tự tạo tài khoản, khỏi ngồi bấm setup), không inject driver, không WinRE")
+        .text("Tiny11 Core luôn tự thiết lập, bỏ qua driver và WinRE")
         .font(Some(f_normal))
         .parent(&window)
         .build(&mut chk_core)
         .expect("checkbox");
-    chk_core.set_position(28, 482 + dy);
-    chk_core.set_size(928, 20);
+    chk_core.set_position(526, 400 + dy);
+    chk_core.set_size(442, 20);
+    let option = |caption: &str, x: i32, width: u32| {
+        let mut c = nwg::CheckBox::default();
+        nwg::CheckBox::builder().parent(&window).font(Some(f_normal)).text(caption)
+            .build(&mut c).expect("desktop option");
+        c.set_position(x, 423 + dy);
+        c.set_size(width, 21);
+        c
+    };
+    let chk_wifi = option("Khôi phục Wi-Fi từ WifiProfiles", 16, 262);
+    let chk_ts = option("Cài Tailscale (cần đăng nhập)", 290, 274);
+    let chk_updates = option("Windows Update hỏi trước khi tải", 576, 392);
+    chk_updates.set_check_state(nwg::CheckBoxState::Checked);
     // Lưới thông tin tài khoản (v0.7.28): nhãn căn trái thẳng cột
     // ở x=28 (cột nhãn rộng 262 cho vừa câu chú thích mật khẩu) và
     // x=510; ô nhập thẳng hàng ở x=298 và x=668.
-    let lbl_comp_cap = add_label!("Tên máy tính:", f_normal, (28, 510 + dy), (262, 20));
-    let inp_computer = add_input!((298, 506 + dy), (200, 28));
+    let lbl_comp_cap = add_label!("Tên máy tính:", f_normal, (16, 452 + dy), (262, 20));
+    let inp_computer = add_input!((290, 448 + dy), (200, 28));
     inp_computer.set_text("QSU-PC");
-    let lbl_user_cap = add_label!("Tài khoản admin:", f_normal, (510, 510 + dy), (150, 20));
-    let inp_user = add_input!((668, 506 + dy), (180, 28));
+    let lbl_user_cap = add_label!("Tài khoản admin:", f_normal, (508, 452 + dy), (150, 20));
+    let inp_user = add_input!((666, 448 + dy), (180, 28));
     inp_user.set_text("Admin");
-    let lbl_pw_cap = add_label!("Mật khẩu (để trống = không đặt mật khẩu):", f_normal, (28, 542 + dy), (262, 20));
-    let inp_pw1 = add_input!((298, 538 + dy), (200, 28));
+    let lbl_pw_cap = add_label!("Mật khẩu (có thể để trống)", f_normal, (16, 484 + dy), (262, 20));
+    let inp_pw1 = add_input!((290, 480 + dy), (200, 28));
     set_edit_style(inp_pw1.handle.hwnd(), ES_PASSWORD);
-    let lbl_pw2_cap = add_label!("Nhập lại mật khẩu:", f_normal, (510, 542 + dy), (150, 20));
-    let inp_pw2 = add_input!((668, 538 + dy), (180, 28));
+    let lbl_pw2_cap = add_label!("Nhập lại mật khẩu:", f_normal, (508, 484 + dy), (150, 20));
+    let inp_pw2 = add_input!((666, 480 + dy), (180, 28));
     set_edit_style(inp_pw2.handle.hwnd(), ES_PASSWORD);
-    let lbl_pw_note = add_label!("(Không vào log.)", f_small, (856, 542 + dy), (100, 20));
+    let lbl_pw_note = add_label!("(Không vào log.)", f_small, (856, 484 + dy), (112, 20));
 
     // Hàng xác nhận serial cho format (ẩn cho tới khi cần)
-    let lbl_serial = add_label!("", f_normal, (28, 574 + dy), (430, 20));
-    let inp_serial = add_input!((466, 570 + dy), (190, 28));
-    let btn_confirm_format = add_button!("Xác nhận serial & cài", (664, 568 + dy), (292, 32));
+    let lbl_serial = add_label!("", f_normal, (16, 518 + dy), (430, 20));
+    let inp_serial = add_input!((466, 514 + dy), (190, 28));
+    let btn_confirm_format = add_button!("Xác nhận serial và cài", (664, 512 + dy), (304, 32));
 
     // Nhóm tiến trình + hàng nút dưới cùng căn phải (v0.7.28):
     // BẮT ĐẦU CÀI ĐẶT là nút chính duy nhất của cửa sổ.
-    let (grp_progress, lbl_g5) = add_group!("5 — Tiến trình và nhật ký", (16, 612 + dy), (952, 102));
+    let (grp_progress, lbl_g5) = add_group!("  05    Tiến trình và nhật ký", (16, 552 + dy), (952, 110));
     let mut bar = Default::default();
     nwg::ProgressBar::builder().parent(&window).build(&mut bar).expect("bar");
-    bar.set_position(28, 626 + dy);
+    bar.set_position(16, 580 + dy);
     bar.set_size(664, 14);
     bar.set_range(0..101);
     bar.set_pos(0);
-    let lbl_progress = add_label!("", f_small, (700, 624 + dy), (256, 18));
-    let btn_start = add_button!("BẮT ĐẦU CÀI ĐẶT", (700, 644 + dy), (256, 32));
+    let lbl_progress = add_label!("", f_small, (696, 578 + dy), (256, 18));
+    let btn_start = add_button!("BẮT ĐẦU CÀI ĐẶT", (696, 598 + dy), (272, 32));
     qsu_common::ui::make_primary(&btn_start);
-    let btn_reboot = add_button!("Khởi động lại", (700, 680 + dy), (124, 32));
-    let btn_close = add_button!("Đóng", (832, 680 + dy), (124, 32));
+    let btn_reboot = add_button!("Khởi động lại", (696, 634 + dy), (132, 28));
+    let btn_close = add_button!("Đóng", (836, 634 + dy), (132, 28));
 
     // ================= Cụm CHUẨN BỊ (Windows thường) =================
+    let lbl_prep_drive_cap = add_label!("01    Chọn USB hoặc ổ dữ liệu", f_section, (16, 78), (952, 24));
     let lbl_prep_explain = add_label!(
-        "Chuẩn bị công cụ trên USB hoặc ổ dữ liệu\nChọn ổ đích bên dưới để chép công cụ. Bạn cần USB khởi động WinPE có sẵn. Thao tác chép không tạo USB boot.",
-        f_normal, (16, 96), (952, 48)
+        "Cần có USB khởi động WinPE sẵn. Thao tác này chỉ chép công cụ, không tạo USB boot.",
+        f_normal, (16, 106), (952, 22)
     );
-    let lbl_prep_steps = add_label!(
-        "Cách dùng trong WinPE\n\
-         1. Khởi động máy bằng USB WinPE, sau đó mở CaiDatWinWinPE.exe từ USB hoặc ổ dữ liệu.\n\
-         2. Bấm Chọn file để chọn ISO, install.wim, install.esd hoặc install.swm. Bấm Nạp nguồn và chọn phiên bản.\n\
-         3. Chọn phân vùng đích. Công cụ loại trừ ổ chứa bộ cài và ổ chứa công cụ theo mặc định.\n\
-         4. Chỉ bật Format khi muốn xoá sạch ổ đích. Bạn phải nhập serial để xác nhận.\n\
-         5. Chọn driver và cấu hình tài khoản nếu cần. Bấm BẮT ĐẦU CÀI ĐẶT. Khi hoàn tất, bấm Khởi động lại.",
-        f_normal, (16, 148), (952, 140)
-    );
-    let lbl_prep_drive_cap = add_label!("Ổ đích để chép công cụ (USB / ổ dữ liệu):", f_normal, (16, 306), (430, 22));
     let mut cmb_prep_drive = Default::default();
     nwg::ComboBox::builder().font(Some(f_normal)).parent(&window).build(&mut cmb_prep_drive).expect("combo");
-    cmb_prep_drive.set_position(16, 332);
-    cmb_prep_drive.set_size(430, 28);
-    let btn_prep_refresh = add_button!("Quét lại ổ đĩa", (458, 330), (150, 32));
-    let btn_prepare = add_button!("Chuẩn bị: chép công cụ ra ổ đã chọn", (16, 372), (430, 32));
+    cmb_prep_drive.set_position(16, 140);
+    cmb_prep_drive.set_size(500, 28);
+    let btn_prep_refresh = add_button!("Quét lại ổ đĩa", (528, 138), (152, 32));
+    let btn_prepare = add_button!("Chép công cụ vào ổ đã chọn", (692, 138), (276, 32));
     qsu_common::ui::make_primary(&btn_prepare);
-    let lbl_prep_result = add_label!("", f_normal, (16, 412), (952, 60));
     let lbl_prep_note = add_label!(
-        "Công cụ chép CaiDatWinWinPE.exe vào thư mục gốc của ổ đích và chép thêm WinPEInstall.exe nếu có.",
-        f_small, (16, 480), (952, 36)
+        "Sau khi chép, vào Sao Lưu/Quản lý Wifi và xuất hồ sơ đã chọn vào thư mục WifiProfiles trên USB. Giữ kín USB có mật khẩu.",
+        f_small, (16, 176), (952, 24)
     );
+    let lbl_prep_result = add_label!("", f_normal, (16, 204), (952, 54));
+    let lbl_steps_title = add_label!("02    Khởi động vào WinPE", f_section, (16, 264), (952, 24));
+    let lbl_prep_steps = add_label!(
+        "1.  Khởi động từ USB WinPE và mở CaiDatWinWinPE.exe trên ổ vừa chép.\n\n\
+         2.  Chọn tệp ISO, WIM, ESD hoặc SWM, bấm Nạp nguồn rồi chọn phiên bản Windows.\n\n\
+         3.  Kiểm tra dung lượng và serial. Chọn TOÀN BỘ Ổ ĐĨA sẽ xóa tất cả phân vùng trên đĩa đó.\n\n\
+         4.  Chọn driver, tài khoản và bấm BẮT ĐẦU CÀI ĐẶT. Chỉ xác nhận serial sau khi đã sao lưu dữ liệu.",
+        f_normal, (16, 296), (952, 142)
+    );
+    let lbl_log_title = add_label!("Nhật ký chuẩn bị", f_section, (16, 450), (952, 24));
 
     // ================= Cụm chung =================
     // Ở chế độ WinPE, trạng thái + log nằm trong nhóm 5 (Tiến
     // trình và nhật ký); ở chế độ Chuẩn bị chúng được dời xuống
     // dưới cụm chuẩn bị (xem khối bố cục theo chế độ bên dưới).
-    let lbl_status = add_label!("Đang khởi tạo...", f_small, (28, 644 + dy), (664, 16));
+    let lbl_status = add_label!("Đang khởi tạo...", f_small, (16, 596 + dy), (664, 18));
     let mut txt_log = Default::default();
     nwg::TextBox::builder().font(Some(f_mono)).parent(&window).build(&mut txt_log).expect("log");
-    txt_log.set_position(28, 664 + dy);
-    txt_log.set_size(664, 36);
+    txt_log.set_position(16, 616 + dy);
+    txt_log.set_size(664, 44);
     set_edit_style(txt_log.handle.hwnd(), ES_READONLY);
 
     let mut notice = Default::default();
@@ -2869,6 +2938,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         chk_override,
         btn_refresh_vols,
         lbl_target_info,
+        chk_ts, chk_wifi, chk_updates,
         chk_format,
         inp_driver,
         btn_browse_driver,
@@ -2948,6 +3018,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.lbl_target_info.handle.clone(),
         app.grp_setup.handle.clone(),
         lbl_g4.handle.clone(),
+        app.chk_ts.handle.clone(), app.chk_wifi.handle.clone(), app.chk_updates.handle.clone(),
         app.chk_format.handle.clone(),
         lbl_custom.handle.clone(),
         lbl_driver_cap.handle.clone(),
@@ -2972,6 +3043,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         app.btn_reboot.handle.clone(),
     ];
     let prep_handles: Vec<nwg::ControlHandle> = vec![
+        lbl_steps_title.handle.clone(), lbl_log_title.handle.clone(),
         lbl_prep_explain.handle.clone(),
         lbl_prep_steps.handle.clone(),
         lbl_prep_drive_cap.handle.clone(),
@@ -2985,7 +3057,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     Rc::get_mut(&mut app).unwrap()._static_labels.extend([
         lbl_g1, lbl_g2, lbl_g3, lbl_g4, lbl_g5, lbl_custom, lbl_driver_cap,
         lbl_comp_cap, lbl_user_cap, lbl_pw_cap, lbl_pw2_cap, lbl_pw_note,
-        lbl_prep_explain, lbl_prep_steps, lbl_prep_drive_cap, lbl_prep_note,
+        lbl_steps_title, lbl_log_title, lbl_prep_explain, lbl_prep_steps, lbl_prep_drive_cap, lbl_prep_note,
     ]);
     // (v0.7.47) Hai danh sách handle theo cụm được cất vào
     // Model để apply_mode_visibility dùng lại mỗi khi panel
@@ -3002,10 +3074,10 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         // Chế độ chuẩn bị: đưa vùng trạng thái + log xuống dưới
         // cụm chuẩn bị cho dễ theo dõi (vị trí WinPE nằm trong
         // nhóm 5, cụm đó đang ẩn ở chế độ này).
-        app.lbl_status.set_position(16, 652);
-        app.lbl_status.set_size(952, 16);
-        app.txt_log.set_position(16, 524);
-        app.txt_log.set_size(952, 120);
+        app.lbl_status.set_position(16, 636);
+        app.lbl_status.set_size(792, 22);
+        app.txt_log.set_position(16, 480);
+        app.txt_log.set_size(952, 138);
     }
 
     // Panel trình duyệt file: ẩn cho tới khi được mở.
@@ -3241,40 +3313,19 @@ fn update_target_info(app: &Rc<App>) {
     let m = app.model.borrow();
     let text = match sel.and_then(|i| m.targets.get(i)) {
         Some(TargetEntry::Volume(v)) => {
-            let mut t = format!(
-                "Đích đã chọn: {}: — {} — {} (trống {}) — Serial {} — Nội dung: {}.",
-                v.letter,
-                if v.label.is_empty() { "không nhãn".to_string() } else { v.label.clone() },
-                sys::format_gb(v.total),
-                sys::format_gb(v.free),
-                format_serial(v.serial),
-                v.contents_vi()
-            );
-            if let Some(r) = exclusion_reason(&m, v) {
-                t.push_str(&format!(
-                    " PHÂN VÙNG NÀY ĐANG BỊ LOẠI TRỪ ({}) — phải bật ô ghi đè ở trên mới cài được.",
-                    r
-                ));
-            }
-            t
+            let state = match exclusion_reason(&m, v) {
+                Some(reason) => format!("LOẠI TRỪ ({})", reason),
+                None => format!("Trống {} / {}", sys::format_gb(v.free), sys::format_gb(v.total)),
+            };
+            format!("{}:   •   {}   •   Serial {}   •   {}", v.letter, state, format_serial(v.serial), v.contents_vi())
         }
-        Some(TargetEntry::Disk(d)) => {
-            let mut t = format!(
-                "Đích đã chọn: TOÀN BỘ ĐĨA {} — {} — {} — serial {}.\nCác phân vùng hiện có:\n{}\nChế độ này XOÁ SẠCH cả đĩa rồi chia lại (EFI/MSR/Windows/Recovery) — phải nhập đúng serial của ĐĨA để xác nhận.",
-                d.number,
-                if d.model.is_empty() { "không rõ model".to_string() } else { d.model.clone() },
-                sys::format_gb(d.size),
-                if d.serial.is_empty() { "(không đọc được)".to_string() } else { d.serial.clone() },
-                d.describe_partitions()
-            );
-            if let Some(r) = disk_block_reason(&m, d) {
-                t.push_str(&format!(
-                    " ĐĨA NÀY BỊ CẤM LÀM ĐÍCH XOÁ ({}) — không có cách ghi đè, hãy chọn đĩa khác.",
-                    r
-                ));
-            }
-            t
-        }
+        Some(TargetEntry::Disk(d)) => match disk_block_reason(&m, d) {
+            Some(reason) => format!("ĐĨA {} BỊ CHẶN   •   {}. Hãy chọn đĩa khác.", d.number, reason),
+            None => format!(
+                "XÓA TẤT CẢ PHÂN VÙNG   •   Đĩa {}   •   {}   •   Serial {}   •   {}",
+                d.number, sys::format_gb(d.size), d.serial, d.model
+            ),
+        },
         None => "Chưa chọn đích cài.".to_string(),
     };
     app.lbl_target_info.set_text(&text);
@@ -3285,9 +3336,8 @@ fn update_edition_info(app: &Rc<App>) {
     let m = app.model.borrow();
     let text = match sel.and_then(|i| m.editions.get(i)) {
         Some(e) => format!(
-            "Index {} — {}\nPhiên bản: {} — build {}\nKiến trúc: {} — dung lượng image: {}",
+            "Index {}   •   {}   •   Build {}   •   {}   •   {}",
             e.index,
-            e.name,
             if e.edition.is_empty() { "—".to_string() } else { e.edition.clone() },
             e.build,
             if e.arch.is_empty() { "—".to_string() } else { e.arch.clone() },
@@ -3380,14 +3430,12 @@ fn refresh(app: &Rc<App>) {
             Ok(loaded) => {
                 let info = match loaded.mounted_letter {
                     Some(l) => format!(
-                        "Nguồn: {} (mount từ ISO, ổ {}:) — {} phiên bản. Hãy chọn phiên bản rồi chọn phân vùng đích.",
-                        loaded.image_path.display(),
+                        "ISO trên ổ {}:   •   {} phiên bản",
                         l,
                         loaded.editions.len()
                     ),
                     None => format!(
-                        "Nguồn: {} — {} phiên bản. Hãy chọn phiên bản rồi chọn phân vùng đích.",
-                        loaded.image_path.display(),
+                        "Đã nạp nguồn   •   {} phiên bản",
                         loaded.editions.len()
                     ),
                 };
@@ -3516,7 +3564,7 @@ fn on_start(app: &Rc<App>) {
         // phần cứng của cả ĐĨA ĐÍCH.
         if let Some(w) = &plan.wipe {
             app.lbl_serial.set_text(&format!(
-                "XOÁ TOÀN BỘ ĐĨA {} — nhập đúng serial của ĐĨA ĐÍCH để xác nhận:",
+                "XÓA TOÀN BỘ ĐĨA {}   •   Nhập serial đĩa để xác nhận",
                 w.disk_number
             ));
             app.lbl_status.set_text(&format!(
@@ -3815,7 +3863,14 @@ fn build_plan(app: &Rc<App>, _for_format_confirm: bool) -> Option<InstallPlan> {
     // cài tự qua màn hình thiết lập — tiêu chí của tool là cài
     // TỰ ĐỘNG, không để kỹ thuật viên phải ngồi bấm OOBE.
     let core_profile = app.chk_core.check_state() == nwg::CheckBoxState::Checked;
-    let unattend_xml = if app.chk_unattend.check_state() == nwg::CheckBoxState::Checked || core_profile {
+    let checked = |c: &nwg::CheckBox| c.check_state() == nwg::CheckBoxState::Checked;
+    let auto = checked(&app.chk_unattend) || core_profile;
+    let desktop = match DesktopOptions::prepare(&app.model.borrow().exe_dir, auto,
+        checked(&app.chk_updates), checked(&app.chk_ts), checked(&app.chk_wifi)) {
+        Ok(opts) => opts,
+        Err(msg) => { error_box(title, &msg); return None; }
+    };
+    let unattend_xml = if auto {
         let computer = app.inp_computer.text().trim().to_string();
         let user = app.inp_user.text().trim().to_string();
         let pw1 = app.inp_pw1.text();
@@ -3839,7 +3894,7 @@ fn build_plan(app: &Rc<App>, _for_format_confirm: bool) -> Option<InstallPlan> {
         unattend_user = user.clone();
         unattend_passwordless = pw1.is_empty();
         let m = app.model.borrow();
-        Some(build_unattend(&m.settings, &computer, &user, &pw1, core_profile))
+        Some(build_unattend(&m.settings, &computer, &user, &pw1, core_profile, &desktop))
     } else {
         None
     };
@@ -3891,6 +3946,7 @@ fn build_plan(app: &Rc<App>, _for_format_confirm: bool) -> Option<InstallPlan> {
     };
     let uefi = app.model.borrow().uefi;
     Some(InstallPlan {
+        desktop,
         image_path,
         swm_pattern,
         index: edition.index,
@@ -3941,10 +3997,16 @@ fn confirm_install(plan: &InstallPlan) -> bool {
         String::new()
     };
     let account_line = if plan.core_profile {
-        format!("{}• Hồ sơ CORE (ảnh rút gọn Tiny11 Core): unattend CHỈ pha OOBE (tự qua màn hình thiết lập + tạo tài khoản + AutoLogon) — KHÔNG inject driver, KHÔNG chép WinRE, KHÔNG tự cài ứng dụng.\n", account_line)
+        format!("{}• Hồ sơ CORE (ảnh rút gọn Tiny11 Core): unattend CHỈ pha OOBE (tự qua màn hình thiết lập + tạo tài khoản + AutoLogon) — KHÔNG inject driver, KHÔNG chép WinRE, tự cài UltraViewer, Chrome, 7-Zip, Notepad++, VLC và SumatraPDF khi đăng nhập lần đầu (cần mạng). Mở UniKey thủ công.\n", account_line)
     } else if has_unattend {
-        format!("{}• Tự cài UltraViewer, Chrome, 7-Zip sau đăng nhập (cần Internet).\n", account_line)
+        format!("{}• Tự cài UltraViewer, Chrome, 7-Zip, Notepad++, VLC và SumatraPDF sau đăng nhập (cần Internet). Mở UniKey thủ công.\n", account_line)
     } else { account_line };
+    let mut account_line = account_line;
+    if plan.desktop.notify_updates { account_line.push_str("• Windows Update hỏi trước khi tải nếu phiên bản hỗ trợ.\n"); }
+    if plan.desktop.tailscale { account_line.push_str("• Cài Tailscale. Bạn đăng nhập trên Windows mới.\n"); }
+    if !plan.desktop.profiles.is_empty() {
+        account_line.push_str(&format!("• Nhập {} hồ sơ Wi-Fi cho mọi người dùng. Bản sao trên USB có thể chứa mật khẩu.\n", plan.desktop.profiles.len()));
+    }
     if let Some(w) = &plan.wipe {
         let text = format!(
             "Chuẩn bị cài Windows — CHẾ ĐỘ XOÁ TOÀN BỘ Ổ ĐĨA:\n\n\
@@ -4072,6 +4134,22 @@ fn do_prepare(app: &Rc<App>) {
                     .to_string(),
             );
         }
+    }
+    if let Err(e) = std::fs::create_dir_all(dest_root.join("WifiProfiles")) {
+        results.push(format!("• Không tạo được WifiProfiles ({})", e));
+    } else {
+        results.push(format!("• Xuất hồ sơ bằng Sao Lưu/Quản lý Wifi vào {}WifiProfiles trước khi khởi động WinPE.", dest_root.display()));
+    }
+    match checked_setup(&exe_dir) {
+        Ok(src) => {
+            let dst = dest_root.join("custom").join(TS_SETUP);
+            if src != dst {
+                let copy = std::fs::create_dir_all(dest_root.join("custom")).and_then(|_| std::fs::copy(src, dst));
+                if let Err(e) = copy { results.push(format!("• Lỗi chép Tailscale ({})", e)); }
+                else { results.push("• Đã chép bộ cài Tailscale.".into()); }
+            }
+        }
+        Err(msg) => results.push(format!("• {}", msg)),
     }
     match qsu_common::post_install::copy_host_telegram_config(&dest_root) {
         Ok(true) => results.push("• Đã chép cấu hình Telegram riêng, giới hạn quyền SYSTEM/Administrators.".to_string()),
@@ -4594,4 +4672,42 @@ fn main() {
         Some(&app.btn_close),
     );
     diag_log("main: dispatch_thread_events đã trả về — tiến trình kết thúc");
+}
+
+#[test]
+fn both_profiles_schedule_apps_at_first_logon() {
+    for core in [false, true] {
+        let xml = build_unattend(&Settings::default(), "TEST-PC", "Admin", "", core, &DesktopOptions::default());
+        let commands = xml.split_once("<FirstLogonCommands>").unwrap().1
+            .split_once("</FirstLogonCommands>").unwrap().0;
+        assert_eq!(commands.matches(&xml_escape(qsu_common::post_install::FIRST_LOGON_COMMAND)).count(), 1);
+        assert!(xml.contains("<AutoLogon>"));
+    }
+}
+
+#[test]
+fn desktop_flags_are_opt_in_and_reach_both_profiles() {
+    let dir = std::env::temp_dir().join(format!("qsu-pe-test-{}", std::process::id()));
+    let wifi = dir.join("WifiProfiles");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&wifi).unwrap();
+    assert!(DesktopOptions::prepare(&dir, false, true, false, false).is_err());
+    assert!(DesktopOptions::prepare(&dir, true, false, true, false).is_err());
+    assert!(DesktopOptions::prepare(&dir, true, false, false, true).is_err());
+    std::fs::write(wifi.join("test.XML"), "<WLANProfile/>").unwrap();
+    std::fs::write(wifi.join("ignore.txt"), "test").unwrap();
+    let mut opts = DesktopOptions::prepare(&dir, true, true, false, true).unwrap();
+    assert_eq!(opts.profiles.len(), 1);
+    assert!(!opts.command().contains("-InstallTailscale"));
+    opts.tailscale = true;
+    for core in [true, false] {
+        let xml = build_unattend(&Settings::default(), "TEST-PC", "Admin", "", core, &opts);
+        assert_eq!(xml.matches(" -NotifyUpdates -InstallTailscale -PeWifi").count(), 1);
+        assert!(!xml.contains("test.XML"));
+    }
+    assert_eq!(DesktopOptions::default().command(), qsu_common::post_install::FIRST_LOGON_COMMAND);
+    std::fs::remove_file(wifi.join("test.XML")).unwrap();
+    std::fs::remove_file(wifi.join("ignore.txt")).unwrap();
+    std::fs::remove_dir(wifi).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

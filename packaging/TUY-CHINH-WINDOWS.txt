@@ -1,0 +1,37 @@
+﻿TÙY CHỈNH WINDOWS • 54 TINH CHỈNH
+
+Trong Launcher, mở Tuỳ Chỉnh Windows và chờ đọc trạng thái.
+Chọn một hồ sơ để xem trước các mục chưa áp dụng.
+- 4 GB + HDD (8) giảm hiệu ứng, dùng biểu tượng thay ảnh thu nhỏ, mở
+  Explorer vào This PC, hạn chế gợi ý và ứng dụng tự mở lại, tắt Game DVR.
+  Nút Tối ưu máy yếu 4 GB + HDD mở danh sách xác nhận. Chọn Không
+  nếu cần sửa các dấu chọn. Bỏ chọn ảnh thu nhỏ nếu bạn thường xem
+  trước ảnh và bỏ chọn Game DVR nếu cần ghi hình. Bấm lại nút tối ưu
+  để áp dụng các mục đã chọn. Lưu công việc rồi đăng xuất và vào lại.
+  Nút Xem ứng dụng khởi động mở cài đặt Windows để bạn tự rà soát
+  các ứng dụng không cần chạy lúc đăng nhập. Giữ ứng dụng bảo mật,
+  trình điều khiển và phần mềm cần cho kết nối từ xa.
+  Hồ sơ chỉ chỉnh tài khoản hiện tại, giữ nguyên bộ nhớ ảo, SysMain,
+  Windows Search, Windows Update và Defender.
+- Máy mới (5) hiện phần mở rộng, đường dẫn, mở This PC, giảm gợi ý
+  và ngăn tự mở lại ứng dụng khi khởi động.
+- Riêng tư (7) giảm gợi ý, cá nhân hóa và lịch sử hiển thị trong Explorer.
+- Chơi game (3) bật Game Mode, tắt ghi hình nền Game DVR và hiệu ứng
+  trong suốt. Không dùng mục Game DVR nếu cần quay lại trận đấu.
+
+Nhấp đúp để xem chi tiết. Bỏ dấu chọn ở các mục bạn muốn giữ.
+Xuất CSV lưu danh sách đang hiển thị và các dấu chọn cạnh module.
+Xác nhận thay đổi và chọn tạo điểm khôi phục trước khi áp dụng.
+Hoàn tác dùng mặc định của công cụ, có thể khác giá trị ban đầu.
+CSV chỉ là báo cáo. Không sử dụng CSV thay cho bản sao lưu.
+
+WINHANCE
+Nút Tải Winhance v26.12.20 lưu bộ cài tại modules\Downloads.
+Công cụ kiểm tra SHA-256, sử dụng lại bản hợp lệ và không tự chạy.
+Nguồn https://github.com/memstechtips/Winhance/releases/tag/v26.12.20
+SHA-256 1007332698ca26afb558cf424a7c9fdb1a63acab7b75803a96ff315789d4c2e6
+
+Đọc thêm về các công cụ Windows độc lập
+https://github.com/ChrisTitusTech/winutil
+https://github.com/Raphire/Win11Debloat
+Không chạy đồng thời nhiều công cụ thay đổi cùng thiết lập.

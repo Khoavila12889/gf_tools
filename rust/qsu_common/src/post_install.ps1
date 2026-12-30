@@ -1,4 +1,4 @@
-﻿param([switch]$LibraryOnly)
+﻿param([switch]$LibraryOnly,[switch]$NotifyUpdates,[switch]$InstallTailscale,[switch]$PeWifi)
 $ErrorActionPreference = 'Stop'
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Telegram.ps1')){. (Join-Path $PSScriptRoot 'Telegram.ps1')}
 # The source checkout uses a lowercase filename; staged Windows files use PascalCase.
@@ -117,23 +117,54 @@ function Install-App($App) {
     if(!(Find-InstalledApp $App)){throw 'Installer returned success but application executable is missing'}
     Write-SetupLog "$($App.Id): installed, exit code $code"
 }
-function Restore-StagedWifiProfiles {
-    $wifiDir=Join-Path $script:Root 'WifiProfiles'
+function Set-UpdateNotification {
+    $path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    if(!(Test-Path -LiteralPath $path)){New-Item -Path $path -Force | Out-Null}
+    $policy=Get-ItemProperty -LiteralPath $path
+    if($policy.NoAutoUpdate -eq 1 -or $null -ne $policy.AUOptions) {
+        Write-SetupLog 'Windows Update already configured. Existing policy preserved.'
+        return
+    }
+    New-ItemProperty -LiteralPath $path -Name AUOptions -Value 2 -PropertyType DWord -ErrorAction Stop | Out-Null
+    Write-SetupLog 'Windows Update: requested notification before download (AUOptions=2).'
+}
+
+function Install-PeTailscale {
+    $installer=Join-Path $script:Root 'custom\tailscale-setup-1.104.7.exe'
+    $hash=(Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+    if($hash -ne 'F56D1BC9B154717DDA97DBC5CEC5722F42212383D096BCA4F3F69DC225DA2AA2'){throw 'Invalid installer'}
+    $signature=Get-AuthenticodeSignature -LiteralPath $installer
+    if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '^CN=Tailscale Inc\.,'){throw 'Invalid signature'}
+    Start-Process -FilePath $installer -ArgumentList '/passive','/norestart' -ErrorAction Stop
+    Write-SetupLog 'Tailscale installer started. Check the tray icon and sign in manually.'
+}
+
+function Restore-StagedWifiProfiles([ValidateSet('WifiProfiles','PeWifi')][string]$Folder='WifiProfiles') {
+    $wifiDir=Join-Path $script:Root $Folder
     if(!(Test-Path -LiteralPath $wifiDir -PathType Container)){return}
     try {
         Start-Service -Name 'wlansvc' -ErrorAction SilentlyContinue
         $xmls=@(Get-ChildItem -LiteralPath $wifiDir -Filter '*.xml' -File -ErrorAction SilentlyContinue)
-        $ok=0
-        foreach($x in $xmls) {
-            $out=& netsh.exe wlan add profile ('filename='+$x.FullName) 'user=all' 2>&1
-            if($LASTEXITCODE -eq 0){$ok++}
+        $pending=$xmls
+        $tries=if($Folder -eq 'PeWifi'){4}else{1}
+        for($round=0;$round -lt $tries -and $pending.Count;$round++){
+            if($round){Start-Sleep -Seconds 5}
+            $failed=@()
+            foreach($x in $pending) {
+                try {
+                    $null=& netsh.exe wlan add profile ('filename='+$x.FullName) 'user=all' 2>&1
+                    if($LASTEXITCODE -ne 0){$failed+=$x}
+                } catch {$failed+=$x}
+            }
+            $pending=$failed
         }
+        $ok=$xmls.Count-$pending.Count
         $activeFile=Join-Path $wifiDir 'active_ssid.txt'
         if(Test-Path -LiteralPath $activeFile -PathType Leaf) {
             $ssid=(Get-Content -LiteralPath $activeFile -Raw -ErrorAction SilentlyContinue).Trim()
             if($ssid){$null=& netsh.exe wlan connect ('name='+$ssid) 2>&1}
         }
-        Write-SetupLog "Wi-Fi post-check: imported $ok/$($xmls.Count) remaining profile(s) and cleaned up XML files"
+        Write-SetupLog "Wi-Fi post-check: imported $ok/$($xmls.Count) profile(s)"
     } catch {
         Write-SetupLog "Wi-Fi post-check warning: $($_.Exception.Message)"
     } finally {
@@ -205,6 +236,16 @@ function Install-AppBatch {
     }
     return $results
 }
+function Invoke-DesktopOptions {
+    if($NotifyUpdates){
+        try {Set-UpdateNotification}catch{Write-SetupLog 'Windows Update policy could not be set.'}
+    }
+    if($PeWifi){Restore-StagedWifiProfiles 'PeWifi'}else{Restore-StagedWifiProfiles}
+    if($InstallTailscale){
+        try {Install-PeTailscale}catch{Write-SetupLog 'Tailscale setup failed. Check the signed installer and network.'}
+    }
+}
+
 function Invoke-PostInstall {
     if(![Environment]::Is64BitOperatingSystem){throw 'Only Windows x64 is supported'}
     $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -219,9 +260,9 @@ function Invoke-PostInstall {
         try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){return}
         # Dong dau phien ban o dau log (chuoi nay phai khop qsu_common::VERSION trong rust/qsu_common/src/lib.rs)
-        Write-SetupLog 'QSU Utility Rebuild v0.7.52 - PostInstall'
+        Write-SetupLog 'QSU Utility Rebuild v0.7.53 - PostInstall'
         Write-SetupLog ('Starting automatic application setup: '+((Get-AppCatalogue | ForEach-Object {$_.Id}) -join ', '))
-        Restore-StagedWifiProfiles
+        Invoke-DesktopOptions
         # FirstLogonCommands is elevated. Retry under this same admin account,
         # only while logged on, every five minutes for one hour and at next logon.
         # A persistent attempt cap prevents an indefinitely repeating task.
