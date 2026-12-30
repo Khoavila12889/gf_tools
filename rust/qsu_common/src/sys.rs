@@ -149,13 +149,7 @@ fn current_token_privileges(token: HANDLE) -> Vec<(u32, i32, u32)> {
     }
 }
 
-/// Kiểm tra + BẬT các privilege DISM cần trên token của tiến trình
-/// hiện tại, ghi rõ TỪNG privilege vào log thuộc nhóm nào: đã bật
-/// sẵn / có sẵn vừa bật / KHÔNG CÓ trong token. Tiến trình con
-/// (DISM) thừa hưởng token này nên privilege bật ở đây có hiệu lực
-/// cho DISM. Trả về (số privilege sẵn sàng, tổng số cần).
-pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
-    let total = DISM_PRIVILEGES.len();
+fn enable_dism_privileges(log: &Arc<Logger>) -> Result<(), String> {
     unsafe {
         let mut token: HANDLE = ptr::null_mut();
         if OpenProcessToken(
@@ -168,10 +162,9 @@ pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
                 "privilege: KHÔNG mở được token tiến trình (lỗi {}) — DISM có thể báo Error 1314",
                 GetLastError()
             ));
-            return (0, total);
+            return Err("Không mở được token để kiểm tra quyền DISM.".into());
         }
         let current = current_token_privileges(token);
-        let mut ready = 0usize;
         for name in DISM_PRIVILEGES.iter() {
             let wname = wide(name);
             let mut luid: winapi::um::winnt::LUID = std::mem::zeroed();
@@ -195,7 +188,6 @@ pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
                 }
                 Some((_, _, attrs)) if attrs & SE_PRIVILEGE_ENABLED != 0 => {
                     log.line(&format!("privilege {}: đã bật sẵn", name));
-                    ready += 1;
                 }
                 Some(_) => {
                     let mut tp: TOKEN_PRIVILEGES = std::mem::zeroed();
@@ -213,7 +205,6 @@ pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
                     let gle = GetLastError();
                     if ok != 0 && gle == 0 {
                         log.line(&format!("privilege {}: có sẵn đang tắt — ĐÃ BẬT", name));
-                        ready += 1;
                     } else {
                         log.line(&format!(
                             "privilege {}: có sẵn nhưng bật thất bại (AdjustTokenPrivileges ok={}, lỗi {})",
@@ -224,11 +215,54 @@ pub fn ensure_dism_privileges(log: &Arc<Logger>) -> (usize, usize) {
             }
         }
         CloseHandle(token);
-        log.line(&format!(
-            "privilege: {}/{} privilege DISM cần đã sẵn sàng",
-            ready, total
-        ));
-        (ready, total)
+        Ok(())
+    }
+}
+
+// Read the token again. A successful AdjustTokenPrivileges call alone does
+// not mean that every privilege requested by this deployment tool is active.
+fn missing_dism_rights(mut enabled: impl FnMut(&str) -> bool) -> Vec<&'static str> {
+    DISM_PRIVILEGES.iter().copied().filter(|name| !enabled(name)).collect()
+}
+
+pub fn check_dism_rights(log: &Arc<Logger>) -> Result<(), String> {
+    enable_dism_privileges(log)?;
+    let missing = unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(format!("Không đọc lại được quyền DISM (lỗi {}).", GetLastError()));
+        }
+        let current = current_token_privileges(token);
+        CloseHandle(token);
+        if current.is_empty() {
+            return Err("Không đọc được danh sách quyền của tiến trình WinPE.".into());
+        }
+        missing_dism_rights(|name| {
+            let mut luid = std::mem::zeroed();
+            LookupPrivilegeValueW(ptr::null(), wide(name).as_ptr(), &mut luid) != 0 &&
+                current.iter().any(|&(low, high, attrs)| {
+                    low == luid.LowPart && high == luid.HighPart &&
+                        attrs & SE_PRIVILEGE_ENABLED != 0 && attrs & SE_PRIVILEGE_REMOVED == 0
+                })
+        })
+    };
+    let status = format!("DISM: {}/{} quyền sẵn sàng", DISM_PRIVILEGES.len() - missing.len(), DISM_PRIVILEGES.len());
+    if missing.is_empty() {
+        log.line(&status);
+        Ok(())
+    } else {
+        let msg = format!("{}. Chưa bật được {}. Có nguy cơ lỗi 1314. Dùng WinPE chuẩn có đủ quyền triển khai Windows.", status, missing.join(", "));
+        log.line(&msg);
+        Err(msg)
+    }
+}
+
+pub fn dism_apply_error(result: std::io::Result<Option<i32>>) -> String {
+    match result {
+        Ok(Some(code)) if code == 1314 || code as u32 == 0x80070522 => "DISM 1314 (0x80070522) — tiến trình thiếu quyền cần thiết. Ổ đích có thể đã bị định dạng. Không format lại để thử. Kiểm tra quyền WinPE và lưu nhật ký trước khi khởi động lại.".into(),
+        Ok(Some(code)) => format!("DISM trả mã {} (0x{:08X}).", code, code as u32),
+        Ok(None) => "DISM kết thúc mà không trả mã thoát.".into(),
+        Err(e) => format!("Không chạy được DISM: {}", e),
     }
 }
 
@@ -266,13 +300,6 @@ pub fn audit_token_privileges() -> String {
             {
                 None => parts.push(format!("{}=VẮNG MẶT", name)),
                 Some((_, _, attrs)) => {
-                    // (v0.7.52) In cả attrs thô: thực địa .51
-                    // (log 10:42) cho thấy privilege vẫn LIỆT KÊ
-                    // là "có" mà AdjustTokenPrivileges trả lỗi
-                    // 1300 — dấu hiệu của SE_PRIVILEGE_REMOVED
-                    // (0x4): privilege bị TƯỚC khỏi token, còn
-                    // tên trong danh sách nhưng không bao giờ
-                    // bật lại được trong token này.
                     let state = if attrs & SE_PRIVILEGE_ENABLED != 0 {
                         "có (đang bật)"
                     } else {
@@ -459,64 +486,6 @@ pub fn parent_process_line() -> String {
             format!("parent: {} (pid {})", parent_name, parent_pid)
         }
     }
-}
-
-/// (v0.7.52) Token hiện tại có privilege DISM nào bị TƯỚC
-/// (SE_PRIVILEGE_REMOVED) không — trạng thái không bật lại
-/// được bằng AdjustTokenPrivileges (lỗi 1300), DISM chắc chắn
-/// chết 1314 nếu chạy bằng token này.
-pub fn token_has_removed_dism_privileges() -> bool {
-    unsafe {
-        let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let current = current_token_privileges(token);
-        CloseHandle(token);
-        for name in DISM_PRIVILEGES.iter() {
-            let wname = wide(name);
-            let mut luid: winapi::um::winnt::LUID = std::mem::zeroed();
-            if LookupPrivilegeValueW(ptr::null(), wname.as_ptr(), &mut luid) == 0 {
-                continue;
-            }
-            if let Some((_, _, attrs)) = current
-                .iter()
-                .find(|(lo, hi, _)| *lo == luid.LowPart && *hi == luid.HighPart)
-            {
-                if attrs & SE_PRIVILEGE_REMOVED != 0 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-/// (v0.7.52) Mở lại chính chương trình QUA explorer.exe:
-/// tiến trình mới do tiến trình shell tạo nên nhận token của
-/// shell — đường đã kiểm chứng ở thực địa WinPE Anhdv là mang
-/// token đầy đủ privilege (mở trực tiếp và CMD đều qua shell),
-/// trong khi tiến trình con của một tiến trình đã bị tước
-/// token thì thừa hưởng nguyên trạng bị tước.
-pub fn relaunch_via_explorer() -> bool {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let explorer = std::env::var("SystemRoot")
-        .map(|r| format!("{}\\explorer.exe", r.trim_end_matches('\\')))
-        .unwrap_or_else(|_| "explorer.exe".to_string());
-    let op = wide("open");
-    let file = wide(&explorer);
-    let params = wide(&format!("\"{}\"", exe.to_string_lossy()));
-    let rc = unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            op.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            ptr::null(),
-            winapi::um::winuser::SW_SHOWNORMAL,
-        ) as isize
-    };
-    rc > 32
 }
 
 /// Ghi dung lượng RAM vào log. DISM bung ảnh ESD lớn trong WinPE
@@ -885,3 +854,26 @@ pub fn format_gb(bytes: u64) -> String {
 
 pub const TRUE_: i32 = TRUE;
 pub const FALSE_: i32 = FALSE;
+
+#[cfg(test)]
+mod dism_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn missing_rights_are_named() {
+        assert!(missing_dism_rights(|_| true).is_empty());
+        assert_eq!(missing_dism_rights(|_| false).len(), DISM_PRIVILEGES.len());
+        assert_eq!(missing_dism_rights(|p| !matches!(p, "SeBackupPrivilege" | "SeRestorePrivilege" | "SeTakeOwnershipPrivilege")),
+            vec!["SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege"]);
+    }
+
+    #[test]
+    fn diagnose_both_forms_of_1314() {
+        for code in [1314, 0x80070522u32 as i32] {
+            let msg = dism_apply_error(Ok(Some(code)));
+            assert!(msg.contains("1314") && !msg.contains("Some"));
+        }
+        assert!(dism_apply_error(Ok(Some(14))).contains("0x0000000E"));
+        assert!(dism_apply_error(Err(std::io::Error::other("fixture"))).contains("fixture"));
+    }
+}

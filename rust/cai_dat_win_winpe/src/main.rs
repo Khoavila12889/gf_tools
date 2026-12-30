@@ -1997,6 +1997,14 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         if plan.admin_passwordless {
             log.line("Tài khoản admin: không đặt mật khẩu (theo lựa chọn)");
         }
+        // Before serial revalidation, wipeDisk, diskpart or format.
+        set_progress(&shared, &sender, 1, "Kiểm tra quyền DISM…");
+        log.line(&format!("Trước thao tác ổ đĩa: {}", sys::audit_token_privileges()));
+        if let Err(e) = sys::check_dism_rights(&log) {
+            let msg = format!("Chưa format hoặc chia lại đĩa trong lần chạy này.\n{}\nNhật ký: {}", e, log.path().display());
+            done(&shared, &sender, fail("Kiểm tra quyền WinPE", msg));
+            return;
+        }
         let mut eff_letter = plan.target_letter;
         let mut wipe_boot: Option<char> = None;
         let mut wipe_recovery: Option<char> = None;
@@ -2142,14 +2150,12 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
         }
 
         // --- Bước 2: DISM /Apply-Image ---
-        // (v0.7.49) Trước khi gọi DISM: bật các privilege DISM cần
-        // trên token của module (phiên desktop của WinPE mod không
-        // phải SYSTEM — ca 08/12/2026 DISM chết Error 1314 ngay ở
-        // khởi động) và chuẩn bị scratch DISM trên ổ đích thật thay
-        // vì ramdisk X: (cùng ca đó DISM chạy tay chết Error 14 vì
-        // thiếu bộ nhớ/scratch).
-        sys::ensure_dism_privileges(&log);
-        let scratch = disk::prepare_scratch_dir(&log, plan.target_letter);
+        if let Err(e) = sys::check_dism_rights(&log) {
+            let msg = format!("{}\nỔ đích có thể đã định dạng. Không format lại để thử.\nNhật ký: {}", e, log.path().display());
+            done(&shared, &sender, fail("Kiểm tra lại quyền DISM", msg));
+            return;
+        }
+        let scratch = disk::prepare_scratch_dir(&log, eff_letter);
         let dism = dism_exe();
         let image_arg = format!("/ImageFile:{}", plan.image_path.to_string_lossy());
         let index_arg = format!("/Index:{}", plan.index);
@@ -2186,7 +2192,8 @@ fn spawn_install(shared: SharedRef, sender: nwg::NoticeSender, plan: InstallPlan
                 done(
                     &shared,
                     &sender,
-                    fail("DISM /Apply-Image", format!("mã thoát {:?} — xem chi tiết trong log", other.ok().flatten())),
+                    fail("DISM /Apply-Image", format!("{}\nNhật ký: {}\nDISM: {}\\Logs\\DISM\\dism.log",
+                        sys::dism_apply_error(other), log.path().display(), std::env::var("SystemRoot").unwrap_or_else(|_| r"X:\Windows".into()))),
                 );
                 return;
             }
@@ -2477,6 +2484,7 @@ struct App {
     lbl_edition_info: nwg::Label,
     lst_targets: nwg::ListView,
     chk_override: nwg::CheckBox,
+    btn_check_rights: nwg::Button,
     btn_refresh_vols: nwg::Button,
     lbl_target_info: nwg::Label,
     chk_ts: nwg::CheckBox,
@@ -2706,17 +2714,18 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
     }
     let mut chk_override = Default::default();
     nwg::CheckBox::builder()
-        .text("Cho phép chọn cả ổ BỊ LOẠI TRỪ (ổ chứa công cụ / ổ chứa nguồn) — NGUY HIỂM, chỉ bật khi thật sự cần")
+        .text("NGUY HIỂM: cho phép chọn ổ bị loại trừ (ổ chứa công cụ hoặc nguồn cài)")
         .font(Some(f_normal))
         .parent(&window)
         .build(&mut chk_override)
         .expect("checkbox");
     chk_override.set_position(16, 268 + dy);
-    chk_override.set_size(780, 20);
+    chk_override.set_size(624, 20);
     let lbl_target_info = add_label!(
         "Chọn phân vùng đích. Chọn TOÀN BỘ Ổ ĐĨA sẽ xóa tất cả phân vùng trên ổ đó.",
-        f_small, (16, 291 + dy), (780, 22)
+        f_small, (16, 291 + dy), (624, 22)
     );
+    let btn_check_rights = add_button!("Kiểm tra quyền DISM", (646, 272 + dy), (152, 32));
     let btn_refresh_vols = add_button!("Quét lại ổ đĩa", (806, 272 + dy), (162, 32));
 
     let (grp_setup, lbl_g4) = add_group!("  04    Thiết lập Windows", (16, 316 + dy), (952, 232));
@@ -2936,6 +2945,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         lbl_edition_info,
         lst_targets,
         chk_override,
+        btn_check_rights,
         btn_refresh_vols,
         lbl_target_info,
         chk_ts, chk_wifi, chk_updates,
@@ -3014,6 +3024,7 @@ fn build_ui(exe_dir: PathBuf, in_winpe: bool) -> (nwg::Window, Rc<App>) {
         lbl_g3.handle.clone(),
         app.lst_targets.handle.clone(),
         app.chk_override.handle.clone(),
+        app.btn_check_rights.handle.clone(),
         app.btn_refresh_vols.handle.clone(),
         app.lbl_target_info.handle.clone(),
         app.grp_setup.handle.clone(),
@@ -3369,6 +3380,7 @@ fn set_busy_ui(app: &Rc<App>) {
     for c in [
         &app.btn_browse_source,
         &app.btn_load_source,
+        &app.btn_check_rights,
         &app.btn_refresh_vols,
         &app.btn_browse_driver,
         &app.btn_start,
@@ -3498,7 +3510,8 @@ fn refresh(app: &Rc<App>) {
                 pending_dialog = Some((false, msg));
             }
             Err(e) => {
-                app.lbl_status.set_text("Cài đặt thất bại — xem log để biết bước lỗi.");
+                app.lbl_progress.set_text("Đã dừng cài đặt");
+                app.lbl_status.set_text(e.lines().next().unwrap_or("Đã dừng cài đặt."));
                 pending_dialog = Some((true, e));
             }
         }
@@ -4522,6 +4535,15 @@ fn handle_event(app: &Rc<App>, evt: nwg::Event, data: &nwg::EventData, handle: n
                 } else {
                     start_load_source(app, PathBuf::from(text));
                 }
+            } else if handle == app.btn_check_rights.handle {
+                if !app.model.borrow().in_winpe || app.model.borrow().running { return; }
+                let log = Arc::new(Logger::new(qsu_common::log::unified_log_path(), None));
+                let title = "Kiểm tra quyền DISM";
+                log.line(&format!("WinPE: {}", sys::audit_token_privileges()));
+                match sys::check_dism_rights(&log) {
+                    Ok(()) => info_box(title, "Đã xác nhận 5 quyền triển khai trong phiên hiện tại. Chưa chạy DISM hoặc thay đổi phân vùng."),
+                    Err(msg) => error_box(title, &format!("{}\nKhông thay đổi phân vùng.\nNhật ký: {}", msg, log.path().display())),
+                }
             } else if handle == app.btn_refresh_vols.handle || handle == app.btn_prep_refresh.handle {
                 diag_log(if handle == app.btn_refresh_vols.handle {
                     "event: CLICK refresh_vols — handler bắt đầu"
@@ -4599,39 +4621,8 @@ fn main() {
     // giữa các đường khởi động.
     diag_log(&format!("main: {}", sys::token_identity_line()));
     diag_log(&format!("main: {}", sys::parent_process_line()));
-    // (v0.7.52) TỰ CHỮA TOKEN BỊ TƯỚC: thực địa .51 (log
-    // 10:42) — module mở qua launcher mang token có privilege
-    // DISM bị đánh dấu ĐÃ TƯỚC (SE_PRIVILEGE_REMOVED): còn tên
-    // trong danh sách nhưng AdjustTokenPrivileges không bao
-    // giờ bật lại được (lỗi 1300) nên DISM chết 1314, trong
-    // khi mở trực tiếp (qua Explorer của PE) thì token sạch.
-    // Nếu đang ở WinPE mà token bị tước: mở lại chính module
-    // QUA explorer.exe — tiến trình mới do shell tạo, nhận
-    // token của shell — rồi thoát. Tem chống lặp nằm ở thư
-    // mục tạm (ramdisk X: tự sạch mỗi lần boot): bản mở lại
-    // mà vẫn bị tước thì chạy tiếp và để lỗi hiện rõ trong
-    // log, không lặp vô hạn.
-    if in_winpe && sys::token_has_removed_dism_privileges() {
-        let stamp = std::env::temp_dir().join("qsu_shell_relaunch.stamp");
-        let fresh = std::fs::metadata(&stamp)
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|e| e.as_secs() < 120).unwrap_or(false))
-            .unwrap_or(false);
-        if !fresh {
-            let _ = std::fs::write(&stamp, "qsu");
-            diag_log("main: token bị tước privilege DISM — mở lại qua explorer.exe (token của shell) rồi thoát tiến trình này");
-            if sys::relaunch_via_explorer() {
-                return;
-            }
-            diag_log("main: mở lại qua explorer.exe THẤT BẠI — chạy tiếp bằng token hiện tại");
-        } else {
-            diag_log("main: vừa mở lại qua shell trong 120 giây qua mà token vẫn bị tước — chạy tiếp bằng token hiện tại");
-        }
-    }
-    // Trong WinPE tiến trình luôn chạy với đặc quyền cao nhất (SYSTEM)
-    // nên bỏ qua vòng nâng quyền; ở Windows thường thì tự nâng như các
-    // module khác (Chuẩn bị chép ra USB thực ra không cần admin, nhưng
-    // giữ đồng nhất hành vi khi launcher mở module).
+    // WinPE có thể chạy với quyền giới hạn. Kiểm tra ở chính tiến trình
+    // cài đặt trước khi ghi ổ đĩa, không tự mở lại qua Explorer.
     if !in_winpe && !sys::is_admin() {
         diag_log("main: Windows thường + chưa có quyền admin — tự nâng quyền rồi thoát tiến trình này");
         if sys::relaunch_as_admin() {

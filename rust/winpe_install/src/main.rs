@@ -429,6 +429,13 @@ fn run(ui: &ProgressUi) -> i32 {
         }
     }
 
+    // Check before any preserve, wipeDisk or rebuild operation.
+    log.line(&format!("Trước thao tác ổ đĩa: {}", sys::audit_token_privileges()));
+    if let Err(e) = sys::check_dism_rights(&log) {
+        log.line(&format!("LỖI: Chưa format hoặc chia lại đĩa trong lần chạy này. {}", e));
+        return 8;
+    }
+
     // --- Chế độ phân vùng: preserve (mặc định) / wipeDisk (§6b) /
     // rebuild (v0.7.13) ---
     let uefi = cfg.boot_mode.eq_ignore_ascii_case("UEFI");
@@ -674,7 +681,10 @@ fn run(ui: &ProgressUi) -> i32 {
     // (v0.7.49) Như module WinPE: kiểm tra/bật privilege DISM cần
     // (engine chạy SYSTEM nên thường đã đủ — vẫn ghi log để đối
     // chiếu) và scratch DISM trên ổ OS thật thay vì ramdisk X:.
-    sys::ensure_dism_privileges(&log);
+    if let Err(e) = sys::check_dism_rights(&log) {
+        log.line(&format!("LỖI: {} Ổ đích có thể đã định dạng. Không format lại để thử.", e));
+        return 8;
+    }
     let scratch = disk::prepare_scratch_dir(&log, os_letter);
     let scratch_arg;
     if let Some(d) = &scratch {
@@ -725,7 +735,7 @@ fn run(ui: &ProgressUi) -> i32 {
     match apply_res {
         Ok(Some(0)) => log.line("Apply-Image hoàn tất."),
         other => {
-            log.line(&format!("LỖI: Apply-Image thất bại ({:?}), tiến độ cuối: {}", other, last_pct));
+            log.line(&format!("LỖI: Apply-Image thất bại. {} Tiến độ cuối: {}", sys::dism_apply_error(other), last_pct));
             return 8;
         }
     }
